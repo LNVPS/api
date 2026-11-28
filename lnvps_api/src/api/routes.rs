@@ -1,6 +1,7 @@
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::http::{HeaderValue, header};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
@@ -20,6 +21,8 @@ use std::io::Cursor;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use tower_http::set_header::SetResponseHeaderLayer;
+use uuid::Uuid;
 
 use lnvps_api_common::{
     AccountAction, ApiCurrency, ApiData, ApiError, ApiResult, ApiUserSshKey, ApiVmOsImage,
@@ -29,7 +32,7 @@ use lnvps_api_common::{
 };
 use lnvps_db::{
     CpuArch, LNVpsDb, PaymentMethod, Region, Vm, VmCustomPricing, VmCustomPricingDisk,
-    VmCustomTemplate, VmHost,
+    VmCustomTemplate, VmHost, VmOrderClaim,
 };
 
 use crate::api::model::{
@@ -40,7 +43,8 @@ use crate::api::model::{
     ApiVmSnapshot, ApiVmStatus, ApiVmTraffic, ApiVmTrafficDay, ApiVmTrafficSummary,
     ApiVmUpgradeQuote, ApiVmUpgradeRequest, CreateSshKey, CreateVmFirewallRule, CreateVmRequest,
     CreateVmSnapshotRequest, PatchPaymentMethodRequest, PatchVmFirewallPolicy, PatchVmFirewallRule,
-    PaymentMethodResponse, VMPatchRequest, VmTrafficQuery, quota_period, resolve_traffic_range,
+    PaymentMethodResponse, VMPatchRequest, VmOrderPayload, VmOrderRequest, VmTrafficQuery,
+    quota_period, resolve_traffic_range,
     validate_firewall_cidr, validate_firewall_ports, vm_to_status,
 };
 use crate::api::{
@@ -134,28 +138,34 @@ pub fn routes() -> Router<RouterState> {
                 "/api/v1/notification/channels",
                 get(v1_notification_channels),
             )
-            .route("/api/v1/vm", get(v1_list_vms))
+            // The catalogue advertises order IDs for both create handlers.
+            .route(
+                "/api/v1/vm/templates",
+                get(v1_list_vm_templates).layer(SetResponseHeaderLayer::overriding(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                )),
+            )
+            .route("/api/v1/vm", get(v1_list_vms).post(v1_submit_vm_order))
+            .route(
+                "/api/v1/vm/custom-template",
+                post(v1_submit_custom_vm_order),
+            )
             .route(
                 "/api/v1/vm/{id}",
                 get(v1_get_vm).patch(v1_patch_vm).delete(v1_delete_vm),
             )
             .route("/api/v1/image", get(v1_list_vm_images))
-            .route("/api/v1/vm/templates", get(v1_list_vm_templates))
             .route("/api/v1/exchange-rate", get(v1_exchange_rate))
             .route(
                 "/api/v1/vm/custom-template/price",
                 post(v1_custom_template_calc),
             )
             .route(
-                "/api/v1/vm/custom-template",
-                post(v1_create_custom_vm_order),
-            )
-            .route(
                 "/api/v1/ssh-key",
                 get(v1_list_ssh_keys).post(v1_add_ssh_key),
             )
             .route("/api/v1/ssh-key/{id}", delete(v1_delete_ssh_key))
-            .route("/api/v1/vm", post(v1_create_vm_order))
             .route("/api/v1/vm/{id}/renew", get(v1_renew_vm))
             .route("/api/v1/vm/{id}/renew/quote", get(v1_quote_vm_renewal))
             .route("/api/v1/vm/{id}/renew-lnurlp", get(v1_renew_vm_lnurlp))
@@ -1334,6 +1344,8 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
 
     let mut rsp = ApiTemplatesResponse {
         templates: ret,
+        // Both create routes always send a supplied ID to submit_keyed_vm_order.
+        honours_order_id: Some(true),
         custom_template: if custom_templates.is_empty() {
             None
         } else {
@@ -1373,6 +1385,169 @@ async fn v1_custom_template_calc(
     // Include conversions to the other supported currencies, like the template
     // listing's `other_price`.
     ApiData::ok(ApiCustomVmPrice::from_price(&price, &this.rates).await?)
+}
+
+async fn v1_submit_custom_vm_order(
+    auth: Nip98Auth,
+    client_ip: ClientIp,
+    State(this): State<RouterState>,
+    Json(req): Json<VmOrderRequest<ApiCustomVmOrder>>,
+) -> ApiResult<ApiVmStatus> {
+    match req.order_id {
+        Some(id) => {
+            submit_keyed_vm_order(auth, client_ip, &this, id, VmOrderPayload::Custom(req.order))
+                .await
+        }
+        None => v1_create_custom_vm_order(auth, client_ip, State(this), Json(req.order)).await,
+    }
+}
+
+async fn v1_submit_vm_order(
+    auth: Nip98Auth,
+    client_ip: ClientIp,
+    State(this): State<RouterState>,
+    Json(req): Json<VmOrderRequest<CreateVmRequest>>,
+) -> ApiResult<ApiVmStatus> {
+    match req.order_id {
+        Some(id) => {
+            submit_keyed_vm_order(auth, client_ip, &this, id, VmOrderPayload::Standard(req.order))
+                .await
+        }
+        None => v1_create_vm_order(auth, client_ip, State(this), Json(req.order)).await,
+    }
+}
+
+async fn submit_keyed_vm_order(
+    auth: Nip98Auth,
+    client_ip: ClientIp,
+    this: &RouterState,
+    order_id: Uuid,
+    payload: VmOrderPayload,
+) -> ApiResult<ApiVmStatus> {
+    // The extractor already verified the value when present. Require body
+    // binding for the new NIP-98 contract while retaining both bearer schemes.
+    if let Some(event) = auth.event()
+        && !event.tags.iter().any(|tag| {
+            let fields = tag.as_slice();
+            fields.first().is_some_and(|name| name == "payload") && fields.get(1).is_some()
+        })
+    {
+        return Err(ApiError::unauthorized(
+            "A signed payload is required for order_id",
+        ));
+    }
+
+    let request_digest = payload.digest().map_err(ApiError::internal)?;
+
+    let pubkey = auth.pubkey();
+    let uid = match this.db.find_order_user(&pubkey).await? {
+        Some(uid) => uid,
+        None => this.db.upsert_user(&pubkey).await?,
+    };
+    let mut claim = match this
+        .db
+        .claim_vm_order(uid, *order_id.as_bytes(), request_digest)
+        .await?
+    {
+        VmOrderClaim::Existing(identity) => {
+            if identity.request_digest.as_slice() != request_digest {
+                return Err(ApiError::conflict("order_id has already been used"));
+            }
+            return keyed_vm_order_status(this, uid, identity.vm_id, identity.subscription_id)
+                .await;
+        }
+        VmOrderClaim::New(claim) => claim,
+    };
+
+    enforce_account_limit(AccountAction::VmOrder, uid).await?;
+    capture_client_geo(this, uid, client_ip).await;
+    crate::api::screen_customer(this, uid).await;
+    let user = this.db.get_user(uid).await?;
+    let provisioner = this.sub_handler.vm_provisioner();
+    let (vm, cpu, memory) = match payload {
+        VmOrderPayload::Standard(req) => {
+            let template = this.db.get_vm_template(req.template_id).await?;
+            let vm = provisioner
+                .provision_order(
+                    uid,
+                    req.template_id,
+                    req.image_id,
+                    req.ssh_key_id,
+                    req.ref_code,
+                    None,
+                    Some(claim.as_mut()),
+                )
+                .await?;
+            (vm, template.cpu, template.memory)
+        }
+        VmOrderPayload::Custom(req) => {
+            let (cpu, memory) = (req.spec.cpu, req.spec.memory);
+            let vm = provisioner
+                .provision_custom_order(
+                    uid,
+                    req.spec.into(),
+                    req.image_id,
+                    req.ssh_key_id,
+                    req.ref_code,
+                    Some(claim.as_mut()),
+                )
+                .await?;
+            (vm, cpu, memory)
+        }
+    };
+
+    let subscription = claim.subscription()?;
+    let subscription_id = subscription.id;
+    if subscription.interval_type == lnvps_db::IntervalType::Hour
+        && !claim
+            .check_credit(Box::pin(async {
+                this.sub_handler
+                    .credit_covers_renewal(subscription_id)
+                    .await
+                    .unwrap_or(false)
+            }))
+            .await
+    {
+        return Err(unfunded_hourly_order());
+    }
+    claim.commit().await?;
+
+    flag_suspicious_order(this, &user, vm.id, cpu, memory).await;
+    this.history
+        .log_vm_created(&vm, Some(uid), None)
+        .await
+        .ok();
+
+    keyed_vm_order_status(this, uid, vm.id, subscription_id).await
+}
+
+async fn keyed_vm_order_status(
+    this: &RouterState,
+    user_id: u64,
+    vm_id: u64,
+    subscription_id: u64,
+) -> ApiResult<ApiVmStatus> {
+    let result = this
+        .db
+        .lock_vm_order_result(user_id, vm_id, subscription_id)
+        .await?;
+    let host = this.db.get_host(result.vm.host_id).await.ok();
+    // Moving the VM leaves the transaction guard in scope during rendering.
+    let status = vm_to_status(
+        &this.db,
+        result.vm,
+        host,
+        None,
+        this.settings.delete_after,
+        this.settings.max_prepay_days,
+    )
+    .await?;
+    if status.subscription_id != Some(subscription_id) {
+        // The relationship was confirmed under lock. The shared status
+        // renderer can omit it on a database error, which is retryable here.
+        return Err(ApiError::internal("VM order subscription status unavailable"));
+    }
+    ApiData::ok(status)
 }
 
 /// Create a new VM order
@@ -1618,11 +1793,15 @@ async fn ensure_hourly_order_funded(this: &RouterState, vm: &Vm) -> Result<(), A
     {
         Ok(())
     } else {
-        Err(ApiError::new(
-            "Hourly plans are paid from account credit. Top up your credit and turn on \
-             'apply credit automatically' so it covers at least the first hour.",
-        ))
+        Err(unfunded_hourly_order())
     }
+}
+
+fn unfunded_hourly_order() -> ApiError {
+    ApiError::new(
+        "Hourly plans are paid from account credit. Top up your credit and turn on \
+         'apply credit automatically' so it covers at least the first hour.",
+    )
 }
 
 /// Renew(Extend) a VM
@@ -3299,11 +3478,13 @@ fn is_vm_expired(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod orders;
+
     use super::*;
 
     use lnvps_db::LNVpsDbBase;
 
-    async fn mock_router_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
+    async fn mock_router_state(db: Arc<dyn LNVpsDb>) -> RouterState {
         use crate::mocks::{MockNode, MockOnChainProvider};
         use lnvps_api_common::{ChannelWorkCommander, ExchangeRateService, MockExchangeRate};
         let rates = Arc::new(MockExchangeRate::new());
@@ -4167,15 +4348,18 @@ mod tests {
 
     async fn order_template_vm(seed: u8, email: &str, verified: bool) {
         let (db, state, uid, key) = smtp_state_with_user(seed, email, verified).await;
-        let rsp = v1_create_vm_order(
+        let rsp = v1_submit_vm_order(
             nostr_auth(seed),
             ClientIp(None),
             State(state),
-            Json(CreateVmRequest {
-                template_id: 1,
-                image_id: 1,
-                ssh_key_id: key,
-                ref_code: None,
+            Json(VmOrderRequest {
+                order_id: None,
+                order: CreateVmRequest {
+                    template_id: 1,
+                    image_id: 1,
+                    ssh_key_id: key,
+                    ref_code: None,
+                },
             }),
         )
         .await
@@ -4221,29 +4405,32 @@ mod tests {
                 max_disk_size: 10 * 1024 * 1024 * 1024 * 1024,
             },
         );
-        let rsp = v1_create_custom_vm_order(
+        let rsp = v1_submit_custom_vm_order(
             nostr_auth(seed),
             ClientIp(None),
             State(state),
-            Json(ApiCustomVmOrder {
-                spec: ApiCustomVmRequest {
-                    pricing_id,
-                    cpu: 2,
-                    memory: 4 * 1024 * 1024 * 1024,
-                    disk: 50 * 1024 * 1024 * 1024,
-                    disk_type: lnvps_api_common::ApiDiskType::SSD,
-                    disk_interface: lnvps_api_common::ApiDiskInterface::PCIe,
-                    cpu_mfg: None,
-                    cpu_arch: None,
-                    cpu_feature: vec![],
-                    ip4_count: 1,
-                    ip6_count: 1,
-                    transfer_gb: None,
-                    network_mbps: None,
+            Json(VmOrderRequest {
+                order_id: None,
+                order: ApiCustomVmOrder {
+                    spec: ApiCustomVmRequest {
+                        pricing_id,
+                        cpu: 2,
+                        memory: 4 * 1024 * 1024 * 1024,
+                        disk: 50 * 1024 * 1024 * 1024,
+                        disk_type: lnvps_api_common::ApiDiskType::SSD,
+                        disk_interface: lnvps_api_common::ApiDiskInterface::PCIe,
+                        cpu_mfg: None,
+                        cpu_arch: None,
+                        cpu_feature: vec![],
+                        ip4_count: 1,
+                        ip6_count: 1,
+                        transfer_gb: None,
+                        network_mbps: None,
+                    },
+                    image_id: 1,
+                    ssh_key_id: key,
+                    ref_code: None,
                 },
-                image_id: 1,
-                ssh_key_id: key,
-                ref_code: None,
             }),
         )
         .await

@@ -18,9 +18,9 @@ use lnvps_api_common::{
 };
 use lnvps_api_common::{ExchangeRateService, SnapshotAction, VmHistoryLogger, op_fatal};
 use lnvps_db::{
-    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, PaymentMethod,
+    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, NewVmOrder, PaymentMethod,
     PaymentType, Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType,
-    Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType, VmIpAssignment, VmTemplate,
+    Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType, VmIpAssignment, VmOrderTransaction, VmTemplate,
 };
 
 /// Ensure an OS image's CPU architecture is compatible with the target
@@ -185,6 +185,28 @@ impl VmProvisioner {
         ref_code: Option<String>,
         host_id: Option<u64>,
     ) -> Result<Vm> {
+        self.provision_order(
+            user_id,
+            template_id,
+            image_id,
+            ssh_key_id,
+            ref_code,
+            host_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn provision_order(
+        &self,
+        user_id: u64,
+        template_id: u64,
+        image_id: u64,
+        ssh_key_id: u64,
+        ref_code: Option<String>,
+        host_id: Option<u64>,
+        order: Option<&mut dyn VmOrderTransaction>,
+    ) -> Result<Vm> {
         let user = self.db.get_user(user_id).await?;
         lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
         let template = self.db.get_vm_template(template_id).await?;
@@ -255,11 +277,15 @@ impl VmProvisioner {
             deactivated_at: None,
             parent_line_item_id: None,
         };
-        let (subscription_id, line_item_ids) = self
-            .db
-            .insert_subscription_with_line_items(&subscription, vec![line_item])
-            .await?;
-        let subscription_line_item_id = line_item_ids[0];
+        let (subscription_id, subscription_line_item_id) = if order.is_none() {
+            let (id, line_items) = self
+                .db
+                .insert_subscription_with_line_items(&subscription, vec![line_item.clone()])
+                .await?;
+            (id, line_items[0])
+        } else {
+            (0, 0)
+        };
 
         let mut new_vm = Vm {
             id: 0,
@@ -280,6 +306,17 @@ impl VmProvisioner {
             fw_policy_out: None,
             admin_notes: None,
         };
+
+        if let Some(order) = order {
+            return Ok(order
+                .stage(NewVmOrder {
+                    vm: new_vm,
+                    subscription,
+                    line_item,
+                    custom_template: None,
+                })
+                .await?);
+        }
 
         let new_id = self.db.insert_vm(&new_vm).await?;
         new_vm.id = new_id;
@@ -307,10 +344,23 @@ impl VmProvisioner {
     pub async fn provision_custom(
         &self,
         user_id: u64,
+        template: VmCustomTemplate,
+        image_id: u64,
+        ssh_key_id: u64,
+        ref_code: Option<String>,
+    ) -> Result<Vm> {
+        self.provision_custom_order(user_id, template, image_id, ssh_key_id, ref_code, None)
+            .await
+    }
+
+    pub(crate) async fn provision_custom_order(
+        &self,
+        user_id: u64,
         mut template: VmCustomTemplate,
         image_id: u64,
         ssh_key_id: u64,
         ref_code: Option<String>,
+        order: Option<&mut dyn VmOrderTransaction>,
     ) -> Result<Vm> {
         let user = self.db.get_user(user_id).await?;
         lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
@@ -351,8 +401,11 @@ impl VmProvisioner {
             bail!("No host disk found")
         };
 
-        // insert custom templates
-        let template_id = self.db.insert_custom_vm_template(&template).await?;
+        let template_id = if order.is_none() {
+            Some(self.db.insert_custom_vm_template(&template).await?)
+        } else {
+            None
+        };
         let region = self.db.get_host_region(pricing.region_id).await?;
 
         // Create subscription for this custom VM. It bills on the pricing model's
@@ -391,11 +444,15 @@ impl VmProvisioner {
             deactivated_at: None,
             parent_line_item_id: None,
         };
-        let (subscription_id, line_item_ids) = self
-            .db
-            .insert_subscription_with_line_items(&subscription, vec![line_item])
-            .await?;
-        let subscription_line_item_id = line_item_ids[0];
+        let (subscription_id, subscription_line_item_id) = if order.is_none() {
+            let (id, line_items) = self
+                .db
+                .insert_subscription_with_line_items(&subscription, vec![line_item.clone()])
+                .await?;
+            (id, line_items[0])
+        } else {
+            (0, 0)
+        };
 
         let mut new_vm = Vm {
             id: 0,
@@ -403,7 +460,7 @@ impl VmProvisioner {
             user_id: user.id,
             image_id: image.id,
             template_id: None,
-            custom_template_id: Some(template_id),
+            custom_template_id: template_id,
             subscription_line_item_id,
             ssh_key_id: Some(ssh_key.id),
             disk_id: pick_disk.disk.id,
@@ -416,6 +473,20 @@ impl VmProvisioner {
             fw_policy_out: None,
             admin_notes: None,
         };
+
+        if let Some(order) = order {
+            let mut line_item = line_item;
+            let price = PricingEngine::get_custom_vm_cost_amount(&self.db, &template).await?;
+            line_item.amount = price.total();
+            return Ok(order
+                .stage(NewVmOrder {
+                    vm: new_vm,
+                    subscription,
+                    line_item,
+                    custom_template: Some(template),
+                })
+                .await?);
+        }
 
         let new_id = self.db.insert_vm(&new_vm).await?;
         new_vm.id = new_id;
