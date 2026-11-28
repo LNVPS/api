@@ -7,9 +7,10 @@ use crate::{
     AuditFilter, AvailableIpSpace, BulkMessageTarget, Company, DbError, DbResult, Discount,
     DiscountRedemption, DiscountRedemptionWithCode, DnsServer, EncryptedString, IntervalType,
     IpOrder, IpOrderAudit, IpOrderRange, IpOrderState, IpProvider, IpProviderRegion, IpRange,
-    IpRangeSubscription, IpSpacePricing, LNVpsDbBase, LineItemType, MarketplaceNode,
-    MarketplaceNodeHealth, MarketplaceNodeStatus, MarketplaceOperator, NewAgentMessage,
-    NewAuditEntry, OnchainAddressOwner, OnchainAddressOwnerStatus, PaymentMethod,
+    IpRangeSubscription, IpSpacePricing, LNVpsDbBase, LineItemType, LockedVmOrderResult,
+    MarketplaceNode, MarketplaceNodeHealth, MarketplaceNodeStatus, MarketplaceOperator,
+    NewAgentMessage,
+    NewAuditEntry, NewVmOrder, OnchainAddressOwner, OnchainAddressOwnerStatus, PaymentMethod,
     PaymentMethodConfig, PaymentType, Referral, ReferralCostUsage, ReferralPayout, Region,
     RegionStats, Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind,
     RouterTunnelTraffic, Subscription, SubscriptionLineItem, SubscriptionPayment,
@@ -17,6 +18,7 @@ use crate::{
     UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan,
     VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy,
     VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmIpAssignment, VmIpWait, VmMigration,
+    VmOrderClaim, VmOrderCreditCheck, VmOrderIdentity, VmOrderTransaction,
     VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal, VpnDevice,
     VpnPeerTemplate, VpnService, VpnSubscription, WebauthnCredential,
 };
@@ -27,7 +29,11 @@ use crate::{LNVPSNostrDb, NostrDomain, NostrDomainHandle};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
-use sqlx::{Executor, MySqlPool, QueryBuilder, Row};
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::{Executor, MySql, MySqlPool, QueryBuilder, Row, Transaction};
+use std::cell::RefCell;
+use std::future::{poll_fn, Future};
+use std::sync::Arc;
 
 /// Conversation row plus its message counters, shared by the by-id read and the
 /// listing so the two can never drift in what they report.
@@ -82,6 +88,230 @@ const REFERRAL_USAGE_FROM: &str = r#"FROM vm v
 #[derive(Clone)]
 pub struct LNVpsDbMysql {
     db: MySqlPool,
+    // Claim waiters must leave the normal pool available for the winning
+    // request's account, catalogue and pricing queries.
+    order_pool: Arc<MySqlPool>,
+}
+
+struct VmOrderQuoteRows {
+    vm: Vm,
+    subscription: Subscription,
+    line_item: SubscriptionLineItem,
+    custom_template: Option<VmCustomTemplate>,
+}
+
+thread_local! {
+    static VM_ORDER_QUOTE: RefCell<Option<(Arc<MySqlPool>, Arc<VmOrderQuoteRows>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Give the ordinary renewal quote read access to the staged rows only while
+/// its future is polled. Restore the previous scope before yielding, including
+/// when the executor resumes another request on this thread.
+async fn with_vm_order_quote<T>(
+    pool: Arc<MySqlPool>,
+    rows: Arc<VmOrderQuoteRows>,
+    check: impl Future<Output = T>,
+) -> T {
+    struct RestoreQuote(Option<(Arc<MySqlPool>, Arc<VmOrderQuoteRows>)>);
+    impl Drop for RestoreQuote {
+        fn drop(&mut self) {
+            let _ = VM_ORDER_QUOTE.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let mut check = std::pin::pin!(check);
+    poll_fn(|cx| {
+        let _restore = RestoreQuote(
+            VM_ORDER_QUOTE.with(|slot| slot.replace(Some((pool.clone(), rows.clone())))),
+        );
+        check.as_mut().poll(cx)
+    })
+    .await
+}
+
+struct MysqlVmOrder {
+    tx: Transaction<'static, MySql>,
+    pool: Arc<MySqlPool>,
+    user_id: u64,
+    order_id: [u8; 16],
+    rows: Option<Arc<VmOrderQuoteRows>>,
+}
+
+#[async_trait]
+impl VmOrderTransaction for MysqlVmOrder {
+    async fn stage(&mut self, order: NewVmOrder) -> DbResult<Vm> {
+        let NewVmOrder {
+            mut vm,
+            mut subscription,
+            mut line_item,
+            mut custom_template,
+        } = order;
+        if self.rows.is_some() {
+            return Err(anyhow!("VM order is already staged").into());
+        }
+        if vm.user_id != self.user_id || subscription.user_id != self.user_id {
+            return Err(anyhow!("VM order does not belong to the claiming account").into());
+        }
+        let conn = &mut *self.tx;
+        if let Some(template) = &mut custom_template {
+            template.id = insert_custom_vm_template_on(&mut *conn, template).await?;
+            vm.custom_template_id = Some(template.id);
+        }
+        subscription.id = insert_subscription_on(&mut *conn, &subscription).await?;
+        line_item.subscription_id = subscription.id;
+        line_item.id = insert_subscription_line_item_on(&mut *conn, &line_item).await?;
+        vm.subscription_line_item_id = line_item.id;
+        vm.id = insert_vm_on(&mut *conn, &vm).await?;
+
+        subscription.name = format!("VM{} subscription", vm.id);
+        line_item.name = format!("VM{} - {}", vm.id, line_item.name);
+        sqlx::query("UPDATE subscription SET name = ? WHERE id = ?")
+            .bind(&subscription.name)
+            .bind(subscription.id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE subscription_line_item SET name = ? WHERE id = ?")
+            .bind(&line_item.name)
+            .bind(line_item.id)
+            .execute(&mut *conn)
+            .await?;
+
+        self.rows = Some(Arc::new(VmOrderQuoteRows {
+            vm: vm.clone(),
+            subscription,
+            line_item,
+            custom_template,
+        }));
+        Ok(vm)
+    }
+
+    fn subscription(&self) -> DbResult<&Subscription> {
+        self.rows
+            .as_ref()
+            .map(|rows| &rows.subscription)
+            .ok_or_else(|| anyhow!("VM order has no staged result").into())
+    }
+
+    async fn check_credit(&mut self, check: VmOrderCreditCheck<'_>) -> bool {
+        let Some(rows) = &self.rows else {
+            return false;
+        };
+        with_vm_order_quote(self.pool.clone(), rows.clone(), check).await
+    }
+
+    async fn commit(mut self: Box<Self>) -> DbResult<()> {
+        let rows = self
+            .rows
+            .as_ref()
+            .ok_or_else(|| anyhow!("VM order has no staged result"))?;
+        sqlx::query(
+            "UPDATE vm_order_identity SET vm_id = ?, subscription_id = ?
+             WHERE user_id = ? AND order_id = ?",
+        )
+        .bind(rows.vm.id)
+        .bind(rows.subscription.id)
+        .bind(self.user_id)
+        .bind(self.order_id.as_slice())
+        .execute(&mut *self.tx)
+        .await?;
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn insert_vm_on<'e>(
+    ex: impl sqlx::MySqlExecutor<'e>,
+    vm: &Vm,
+) -> DbResult<u64> {
+    Ok(sqlx::query("insert into vm(host_id,user_id,image_id,template_id,custom_template_id,subscription_line_item_id,ssh_key_id,disk_id,mac_address,ref_code) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id")
+        .bind(vm.host_id)
+        .bind(vm.user_id)
+        .bind(vm.image_id)
+        .bind(vm.template_id)
+        .bind(vm.custom_template_id)
+        .bind(vm.subscription_line_item_id)
+        .bind(vm.ssh_key_id)
+        .bind(vm.disk_id)
+        .bind(&vm.mac_address)
+        .bind(&vm.ref_code)
+        .fetch_one(ex)
+        .await?
+        .try_get(0)?)
+}
+
+async fn insert_custom_vm_template_on<'e>(
+    ex: impl sqlx::MySqlExecutor<'e>,
+    template: &VmCustomTemplate,
+) -> DbResult<u64> {
+    Ok(sqlx::query("insert into vm_custom_template(cpu,memory,disk_size,disk_type,disk_interface,pricing_id,ip4_count,ip6_count,cpu_mfg,cpu_arch,cpu_features,disk_iops_read,disk_iops_write,disk_mbps_read,disk_mbps_write,network_mbps,cpu_limit,transfer_gb,firewall_rule_limit) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id")
+        .bind(template.cpu)
+        .bind(template.memory)
+        .bind(template.disk_size)
+        .bind(template.disk_type)
+        .bind(template.disk_interface)
+        .bind(template.pricing_id)
+        .bind(template.ip4_count)
+        .bind(template.ip6_count)
+        .bind(&template.cpu_mfg)
+        .bind(&template.cpu_arch)
+        .bind(&template.cpu_features)
+        .bind(template.disk_iops_read)
+        .bind(template.disk_iops_write)
+        .bind(template.disk_mbps_read)
+        .bind(template.disk_mbps_write)
+        .bind(template.network_mbps)
+        .bind(template.cpu_limit)
+        .bind(template.transfer_gb)
+        .bind(template.firewall_rule_limit)
+        .fetch_one(ex)
+        .await?
+        .try_get(0)?)
+}
+
+async fn insert_subscription_on<'e>(
+    ex: impl sqlx::MySqlExecutor<'e>,
+    subscription: &Subscription,
+) -> DbResult<u64> {
+    let res = sqlx::query(
+        "INSERT INTO subscription (user_id, company_id, name, description, created, expires, is_active, is_setup, currency, interval_amount, interval_type, setup_fee, auto_renewal_enabled, external_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .bind(subscription.user_id)
+    .bind(subscription.company_id)
+    .bind(&subscription.name)
+    .bind(&subscription.description)
+    .bind(subscription.created)
+    .bind(subscription.expires)
+    .bind(subscription.is_active)
+    .bind(subscription.is_setup)
+    .bind(&subscription.currency)
+    .bind(subscription.interval_amount)
+    .bind(subscription.interval_type)
+    .bind(subscription.setup_fee)
+    .bind(subscription.auto_renewal_enabled)
+    .bind(&subscription.external_id)
+    .execute(ex)
+    .await?;
+    Ok(res.last_insert_id())
+}
+
+async fn insert_subscription_line_item_on<'e>(
+    ex: impl sqlx::MySqlExecutor<'e>,
+    line_item: &SubscriptionLineItem,
+) -> DbResult<u64> {
+    let res = sqlx::query(
+        "INSERT INTO subscription_line_item (subscription_id, subscription_type, name, description, amount, setup_amount, configuration, parent_line_item_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .bind(line_item.subscription_id)
+    .bind(line_item.subscription_type)
+    .bind(&line_item.name)
+    .bind(&line_item.description)
+    .bind(line_item.amount)
+    .bind(line_item.setup_amount)
+    .bind(&line_item.configuration)
+    .bind(line_item.parent_line_item_id)
+    .execute(ex)
+    .await?;
+    Ok(res.last_insert_id())
 }
 
 async fn lock_account_credit(
@@ -228,7 +458,35 @@ async fn account_credit_reserved<'e, E: sqlx::MySqlExecutor<'e>>(
 impl LNVpsDbMysql {
     pub async fn new(conn: &str) -> DbResult<Self> {
         let db = MySqlPool::connect(conn).await?;
-        Ok(Self { db })
+        let order_pool = Arc::new(
+            MySqlPoolOptions::new()
+                .max_connections(8)
+                .connect_lazy_with((*db.connect_options()).clone()),
+        );
+        Ok(Self { db, order_pool })
+    }
+
+    fn quoted_order(&self) -> Option<Arc<VmOrderQuoteRows>> {
+        VM_ORDER_QUOTE.with(|slot| {
+            let current = slot.borrow();
+            let (pool, rows) = current.as_ref()?;
+            Arc::ptr_eq(pool, &self.order_pool).then(|| rows.clone())
+        })
+    }
+
+    async fn find_vm_order(
+        &self,
+        user_id: u64,
+        order_id: [u8; 16],
+    ) -> DbResult<Option<VmOrderIdentity>> {
+        Ok(sqlx::query_as(
+            "SELECT request_digest, vm_id, subscription_id FROM vm_order_identity
+             WHERE user_id = ? AND order_id = ?",
+        )
+        .bind(user_id)
+        .bind(order_id.as_slice())
+        .fetch_optional(&self.db)
+        .await?)
     }
 
     pub async fn execute(&self, sql: &str) -> DbResult<()> {
@@ -421,6 +679,80 @@ impl LNVpsDbMysql {
 impl LNVpsDbBase for LNVpsDbMysql {
     async fn migrate(&self) -> DbResult<()> {
         migrate_locked(&self.db, &sqlx::migrate!()).await
+    }
+
+    async fn find_order_user(&self, pubkey: &[u8; 32]) -> DbResult<Option<u64>> {
+        Ok(sqlx::query_scalar("SELECT id FROM users WHERE pubkey = ?")
+            .bind(pubkey.as_slice())
+            .fetch_optional(&self.db)
+            .await?)
+    }
+
+    async fn claim_vm_order(
+        &self,
+        user_id: u64,
+        order_id: [u8; 16],
+        request_digest: [u8; 32],
+    ) -> DbResult<VmOrderClaim> {
+        if let Some(result) = self.find_vm_order(user_id, order_id).await? {
+            return Ok(VmOrderClaim::Existing(result));
+        }
+        let mut tx = self.order_pool.begin().await?;
+        match sqlx::query(
+            "INSERT INTO vm_order_identity (user_id, order_id, request_digest) VALUES (?, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(order_id.as_slice())
+        .bind(request_digest.as_slice())
+        .execute(&mut *tx)
+        .await
+        {
+            Ok(_) => Ok(VmOrderClaim::New(Box::new(MysqlVmOrder {
+                tx,
+                pool: self.order_pool.clone(),
+                user_id,
+                order_id,
+                rows: None,
+            }))),
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+                tx.rollback().await?;
+                let result = self
+                    .find_vm_order(user_id, order_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("Committed VM order identity disappeared"))?;
+                Ok(VmOrderClaim::Existing(result))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn lock_vm_order_result(
+        &self,
+        user_id: u64,
+        vm_id: u64,
+        subscription_id: u64,
+    ) -> DbResult<LockedVmOrderResult> {
+        // The separate pool leaves the normal pool free for the response's
+        // catalogue, IP and subscription reads while the ownership locks are held.
+        let mut tx = self.order_pool.begin().await?;
+        let vm = sqlx::query_as(
+            "SELECT v.* FROM vm v
+             JOIN subscription_line_item li ON li.id = v.subscription_line_item_id
+             JOIN subscription s ON s.id = li.subscription_id
+             WHERE v.id = ? AND v.user_id = ? AND v.deleted = 0
+               AND s.id = ? AND s.user_id = ?
+             LOCK IN SHARE MODE",
+        )
+        .bind(vm_id)
+        .bind(user_id)
+        .bind(subscription_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok(LockedVmOrderResult {
+            vm,
+            _lock: Box::new(tx),
+        })
     }
 
     async fn upsert_user(&self, pubkey: &[u8; 32]) -> DbResult<u64> {
@@ -2790,6 +3122,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_vm(&self, vm_id: u64) -> DbResult<Vm> {
+        if let Some(order) = self.quoted_order()
+            && order.vm.id == vm_id
+        {
+            return Ok(order.vm.clone());
+        }
         Ok(sqlx::query_as("select * from vm where id = ?")
             .bind(vm_id)
             .fetch_one(&self.db)
@@ -2806,20 +3143,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn insert_vm(&self, vm: &Vm) -> DbResult<u64> {
-        Ok(sqlx::query("insert into vm(host_id,user_id,image_id,template_id,custom_template_id,subscription_line_item_id,ssh_key_id,disk_id,mac_address,ref_code) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id")
-            .bind(vm.host_id)
-            .bind(vm.user_id)
-            .bind(vm.image_id)
-            .bind(vm.template_id)
-            .bind(vm.custom_template_id)
-            .bind(vm.subscription_line_item_id)
-            .bind(vm.ssh_key_id)
-            .bind(vm.disk_id)
-            .bind(&vm.mac_address)
-            .bind(&vm.ref_code)
-            .fetch_one(&self.db)
-            .await?
-            .try_get(0)?)
+        insert_vm_on(&self.db, vm).await
     }
 
     async fn insert_vm_with_id(&self, vm: &Vm) -> DbResult<u64> {
@@ -2955,6 +3279,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm> {
+        if let Some(order) = self.quoted_order()
+            && order.line_item.id == line_item_id
+        {
+            return Ok(order.vm.clone());
+        }
         Ok(
             sqlx::query_as("SELECT * FROM vm WHERE subscription_line_item_id = ? AND deleted = 0")
                 .bind(line_item_id)
@@ -3341,6 +3670,12 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_custom_vm_template(&self, id: u64) -> DbResult<VmCustomTemplate> {
+        if let Some(order) = self.quoted_order()
+            && let Some(template) = &order.custom_template
+            && template.id == id
+        {
+            return Ok(template.clone());
+        }
         Ok(
             sqlx::query_as("select * from vm_custom_template where id=?")
                 .bind(id)
@@ -3366,29 +3701,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn insert_custom_vm_template(&self, template: &VmCustomTemplate) -> DbResult<u64> {
-        Ok(sqlx::query("insert into vm_custom_template(cpu,memory,disk_size,disk_type,disk_interface,pricing_id,ip4_count,ip6_count,cpu_mfg,cpu_arch,cpu_features,disk_iops_read,disk_iops_write,disk_mbps_read,disk_mbps_write,network_mbps,cpu_limit,transfer_gb,firewall_rule_limit) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id")
-            .bind(template.cpu)
-            .bind(template.memory)
-            .bind(template.disk_size)
-            .bind(template.disk_type)
-            .bind(template.disk_interface)
-            .bind(template.pricing_id)
-            .bind(template.ip4_count)
-            .bind(template.ip6_count)
-            .bind(&template.cpu_mfg)
-            .bind(&template.cpu_arch)
-            .bind(&template.cpu_features)
-            .bind(template.disk_iops_read)
-            .bind(template.disk_iops_write)
-            .bind(template.disk_mbps_read)
-            .bind(template.disk_mbps_write)
-            .bind(template.network_mbps)
-            .bind(template.cpu_limit)
-            .bind(template.transfer_gb)
-            .bind(template.firewall_rule_limit)
-            .fetch_one(&self.db)
-            .await?
-            .try_get(0)?)
+        insert_custom_vm_template_on(&self.db, template).await
     }
 
     async fn update_custom_vm_template(&self, template: &VmCustomTemplate) -> DbResult<()> {
@@ -3792,6 +4105,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_vm_company_id(&self, vm_id: u64) -> DbResult<u64> {
+        if let Some(order) = self.quoted_order()
+            && order.vm.id == vm_id
+        {
+            return Ok(order.subscription.company_id);
+        }
         let company_id = sqlx::query_scalar::<_, u64>(
             "SELECT vhr.company_id 
              FROM vm v
@@ -4442,6 +4760,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_subscription(&self, id: u64) -> DbResult<Subscription> {
+        if let Some(order) = self.quoted_order()
+            && order.subscription.id == id
+        {
+            return Ok(order.subscription.clone());
+        }
         Ok(sqlx::query_as("SELECT * FROM subscription WHERE id = ?")
             .bind(id)
             .fetch_one(&self.db)
@@ -4488,49 +4811,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
     ) -> DbResult<(u64, Vec<u64>)> {
         let mut tx = self.db.begin().await?;
 
-        // Insert subscription
-        let res = sqlx::query(
-            "INSERT INTO subscription (user_id, company_id, name, description, created, expires, is_active, is_setup, currency, interval_amount, interval_type, setup_fee, auto_renewal_enabled, external_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(subscription.user_id)
-        .bind(subscription.company_id)
-        .bind(&subscription.name)
-        .bind(&subscription.description)
-        .bind(subscription.created)
-        .bind(subscription.expires)
-        .bind(subscription.is_active)
-        .bind(subscription.is_setup)
-        .bind(&subscription.currency)
-        .bind(subscription.interval_amount)
-        .bind(subscription.interval_type)
-        .bind(subscription.setup_fee)
-        .bind(subscription.auto_renewal_enabled)
-        .bind(&subscription.external_id)
-        .execute(&mut *tx)
-        .await?;
-
-        let subscription_id = res.last_insert_id();
+        let subscription_id = insert_subscription_on(&mut *tx, subscription).await?;
         let mut line_item_ids = Vec::with_capacity(line_items.len());
-
-        // Insert all line items with the subscription_id
         for line_item in &mut line_items {
             line_item.subscription_id = subscription_id;
-
-            let li_res = sqlx::query(
-                "INSERT INTO subscription_line_item (subscription_id, subscription_type, name, description, amount, setup_amount, configuration, parent_line_item_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-            )
-            .bind(line_item.subscription_id)
-            .bind(line_item.subscription_type)
-            .bind(&line_item.name)
-            .bind(&line_item.description)
-            .bind(line_item.amount)
-            .bind(line_item.setup_amount)
-            .bind(&line_item.configuration)
-            .bind(line_item.parent_line_item_id)
-            .execute(&mut *tx)
-            .await?;
-
-            line_item_ids.push(li_res.last_insert_id());
+            line_item_ids.push(insert_subscription_line_item_on(&mut *tx, line_item).await?);
         }
 
         tx.commit().await?;
@@ -4630,6 +4915,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
         &self,
         subscription_id: u64,
     ) -> DbResult<Vec<SubscriptionLineItem>> {
+        if let Some(order) = self.quoted_order()
+            && order.subscription.id == subscription_id
+        {
+            return Ok(vec![order.line_item.clone()]);
+        }
         Ok(
             sqlx::query_as("SELECT * FROM subscription_line_item WHERE subscription_id = ?")
                 .bind(subscription_id)
@@ -4648,6 +4938,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_subscription_by_line_item_id(&self, line_item_id: u64) -> DbResult<Subscription> {
+        if let Some(order) = self.quoted_order()
+            && order.line_item.id == line_item_id
+        {
+            return Ok(order.subscription.clone());
+        }
         Ok(sqlx::query_as(
             "SELECT s.* FROM subscription s
              INNER JOIN subscription_line_item sli ON sli.subscription_id = s.id
