@@ -9,12 +9,68 @@ use lnvps_api_common::{ApiDiskInterface, ApiDiskType};
 use lnvps_db::{PaymentMethod, VmCustomTemplate};
 
 use payments_rs::currency::{Currency, CurrencyAmount};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::{Uuid, Variant, Version};
 
-#[derive(Serialize, Deserialize)]
+/// The envelope shares the order identity field across both create routes.
+#[derive(Deserialize)]
+pub struct VmOrderRequest<T> {
+    #[serde(default, deserialize_with = "deserialize_order_id")]
+    pub order_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub order: T,
+}
+
+fn deserialize_order_id<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Uuid>, D::Error> {
+    let raw = String::deserialize(de)?;
+    let invalid = || serde::de::Error::custom("order_id must be a canonical lowercase UUIDv4");
+    let uuid = Uuid::parse_str(&raw).map_err(|_| invalid())?;
+    if uuid.get_version() != Some(Version::Random)
+        || uuid.get_variant() != Variant::RFC4122
+        || uuid.hyphenated().to_string() != raw
+    {
+        return Err(invalid());
+    }
+    Ok(Some(uuid))
+}
+
+/// A versioned digest distinguishes the two routes and their typed fields.
+#[derive(Serialize)]
+pub enum VmOrderPayload {
+    Standard(CreateVmRequest),
+    Custom(ApiCustomVmOrder),
+}
+
+impl VmOrderPayload {
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        let body = match self {
+            Self::Standard(_) => serde_json::to_vec(self)?,
+            Self::Custom(order) => {
+                let mut order = order.clone();
+                // Use the same CPU selector interpretation as placement. A
+                // feature list describes a set of requirements on the host.
+                let spec = VmCustomTemplate::from(order.spec.clone());
+                order.spec.cpu_mfg = Some(spec.cpu_mfg.to_string());
+                order.spec.cpu_arch = Some(spec.cpu_arch.to_string());
+                order.spec.cpu_feature =
+                    spec.cpu_features.iter().map(ToString::to_string).collect();
+                order.spec.cpu_feature.sort_unstable();
+                order.spec.cpu_feature.dedup();
+                serde_json::to_vec(&Self::Custom(order))?
+            }
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"vm-order-request:v1\0");
+        digest.update(body);
+        Ok(digest.finalize().into())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ApiCustomVmOrder {
     #[serde(flatten)]
     pub spec: ApiCustomVmRequest,
@@ -28,6 +84,9 @@ pub struct ApiTemplatesResponse {
     pub templates: Vec<ApiVmTemplate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_template: Option<Vec<ApiCustomTemplateParams>>,
+    /// Both VM create routes honour account-scoped order IDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub honours_order_id: Option<bool>,
 }
 
 impl ApiTemplatesResponse {

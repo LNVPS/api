@@ -151,6 +151,50 @@ impl From<anyhow::Error> for DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
+/// A VM order's rows before the database assigns their IDs.
+pub struct NewVmOrder {
+    pub vm: Vm,
+    pub subscription: Subscription,
+    pub line_item: SubscriptionLineItem,
+    pub custom_template: Option<VmCustomTemplate>,
+}
+
+/// The durable result of a previously committed order.
+#[derive(sqlx::FromRow)]
+pub struct VmOrderIdentity {
+    pub request_digest: Vec<u8>,
+    pub vm_id: u64,
+    pub subscription_id: u64,
+}
+
+/// The original VM with shared locks on its ownership and subscription
+/// relationship. Dropping the value releases the locks.
+pub struct LockedVmOrderResult {
+    pub vm: Vm,
+    pub(crate) _lock: Box<dyn Send>,
+}
+
+pub enum VmOrderClaim {
+    Existing(VmOrderIdentity),
+    New(Box<dyn VmOrderTransaction>),
+}
+
+pub type VmOrderCreditCheck<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+
+/// Dropping an uncommitted claim rolls back the key and every staged row.
+#[async_trait]
+pub trait VmOrderTransaction: Send {
+    async fn stage(&mut self, order: NewVmOrder) -> DbResult<Vm>;
+
+    fn subscription(&self) -> DbResult<&Subscription>;
+
+    /// Run the existing renewal quote with visibility of this order's staged rows.
+    async fn check_credit(&mut self, check: VmOrderCreditCheck<'_>) -> bool;
+
+    async fn commit(self: Box<Self>) -> DbResult<()>;
+}
+
 #[async_trait]
 pub trait LNVpsDbBase: Send + Sync {
     /// Migrate database
@@ -195,6 +239,31 @@ pub trait LNVpsDbBase: Send + Sync {
 
     /// Get a user by id
     async fn get_user(&self, id: u64) -> DbResult<User>;
+
+    /// Resolve an authenticated identity without attempting an account insert.
+    async fn find_order_user(&self, _pubkey: &[u8; 32]) -> DbResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Claim the account-scoped VM order or read the committed result.
+    async fn claim_vm_order(
+        &self,
+        _user_id: u64,
+        _order_id: [u8; 16],
+        _request_digest: [u8; 32],
+    ) -> DbResult<VmOrderClaim> {
+        Err(anyhow!("VM order identity is unavailable").into())
+    }
+
+    /// Keep ownership and linkage stable while the keyed response is assembled.
+    async fn lock_vm_order_result(
+        &self,
+        _user_id: u64,
+        _vm_id: u64,
+        _subscription_id: u64,
+    ) -> DbResult<LockedVmOrderResult> {
+        Err(anyhow!("VM order identity is unavailable").into())
+    }
 
     /// Update user record
     async fn update_user(&self, user: &User) -> DbResult<()>;
