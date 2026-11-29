@@ -14,7 +14,8 @@ services:
       RELAY_URL: "${HOSTNAME}"
       RELAY_PORT: "3355"
       RELAY_BIND_ADDRESS: "0.0.0.0"
-      DB_ENGINE: "badger"
+      DB_ENGINE: "lmdb"
+      LMDB_MAPSIZE: "805306368"
       BLOSSOM_PATH: "blossom/"
       # Every var below down to IMPORT_START_DATE is read with HAVEN's `getEnv`,
       # which is `log.Fatalf` on unset — one at a time, so a missing one looks
