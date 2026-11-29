@@ -1,18 +1,15 @@
 services:
   appweaver:
-    image: ghcr.io/getappweaver/core:alpine-v14.27.4@sha256:1ecd9562ce8cd7e005093a0442599503fee2b6d4c8856c3994e42c3246f4a8e2
+    image: ghcr.io/getappweaver/core@sha256:48f535bb8afce737bc254b7c8ad5eca356f4309f1b06fd525cec4d321a897e81
     user: "1000"
     resources: { cpu: 1, memory: 2Gi }
     ports:
       - { name: http, container: 5551, protocol: http, expose: ingress }
     env:
-      # Pin the source fetched into the volume as well as the runtime image.
-      # Existing checkouts must be upgraded explicitly; mismatches fail startup.
-      APPWEAVER_GIT_SHA: "88e8cb53b4119461738887c4d5a72c7cc5d17e3d"
       BOT_SETUP_UI_ORIGIN: "https://${HOSTNAME}"
       BOT_MASTER_PUBKEY: "${master_pubkey}"
     volumes:
-      - { name: workspace, path: /workspace/appweaver, size: 20Gi, label: files }
+      - { name: workspace, path: /workspace, size: 20Gi, label: files }
     scratch:
       - { path: /tmp, size: 256Mi }
     backup:
