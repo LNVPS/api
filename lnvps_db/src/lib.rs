@@ -1219,6 +1219,7 @@ pub trait LNVpsDbBase: Send + Sync {
         now: DateTime<Utc>,
     ) -> DbResult<Vec<SubscriptionPayment>>;
     async fn update_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()>;
+    async fn delete_collecting_subscription_payment(&self, id: &Vec<u8>) -> DbResult<()>;
     async fn gateway_payment_stats(
         &self,
         company_id: u64,

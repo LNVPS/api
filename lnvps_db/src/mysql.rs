@@ -123,7 +123,7 @@ async fn insert_subscription_payment_with<'e, E: sqlx::MySqlExecutor<'e>>(
     payment: &SubscriptionPayment,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO subscription_payment (id, subscription_id, user_id, created, expires, amount, currency, payment_method, payment_type, external_data, external_id, is_paid, rate, tax, processing_fee, time_value, metadata, paid_at, tax_rate, tax_country_code, tax_treatment, tax_evidence, tax_breakdown, refunded_payment_id, renewal_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO subscription_payment (id, subscription_id, user_id, created, expires, amount, currency, payment_method, payment_type, external_data, external_id, is_paid, rate, tax, processing_fee, time_value, metadata, paid_at, tax_rate, tax_country_code, tax_treatment, tax_evidence, tax_breakdown, refunded_payment_id, renewal_source, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&payment.id)
     .bind(payment.subscription_id)
@@ -150,6 +150,7 @@ async fn insert_subscription_payment_with<'e, E: sqlx::MySqlExecutor<'e>>(
     .bind(&payment.tax_breakdown)
     .bind(&payment.refunded_payment_id)
     .bind(payment.renewal_source)
+    .bind(payment.status)
     .execute(ex)
     .await?;
 
@@ -4876,10 +4877,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
         now: DateTime<Utc>,
     ) -> DbResult<Vec<SubscriptionPayment>> {
         Ok(sqlx::query_as(
-            "SELECT * FROM subscription_payment WHERE is_paid = 0 AND expires < ? AND external_id LIKE 'pgw:%' AND payment_type != ? ORDER BY expires LIMIT 500",
+            "SELECT * FROM subscription_payment WHERE is_paid = 0 AND expires < ? AND external_id LIKE 'pgw:%' AND payment_type != ? AND status != ? ORDER BY expires LIMIT 500",
         )
         .bind(now)
         .bind(crate::SubscriptionPaymentType::Refund)
+        .bind(crate::PaymentStatus::Collecting)
         .fetch_all(&self.db)
         .await?)
     }
@@ -4937,9 +4939,18 @@ impl LNVpsDbBase for LNVpsDbMysql {
         Ok(())
     }
 
+    async fn delete_collecting_subscription_payment(&self, id: &Vec<u8>) -> DbResult<()> {
+        sqlx::query("DELETE FROM subscription_payment WHERE id = ? AND is_paid = 0 AND status = ?")
+            .bind(id)
+            .bind(crate::PaymentStatus::Collecting)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     async fn update_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()> {
         sqlx::query(
-            "UPDATE subscription_payment SET subscription_id = ?, user_id = ?, created = ?, expires = ?, amount = ?, currency = ?, payment_method = ?, payment_type = ?, external_data = ?, external_id = ?, is_paid = ?, rate = ?, tax = ?, processing_fee = ?, time_value = ?, metadata = ? WHERE id = ?"
+            "UPDATE subscription_payment SET subscription_id = ?, user_id = ?, created = ?, expires = ?, amount = ?, currency = ?, payment_method = ?, payment_type = ?, external_data = ?, external_id = ?, is_paid = ?, rate = ?, tax = ?, processing_fee = ?, time_value = ?, metadata = ?, status = ? WHERE id = ?"
         )
         .bind(payment.subscription_id)
         .bind(payment.user_id)
@@ -4957,6 +4968,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(payment.processing_fee)
         .bind(payment.time_value)
         .bind(&payment.metadata)
+        .bind(payment.status)
         .bind(&payment.id)
         .execute(&self.db)
         .await?;

@@ -2005,6 +2005,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         })
         .await

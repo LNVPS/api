@@ -1659,6 +1659,7 @@ impl SubscriptionHandler {
                 tax_evidence,
                 tax_breakdown,
                 refunded_payment_id: None,
+                status: Default::default(),
             });
         }
         let credit_covered = credit_amount(credit);
@@ -1730,6 +1731,7 @@ impl SubscriptionHandler {
                 tax_evidence,
                 tax_breakdown,
                 refunded_payment_id: None,
+                status: Default::default(),
             });
         }
         if matches!(method, PaymentMethod::Revolut | PaymentMethod::Stripe)
@@ -1778,6 +1780,7 @@ impl SubscriptionHandler {
                 tax_evidence,
                 tax_breakdown,
                 refunded_payment_id: None,
+                status: Default::default(),
             });
         }
         Ok(match method {
@@ -1863,6 +1866,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Revolut => {
@@ -1970,6 +1974,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::OnChain => {
@@ -2050,6 +2055,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::FixedFloat => {
@@ -2122,6 +2128,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Paypal => bail!("PayPal not implemented"),
@@ -2584,6 +2591,7 @@ impl SubscriptionHandler {
                 tax_evidence,
                 tax_breakdown,
                 refunded_payment_id: None,
+                status: Default::default(),
             });
         }
         let credit_covered = credit_amount(credit);
@@ -2631,6 +2639,7 @@ impl SubscriptionHandler {
                     tax_evidence,
                     tax_breakdown,
                     refunded_payment_id: None,
+                    status: Default::default(),
                 });
             }
         }
@@ -2690,6 +2699,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Revolut => {
@@ -2773,6 +2783,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::OnChain => {
@@ -2831,6 +2842,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::FixedFloat => {
@@ -2882,6 +2894,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Paypal => bail!("PayPal not implemented"),
@@ -3513,6 +3526,8 @@ pub(crate) mod revolut_offline_tests {
         charged: Mutex<Vec<(String, String, u64)>>,
         created_subscription: Mutex<bool>,
         created_order: Mutex<bool>,
+        pub(crate) crash_after_charge: Mutex<bool>,
+        pub(crate) fail_charge: Mutex<bool>,
     }
 
     impl FiatPaymentService for MockFiat {
@@ -3563,7 +3578,15 @@ pub(crate) mod revolut_offline_tests {
                 payment_method_id.to_string(),
                 amount.value(),
             ));
-            Box::pin(async {
+            let crash = *self.crash_after_charge.lock().unwrap();
+            let fail = *self.fail_charge.lock().unwrap();
+            Box::pin(async move {
+                if fail {
+                    anyhow::bail!("card declined");
+                }
+                if crash {
+                    anyhow::bail!("connection lost");
+                }
                 Ok(FiatPaymentInfo {
                     external_id: "charge_mock".to_string(),
                     raw_data: "{}".to_string(),
@@ -3772,6 +3795,164 @@ pub(crate) mod revolut_offline_tests {
         assert_eq!(
             db.list_subscription_payments(sub_id).await.unwrap().len(),
             before
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_after_gateway_charge_is_replayed_with_the_same_key_not_charged_twice() {
+        let (db, sub, fake, _user, sub_id) = gateway_setup("revolut", Some(77)).await;
+        *fake.crash_after_charge.lock().unwrap() = true;
+        assert!(
+            sub.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .is_err()
+        );
+        let rows = db.list_subscription_payments(sub_id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_collecting());
+        assert_eq!(fake.charges.lock().unwrap()[0].payment_id, rows[0].id);
+
+        *fake.crash_after_charge.lock().unwrap() = false;
+        let payment = sub
+            .renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .unwrap();
+        let rows = db.list_subscription_payments(sub_id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(payment.id, rows[0].id);
+        assert!(!rows[0].is_collecting());
+        assert!(rows[0].external_id.is_some());
+        let charges = fake.charges.lock().unwrap();
+        assert!(charges.iter().all(|c| c.payment_id == rows[0].id));
+    }
+
+    #[tokio::test]
+    async fn crash_after_direct_revolut_charge_blocks_a_second_charge() {
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        *fiat.crash_after_charge.lock().unwrap() = true;
+        sub.set_revolut_for_test(fiat.clone());
+        assert!(
+            sub.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fiat.charged.lock().unwrap().len(), 1);
+        *fiat.crash_after_charge.lock().unwrap() = false;
+        assert!(
+            sub.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fiat.charged.lock().unwrap().len(), 1);
+        assert_eq!(
+            db.list_subscription_payments(sub_id).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn declined_direct_revolut_charge_leaves_no_row_and_can_retry() {
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        *fiat.fail_charge.lock().unwrap() = true;
+        sub.set_revolut_for_test(fiat.clone());
+        async fn renew(s: &SubscriptionHandler, sub_id: u64) -> Result<SubscriptionPayment> {
+            s.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+        }
+        assert!(renew(&sub, sub_id).await.is_err());
+        assert!(
+            db.list_subscription_payments(sub_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        *fiat.fail_charge.lock().unwrap() = false;
+        assert!(renew(&sub, sub_id).await.is_ok());
+        assert_eq!(fiat.charged.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn crash_after_gateway_upgrade_charge_is_replayed_not_charged_twice() {
+        let (db, sub, fake, _user, sub_id) = gateway_setup("revolut", Some(77)).await;
+        let user_id = db.get_subscription(sub_id).await.unwrap().user_id;
+        let tax_details = sub
+            .pricing_engine()
+            .determine_tax(user_id, 500, 1)
+            .await
+            .unwrap();
+        let p = NewPaymentInfo {
+            amount: 500,
+            currency: Currency::EUR,
+            rate: lnvps_api_common::TickerRate {
+                ticker: lnvps_api_common::Ticker::btc_rate("EUR").unwrap(),
+                rate: 100_000.0,
+            },
+            time_value: 0,
+            new_expiry: Default::default(),
+            tax: 0,
+            tax_details,
+            processing_fee: 0,
+        };
+        async fn run(
+            s: &SubscriptionHandler,
+            sub_id: u64,
+            user_id: u64,
+            p: &NewPaymentInfo,
+        ) -> Result<SubscriptionPayment> {
+            s.price_to_payment_for_subscription(
+                sub_id,
+                user_id,
+                "upgrade".to_string(),
+                PaymentMethod::Revolut,
+                CostResult::New(p.clone()),
+                SubscriptionPaymentType::Upgrade,
+                None,
+                RenewMode::Saved { method_id: None },
+                false,
+            )
+            .await
+        }
+        *fake.crash_after_charge.lock().unwrap() = true;
+        assert!(run(&sub, sub_id, user_id, &p).await.is_err());
+        *fake.crash_after_charge.lock().unwrap() = false;
+        let paid = run(&sub, sub_id, user_id, &p).await.unwrap();
+        assert_eq!(
+            db.list_subscription_payments(sub_id).await.unwrap().len(),
+            1
+        );
+        assert!(
+            fake.charges
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.payment_id == paid.id)
         );
     }
 
@@ -4580,6 +4761,8 @@ pub(crate) mod revolut_offline_tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         }
     }

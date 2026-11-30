@@ -1932,6 +1932,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
         let vm = ApiVmPayment::from_subscription_payment(payment.clone(), 1).unwrap();
@@ -1971,6 +1972,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         }
     }
@@ -2105,6 +2107,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
 

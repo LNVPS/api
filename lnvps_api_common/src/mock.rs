@@ -4029,6 +4029,7 @@ impl LNVpsDbBase for MockDb {
             tax_evidence: payment.tax_evidence.clone(),
             tax_breakdown: payment.tax_breakdown.clone(),
             refunded_payment_id: payment.refunded_payment_id.clone(),
+
             company_id: 0,
             company_name: String::new(),
             company_base_currency: "EUR".to_string(),
@@ -4047,6 +4048,12 @@ impl LNVpsDbBase for MockDb {
     async fn insert_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()> {
         let mut payments = self.subscription_payments.lock().await;
         payments.push(payment.clone());
+        Ok(())
+    }
+
+    async fn delete_collecting_subscription_payment(&self, id: &Vec<u8>) -> DbResult<()> {
+        let mut payments = self.subscription_payments.lock().await;
+        payments.retain(|p| !(p.id == *id && p.is_collecting()));
         Ok(())
     }
 
@@ -4070,6 +4077,7 @@ impl LNVpsDbBase for MockDb {
             p.processing_fee = payment.processing_fee;
             p.time_value = payment.time_value;
             p.metadata = payment.metadata.clone();
+            p.status = payment.status;
             Ok(())
         } else {
             Err(anyhow!("Subscription payment not found").into())
@@ -9134,6 +9142,7 @@ impl lnvps_db::AdminDb for MockDb {
                     tax_evidence: payment.tax_evidence.clone(),
                     tax_breakdown: payment.tax_breakdown.clone(),
                     refunded_payment_id: payment.refunded_payment_id.clone(),
+
                     company_id: cid,
                     company_name: company.name.clone(),
                     company_base_currency: company.base_currency.clone(),
@@ -10471,6 +10480,8 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         }
     }
@@ -13336,6 +13347,8 @@ mod marketplace_tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         };
         db.insert_subscription_payment(&payment).await.unwrap();

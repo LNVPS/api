@@ -905,6 +905,7 @@ async fn admin_record_external_payment(
         tax_evidence: None,
         tax_breakdown: None,
         refunded_payment_id: None,
+        status: Default::default(),
     };
     price_external_payment(&this, &mut payment).await?;
     this.db
@@ -1211,6 +1212,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         })
         .await

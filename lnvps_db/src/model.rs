@@ -2049,6 +2049,10 @@ pub fn onchain_address_hash(address: &str) -> Vec<u8> {
 }
 
 impl SubscriptionPayment {
+    pub fn is_collecting(&self) -> bool {
+        !self.is_paid && self.status == PaymentStatus::Collecting
+    }
+
     pub fn onchain_receive_address(&self) -> Option<String> {
         match self.payment_method {
             PaymentMethod::OnChain => Some(self.external_data.as_str().to_string()),
@@ -3542,6 +3546,14 @@ impl AdminAction {
 // Subscription Billing System - Recurring services (LIR, ASN, etc.)
 // ============================================================================
 
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PaymentStatus {
+    #[default]
+    Pending = 0,
+    Collecting = 1,
+}
+
 /// Subscription payment type (Purchase or Renewal)
 #[derive(Type, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[repr(u16)]
@@ -3856,6 +3868,8 @@ pub struct SubscriptionPayment {
     /// [`RenewalSource`].
     #[sqlx(default)]
     pub renewal_source: Option<RenewalSource>,
+    #[sqlx(default)]
+    pub status: PaymentStatus,
 }
 
 /// One subscription due to renew, with everything needed to say whether it
@@ -4070,6 +4084,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
         assert_eq!(

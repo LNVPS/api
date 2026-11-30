@@ -1,0 +1,2 @@
+ALTER TABLE subscription_payment
+    ADD COLUMN status TINYINT UNSIGNED NOT NULL DEFAULT 0;
