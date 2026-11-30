@@ -1,0 +1,22 @@
+services:
+  appweaver:
+    image: ghcr.io/getappweaver/core@sha256:48f535bb8afce737bc254b7c8ad5eca356f4309f1b06fd525cec4d321a897e81
+    user: "1000"
+    resources: { cpu: 1, memory: 2Gi }
+    ports:
+      - { name: http, container: 5551, protocol: http, expose: ingress }
+    env:
+      BOT_SETUP_UI_ORIGIN: "https://${HOSTNAME}"
+      BOT_MASTER_PUBKEY: "${master_pubkey}"
+    volumes:
+      - { name: workspace, path: /workspace, size: 20Gi, label: files }
+    scratch:
+      - { path: /tmp, size: 256Mi }
+    backup:
+      volume: workspace
+      # Core and plugins keep SQLite databases alongside credentials and files.
+      quiesce: true
+config:
+  - { name: master_pubkey, label: "Master pubkey (64-character lowercase hex)", type: string,
+      required: true, pattern: "[0-9a-f]{64}" }
+backup: { schedule: "0 3 * * *", retention: 7 }

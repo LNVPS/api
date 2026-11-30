@@ -840,6 +840,33 @@ where the image allows it.
 
 ---
 
+## AppWeaver: AI-powered app hub
+
+AppWeaver builds and runs apps with AI, with a web UI and Nostr bot interface.
+
+- **Image:** `ghcr.io/getappweaver/core@sha256:48f535bb8afce737bc254b7c8ad5eca356f4309f1b06fd525cec4d321a897e81`
+  (AppWeaver 14.29.1, `linux/amd64`). Fresh boot copies the prebuilt installation
+  into the volume; restarts and container replacements reuse it. The digest pins
+  the initial seed; an explicit `/bot update` can advance the persistent checkout.
+- **Owner setup:** supply the owner's 64-character lowercase hex Nostr pubkey as
+  `master_pubkey`. Open `/setup` and authenticate with the matching NIP-98
+  signature. HTTP port 5551 is served through the platform's HTTPS ingress.
+- **Storage and backups:** the 20Gi volume at `/workspace` holds the installation
+  in `appweaver/` and parent configuration in `.appweaver/`, keeping both writable
+  with a read-only root filesystem. Daily backups at 03:00 UTC retain seven runs
+  and stop the service during the copy (`quiesce: true`). Preserve encryption key
+  material alongside backups.
+- **Health:** `GET /api/health` returns `{ ok: true, version: ... }` even in setup
+  mode. This checks HTTP availability, not provider or networking functionality.
+
+See the pinned [AppWeaver Alpine guide](https://github.com/getappweaver/core/blob/bd6137791dfaa45b7cac30e056361861452ea80c/ALPINE_DOCKER.md)
+for networking, upgrades and old-volume migration.
+
+**Document:** [`catalog/appweaver.yaml`](../catalog/appweaver.yaml).
+`scripts/app-catalog-test.sh catalog/appweaver.yaml` starts it locally.
+
+---
+
 ## YALR: LLM router
 
 - **Image:** `voidic/yalr` (official, built from the repo on every push to
