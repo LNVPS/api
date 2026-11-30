@@ -139,6 +139,7 @@ impl SubscriptionHandler {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn charge_gateway_saved_method(
         &self,
+        payment_id: Vec<u8>,
         company_id: u64,
         method: PaymentMethod,
         saved: &UserPaymentMethod,
@@ -156,10 +157,9 @@ impl SubscriptionHandler {
         ) else {
             bail!("Saved payment method is not held by the payment gateway");
         };
-        let payment_id: [u8; 32] = rand::random();
         let charge = gateway
             .charge_saved_method(GatewaySavedCharge {
-                payment_id: payment_id.to_vec(),
+                payment_id: payment_id.clone(),
                 gateway_method_id,
                 amount,
                 currency: currency.to_string(),
@@ -173,7 +173,7 @@ impl SubscriptionHandler {
             })
             .await?;
         Ok(GatewayCardCharge {
-            payment_id: payment_id.to_vec(),
+            payment_id,
             external_id: charge.external_id,
         })
     }
