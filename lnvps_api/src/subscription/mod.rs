@@ -3976,6 +3976,39 @@ pub(crate) mod revolut_offline_tests {
     }
 
     #[tokio::test]
+    async fn stale_collecting_row_is_listed_and_does_not_block_a_new_charge() {
+        use lnvps_db::PaymentStatus;
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        *fiat.crash_after_charge.lock().unwrap() = true;
+        sub.set_revolut_for_test(fiat.clone());
+        let renew = |s: &SubscriptionHandler| {
+            let s = s.clone();
+            async move {
+                s.renew_subscription_with_mode(
+                    sub_id,
+                    PaymentMethod::Revolut,
+                    1,
+                    RenewMode::Saved { method_id: None },
+                )
+                .await
+            }
+        };
+        assert!(renew(&sub).await.is_err());
+        {
+            let mut rows = db.subscription_payments.lock().await;
+            rows[0].created = Utc::now() - chrono::Duration::hours(48);
+            assert_eq!(rows[0].status, PaymentStatus::Collecting);
+        }
+        let all = db.list_subscription_payments(sub_id).await.unwrap();
+        let stale = saved_charge::stale_collecting(&all, Utc::now() - chrono::Duration::hours(24));
+        assert_eq!(stale.len(), 1);
+        *fiat.crash_after_charge.lock().unwrap() = false;
+        assert!(renew(&sub).await.is_ok());
+        assert_eq!(fiat.charged.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn legacy_saved_method_without_gateway_id_still_charges_in_process() {
         let (db, mut sub, fake, _user, sub_id) = gateway_setup("revolut", None).await;
         let fiat = Arc::new(MockFiat::default());

@@ -39,6 +39,16 @@ pub(crate) struct Collecting {
     pub replayed: bool,
 }
 
+pub(crate) fn stale_collecting(
+    payments: &[SubscriptionPayment],
+    horizon: chrono::DateTime<Utc>,
+) -> Vec<&SubscriptionPayment> {
+    payments
+        .iter()
+        .filter(|p| p.is_collecting() && p.created <= horizon)
+        .collect()
+}
+
 pub(crate) fn charge_definitely_rejected(err: &Error) -> bool {
     if err.chain().any(|e| e.is::<ChargeRejected>()) {
         return true;
@@ -71,22 +81,29 @@ impl SubscriptionHandler {
         mut payment: SubscriptionPayment,
     ) -> Result<Collecting> {
         let horizon = Utc::now() - chrono::Duration::seconds(COLLECTING_REPLAY_SECS);
-        let unfinished = self
+        let all = self
             .db()
             .list_subscription_payments(payment.subscription_id)
-            .await?
-            .into_iter()
-            .find(|p| {
-                p.is_collecting()
-                    && p.created > horizon
-                    && p.payment_method == payment.payment_method
-                    && p.payment_type == payment.payment_type
-                    && p.amount == payment.amount
-                    && p.tax == payment.tax
-                    && p.currency == payment.currency
-                    && p.time_value == payment.time_value
-                    && p.metadata == payment.metadata
-            });
+            .await?;
+        for stale in stale_collecting(&all, horizon) {
+            warn!(
+                "Subscription {} has a collecting payment {} older than {}s that was never settled; check the provider before charging again",
+                stale.subscription_id,
+                hex::encode(&stale.id),
+                COLLECTING_REPLAY_SECS
+            );
+        }
+        let unfinished = all.into_iter().find(|p| {
+            p.is_collecting()
+                && p.created > horizon
+                && p.payment_method == payment.payment_method
+                && p.payment_type == payment.payment_type
+                && p.amount == payment.amount
+                && p.tax == payment.tax
+                && p.currency == payment.currency
+                && p.time_value == payment.time_value
+                && p.metadata == payment.metadata
+        });
         if let Some(prior) = unfinished {
             return Ok(Collecting {
                 payment: prior,
