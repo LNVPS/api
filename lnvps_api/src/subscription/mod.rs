@@ -1933,7 +1933,7 @@ impl SubscriptionHandler {
                             currency: converted_currency.to_string(),
                             description: desc.clone(),
                         });
-                        (None, "{}".to_string())
+                        (None, gateway_card::GATEWAY_CARD_EXTERNAL_DATA.to_string())
                     }
                     RenewMode::FixedFloat { .. } => {
                         bail!("A coin cannot be used with this payment method")
@@ -2519,6 +2519,7 @@ impl SubscriptionHandler {
         };
         ensure_credit_funded_if_hourly(&subscription, credit.as_ref(), p.amount, p.tax)?;
         let reservation = self.reserve_credit(credit.as_ref()).await?;
+        let mut pending: Option<PendingCharge> = None;
         let created = async {
             let payment = self
                 .build_priced_payment(
@@ -2531,10 +2532,10 @@ impl SubscriptionHandler {
                     metadata,
                     &mode,
                     credit.as_ref(),
+                    &mut pending,
                 )
                 .await?;
-            self.db.insert_subscription_payment(&payment).await?;
-            Ok::<_, anyhow::Error>(payment)
+            self.persist_and_charge(payment, pending.take()).await
         }
         .await;
         let mut payment = match created {
@@ -2564,6 +2565,7 @@ impl SubscriptionHandler {
         metadata: Option<serde_json::Value>,
         mode: &RenewMode,
         credit: Option<&AppliedCredit>,
+        pending: &mut Option<PendingCharge>,
     ) -> Result<SubscriptionPayment> {
         // Record the tax values on the payment. Single line item, so the
         // breakdown has exactly one entry.
@@ -2739,30 +2741,40 @@ impl SubscriptionHandler {
                             .ok_or_else(|| anyhow::anyhow!("Revolut method missing customer id"))?
                             .into();
                         let payment_method_id: String = method.external_id.clone().into();
-                        let info = rev
-                            .charge_subscription(
-                                &customer_id,
-                                &payment_method_id,
+                        *pending = Some(PendingCharge {
+                            kind: ChargeKind::Revolut {
+                                customer_id,
+                                payment_method_id,
                                 order_amount,
-                                &desc,
-                            )
-                            .await?;
-                        (info.external_id, info.raw_data)
+                            },
+                            company_id: priced_company_id,
+                            method: PaymentMethod::Revolut,
+                            subscription_id,
+                            user_id,
+                            payment_type,
+                            amount: external_amount,
+                            tax: p.tax,
+                            currency: p.currency.to_string(),
+                            description: desc.clone(),
+                        });
+                        (None, gateway_card::GATEWAY_CARD_EXTERNAL_DATA.to_string())
                     }
                     RenewMode::FixedFloat { .. } => {
                         bail!("A coin cannot be used with this payment method")
                     }
                     RenewMode::Interactive { save_card } => {
-                        self.create_revolut_order(
-                            rev,
-                            &subscription,
-                            &user,
-                            payment_type,
-                            &desc,
-                            order_amount,
-                            *save_card,
-                        )
-                        .await?
+                        let (id, raw) = self
+                            .create_revolut_order(
+                                rev,
+                                &subscription,
+                                &user,
+                                payment_type,
+                                &desc,
+                                order_amount,
+                                *save_card,
+                            )
+                            .await?;
+                        (Some(id), raw)
                     }
                 };
                 let new_id: [u8; 32] = rand::random();
@@ -2780,7 +2792,7 @@ impl SubscriptionHandler {
                     payment_method: method,
                     payment_type,
                     external_data: raw_data.into(),
-                    external_id: Some(external_id),
+                    external_id,
                     is_paid: false,
                     rate: p.rate.rate,
                     time_value: Some(p.time_value),
@@ -3910,8 +3922,10 @@ pub(crate) mod revolut_offline_tests {
     }
 
     #[tokio::test]
-    async fn crash_after_gateway_upgrade_charge_is_replayed_not_charged_twice() {
-        let (db, sub, fake, _user, sub_id) = gateway_setup("revolut", Some(77)).await;
+    async fn crash_after_direct_revolut_upgrade_charge_blocks_a_second_charge() {
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        sub.set_revolut_for_test(fiat.clone());
         let user_id = db.get_subscription(sub_id).await.unwrap().user_id;
         let tax_details = sub
             .pricing_engine()
@@ -3950,20 +3964,14 @@ pub(crate) mod revolut_offline_tests {
             )
             .await
         }
-        *fake.crash_after_charge.lock().unwrap() = true;
+        *fiat.crash_after_charge.lock().unwrap() = true;
         assert!(run(&sub, sub_id, user_id, &p).await.is_err());
-        *fake.crash_after_charge.lock().unwrap() = false;
-        let paid = run(&sub, sub_id, user_id, &p).await.unwrap();
+        *fiat.crash_after_charge.lock().unwrap() = false;
+        assert!(run(&sub, sub_id, user_id, &p).await.is_err());
+        assert_eq!(fiat.charged.lock().unwrap().len(), 1);
         assert_eq!(
             db.list_subscription_payments(sub_id).await.unwrap().len(),
             1
-        );
-        assert!(
-            fake.charges
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|c| c.payment_id == paid.id)
         );
     }
 

@@ -1,9 +1,11 @@
-use super::gateway_card::GATEWAY_CARD_EXTERNAL_DATA;
 use super::SubscriptionHandler;
+use super::gateway_card::GATEWAY_CARD_EXTERNAL_DATA;
 use anyhow::{Error, Result, bail};
 use chrono::Utc;
 use lnvps_api_common::ChargeRejected;
-use lnvps_db::{PaymentMethod, PaymentStatus, SubscriptionPayment, SubscriptionPaymentType, UserPaymentMethod};
+use lnvps_db::{
+    PaymentMethod, PaymentStatus, SubscriptionPayment, SubscriptionPaymentType, UserPaymentMethod,
+};
 use log::warn;
 use payments_rs::currency::CurrencyAmount;
 
