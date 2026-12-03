@@ -123,6 +123,22 @@ impl Default for RenewMode {
     }
 }
 
+/// Whether a renewal request only produces an invoice the customer pays
+/// themselves, which is harmless if left unpaid: an interactive Lightning
+/// invoice or on-chain address with no discount code. Anything not positively
+/// recognised here (saved or automatic collection, card checkouts, swaps,
+/// other gateways, discounted orders) keeps the plain renewal path.
+fn is_customer_paid_request(
+    method: PaymentMethod,
+    mode: &RenewMode,
+    discount_code: Option<&str>,
+) -> bool {
+    discount_code.is_none()
+        // `save_card` only affects card checkouts.
+        && matches!(mode, RenewMode::Interactive { .. })
+        && matches!(method, PaymentMethod::Lightning | PaymentMethod::OnChain)
+}
+
 /// Whether `coin` may be paid on a FixedFloat payment method config. An empty
 /// `supported_currencies` accepts every coin the swap provider supports.
 pub(crate) fn fixedfloat_coin_accepted(
@@ -1068,6 +1084,11 @@ impl SubscriptionHandler {
         mode: RenewMode,
         discount_code: Option<String>,
     ) -> Result<SubscriptionPayment> {
+        if is_customer_paid_request(method, &mode, discount_code.as_deref()) {
+            return self
+                .renew_customer_paid(subscription_id, method, intervals, mode)
+                .await;
+        }
         self.renew_subscription_inner(
             subscription_id,
             method,
@@ -1077,6 +1098,130 @@ impl SubscriptionHandler {
             RenewalSource::Manual,
         )
         .await
+    }
+
+    /// Create a customer-paid invoice, or return the one already issued.
+    ///
+    /// A request delivered twice (for example a client retry that overlaps the
+    /// first attempt) gets back the unpaid, unexpired invoice already issued
+    /// for the same subscription and the same terms instead of a second one.
+    /// The per-subscription database lock is held from the lookup until the
+    /// new payment row is stored, so overlapping arrivals on any API process
+    /// serialise and the later one finds the earlier one's row. A request after
+    /// that invoice was paid or expired creates a new one, as before.
+    ///
+    /// Decided before locking: a request that uses account credit, or a
+    /// Lightning request on an account with a saved wallet (whose invoices can
+    /// be in collection), takes the plain renewal path without the lock.
+    async fn renew_customer_paid(
+        &self,
+        subscription_id: u64,
+        method: PaymentMethod,
+        intervals: u32,
+        mode: RenewMode,
+    ) -> Result<SubscriptionPayment> {
+        let reusable = match self
+            .price_renewal(subscription_id, method, intervals, None)
+            .await?
+        {
+            PricedRenewal::Priced {
+                quote,
+                subscription,
+                ..
+            } => {
+                quote.credit.is_none()
+                    && (method != PaymentMethod::Lightning
+                        || !self
+                            .db
+                            .list_user_payment_methods(subscription.user_id, Some("nwc"))
+                            .await?
+                            .iter()
+                            .any(|m| m.enabled))
+            }
+            // The base path returns this same payment; returning it here
+            // never enters creation, so it cannot race an expiry.
+            PricedRenewal::Existing(p) => return Ok(*p),
+        };
+        if !reusable {
+            return self
+                .renew_subscription_inner(
+                    subscription_id,
+                    method,
+                    intervals,
+                    mode,
+                    None,
+                    RenewalSource::Manual,
+                )
+                .await;
+        }
+        // Run to completion even if the caller goes away, so the lock is only
+        // released once the payment row is stored or creating it failed.
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _lock = this.db.lock_subscription_payments(subscription_id).await?;
+            if let PricedRenewal::Priced { quote, .. } = this
+                .price_renewal(subscription_id, method, intervals, None)
+                .await?
+                && let Some(existing) = this
+                    .find_pending_payment(subscription_id, method, &quote)
+                    .await?
+            {
+                return Ok(existing);
+            }
+            this.renew_subscription_inner(
+                subscription_id,
+                method,
+                intervals,
+                mode,
+                None,
+                RenewalSource::Manual,
+            )
+            .await
+        })
+        .await?
+    }
+
+    /// The unpaid, unexpired payment on `subscription_id` issued for exactly
+    /// the terms of `quote`: same method, payment type (first purchase or
+    /// renewal), period (`time_value`), currency and amounts. An invoice
+    /// priced at another rate or price simply does not match. Quotes
+    /// using account credit, and payments carrying credit or a discount, never
+    /// match: their amounts depend on inputs a repeat cannot be checked against.
+    async fn find_pending_payment(
+        &self,
+        subscription_id: u64,
+        method: PaymentMethod,
+        quote: &RenewalQuote,
+    ) -> Result<Option<SubscriptionPayment>> {
+        // `time_value` is the period; without a VM line it is zero and does
+        // not identify the period, so such requests never match.
+        if quote.credit.is_some() || quote.discount.is_some() || quote.time_value == 0 {
+            return Ok(None);
+        }
+        let currency = quote.currency.to_string();
+        let now = Utc::now();
+        for p in self.db.list_subscription_payments(subscription_id).await? {
+            if !p.is_paid
+                && p.expires > now
+                && p.payment_method == method
+                && p.payment_type == quote.payment_type
+                && p.time_value == Some(quote.time_value)
+                && p.amount == quote.amount
+                && p.tax == quote.tax
+                && p.processing_fee == quote.processing_fee
+                && p.currency == currency
+                && p.renewal_source == Some(RenewalSource::Manual)
+                && self.db.get_discount_redemption_by_payment(&p.id).await?.is_none()
+                && self
+                    .db
+                    .list_account_credit_debits_by_payment(&p.id)
+                    .await?
+                    .is_empty()
+            {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
     }
 
     /// Price a renewal **without creating anything**.

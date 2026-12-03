@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `GET /api/v1/vm/{id}/renew` and `GET /api/v1/subscriptions/{id}/renew`: for a subscription with a VM, a repeated Lightning or on-chain invoice request without a discount code (including the first purchase) returns the unpaid, unexpired invoice already issued for the same method, payment type, period, currency and amount, instead of creating a second one, even when two requests overlap across API processes. A request after that invoice is paid or expired creates a new one as before. Saved-method, card, swap, gateway and discounted requests, requests that use account credit, and Lightning requests on an account with a saved wallet are unchanged. No migration needed.
 - `POST /api/v1/vm` and `POST /api/v1/vm/custom-template` no longer require a verified email, for NIP-98 and API token callers alike; the 403 "Email verification is required before creating a VM" is gone. `GET /api/v1/account` still returns `email_verified` (null when no email is set). The web app prompts for verification before ordering.
 - Session tokens now default to 7 days (was 30). The `session.ttl` setting still overrides it.
 - NIP-98 single-use tracking is shared through Redis when configured.

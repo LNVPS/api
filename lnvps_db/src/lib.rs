@@ -151,6 +151,18 @@ impl From<anyhow::Error> for DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
+/// A per-subscription payment lock held until this value is dropped.
+///
+/// See [`LNVpsDbBase::lock_subscription_payments`].
+pub struct SubscriptionPaymentLock(#[allow(dead_code)] Box<dyn Send>);
+
+impl SubscriptionPaymentLock {
+    /// Wrap whatever keeps the lock held; dropping it releases the lock.
+    pub fn new(holder: impl Send + 'static) -> Self {
+        Self(Box::new(holder))
+    }
+}
+
 #[async_trait]
 pub trait LNVpsDbBase: Send + Sync {
     /// Migrate database
@@ -1213,6 +1225,16 @@ pub trait LNVpsDbBase: Send + Sync {
         &self,
         payment_id: &Vec<u8>,
     ) -> DbResult<Vec<SubscriptionPayment>>;
+    /// Serialise payment creation for one subscription across every process
+    /// sharing this database: waits until no other holder exists, and keeps the
+    /// lock until the returned value is dropped. The default holds nothing,
+    /// which is enough for a single in-process store.
+    async fn lock_subscription_payments(
+        &self,
+        _subscription_id: u64,
+    ) -> DbResult<SubscriptionPaymentLock> {
+        Ok(SubscriptionPaymentLock::new(()))
+    }
     async fn insert_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()>;
     async fn list_expired_unpaid_gateway_payments(
         &self,
