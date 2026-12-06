@@ -87,6 +87,7 @@ async fn main() -> Result<(), Error> {
         anyhow::bail!("require-step-up needs a session secret to verify step-up tokens");
     }
     lnvps_api_common::set_step_up_required(settings.require_step_up);
+    lnvps_api_common::set_nip98_allowed_hosts(&settings.nip98_allowed_hosts)?;
 
     // Connect database and migrate
     let db = LNVpsDbMysql::new(&settings.db).await?;

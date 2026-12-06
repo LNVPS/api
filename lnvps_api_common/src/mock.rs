@@ -47,6 +47,8 @@ fn paginate<T>(all: Vec<T>, limit: u64, offset: u64) -> (Vec<T>, u64) {
 
 pub const MOCK_SUPER_ADMIN_USER: u64 = 999;
 pub const MOCK_SUPER_ADMIN_ROLE: u64 = 999;
+pub const MOCK_ADMIN_ROLE: u64 = 1000;
+pub const MOCK_READ_ONLY_ROLE: u64 = 1001;
 
 #[derive(Debug, Clone)]
 pub struct MockDb {
@@ -8477,11 +8479,20 @@ impl lnvps_db::AdminDb for MockDb {
     }
 
     async fn get_user_roles(&self, user_id: u64) -> DbResult<Vec<u64>> {
-        Ok(if user_id == MOCK_SUPER_ADMIN_USER {
+        let mut roles = if user_id == MOCK_SUPER_ADMIN_USER {
             vec![MOCK_SUPER_ADMIN_ROLE]
         } else {
             vec![]
-        })
+        };
+        roles.extend(
+            self.role_assignments
+                .lock()
+                .await
+                .iter()
+                .filter(|(u, _)| *u == user_id)
+                .map(|(_, r)| *r),
+        );
+        Ok(roles)
     }
 
     async fn is_admin_user(&self, _user_id: u64) -> DbResult<bool> {
@@ -8513,10 +8524,11 @@ impl lnvps_db::AdminDb for MockDb {
     async fn get_role(&self, role_id: u64) -> DbResult<AdminRole> {
         Ok(AdminRole {
             id: role_id,
-            name: if role_id == MOCK_SUPER_ADMIN_ROLE {
-                "super_admin".to_string()
-            } else {
-                "operator".to_string()
+            name: match role_id {
+                MOCK_SUPER_ADMIN_ROLE => "super_admin".to_string(),
+                MOCK_ADMIN_ROLE => "admin".to_string(),
+                MOCK_READ_ONLY_ROLE => "read_only".to_string(),
+                _ => "operator".to_string(),
             },
             description: None,
             is_system_role: false,
@@ -8525,8 +8537,14 @@ impl lnvps_db::AdminDb for MockDb {
         })
     }
 
-    async fn get_role_by_name(&self, _name: &str) -> DbResult<AdminRole> {
-        todo!()
+    async fn get_role_by_name(&self, name: &str) -> DbResult<AdminRole> {
+        let id = match name {
+            "super_admin" => MOCK_SUPER_ADMIN_ROLE,
+            "admin" => MOCK_ADMIN_ROLE,
+            "read_only" => MOCK_READ_ONLY_ROLE,
+            _ => return Err(lnvps_db::DbError::Source("role not found".into())),
+        };
+        self.get_role(id).await
     }
 
     async fn list_roles(&self) -> DbResult<Vec<AdminRole>> {

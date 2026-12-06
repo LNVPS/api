@@ -254,6 +254,9 @@ pub fn verify_chain(
 pub const HIGH_RISK_ACTIONS: &[&str] = &[
     "admin.role.assign",
     "admin.role.revoke",
+    "admin.payment_method.create",
+    "admin.payment_method.update",
+    "admin.payment_method.delete",
     "admin.refund",
     "admin.vm.delete",
     "admin.vm.purge",
