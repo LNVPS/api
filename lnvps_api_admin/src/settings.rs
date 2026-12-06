@@ -40,8 +40,6 @@ pub struct Settings {
     #[serde(default)]
     pub require_step_up: bool,
 
-    /// Hosts a NIP-98 `u` tag may name. An entry is a host, `host:port` or an
-    /// origin; without a port any port matches.
     #[serde(default = "default_nip98_allowed_hosts")]
     pub nip98_allowed_hosts: Vec<String>,
 
