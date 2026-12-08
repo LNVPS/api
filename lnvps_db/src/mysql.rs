@@ -22,6 +22,8 @@ use crate::{
 };
 #[cfg(feature = "admin")]
 use crate::{AdminDb, AdminRole, AdminRoleAssignment, AdminVmHost};
+use crate::SubscriptionPaymentLock;
+use sqlx::{Connection, MySqlConnection};
 #[cfg(feature = "nostr-domain")]
 use crate::{LNVPSNostrDb, NostrDomain, NostrDomainHandle};
 use anyhow::{Result, anyhow};
@@ -4941,6 +4943,33 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(id)
         .fetch_one(&self.db)
         .await?)
+    }
+
+    async fn lock_subscription_payments(
+        &self,
+        subscription_id: u64,
+    ) -> DbResult<SubscriptionPaymentLock> {
+        // A named lock rather than a row lock: a held `FOR UPDATE` on the
+        // subscription row would block the payment insert's own foreign-key
+        // check from another pooled connection. The lock belongs to this
+        // connection's session, so it uses its own connection outside the
+        // pool (holders and waiters never take pooled connections the work
+        // inside the lock needs). Dropping the guard closes the connection and
+        // the server releases the lock, as it also does if the process dies.
+        let mut conn = MySqlConnection::connect_with(&self.db.connect_options()).await?;
+        let got: Option<i64> = sqlx::query_scalar(
+            "SELECT GET_LOCK(SHA1(CONCAT(DATABASE(), ':subscription-payment:', ?)), 30)",
+        )
+        .bind(subscription_id)
+        .fetch_one(&mut conn)
+        .await?;
+        if got != Some(1) {
+            return Err(DbError::Source(
+                anyhow!("Another payment request for this subscription is in progress, please retry")
+                    .into_boxed_dyn_error(),
+            ));
+        }
+        Ok(SubscriptionPaymentLock::new(conn))
     }
 
     async fn insert_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()> {
