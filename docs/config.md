@@ -27,11 +27,13 @@ read-only: false
 # Overridden per company (max_prepay_days); 0 there inherits this. Default: 365.
 max-prepay-days: 365
 
-# Window (seconds) in which the worker drops a repeated "Expired" notice for the
-# same user and caps queued notifications per user. Default: 3600.
+# Window (seconds) in which the worker drops a repeated reminder with the same
+# title for the same user. Only the repeatable reminder kinds are guarded:
+# Expired, Expires in, Expiring Soon and Deletion in. Payment receipts, renewal
+# confirmations, security and verification mail are never dropped. Default: 3600.
 notification-window-secs: 3600
 
-# Most notifications queued for one user inside that window. Default: 30.
+# Most guarded reminders queued for one user inside that window. Default: 30.
 notification-max-per-user: 30
 ```
 

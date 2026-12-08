@@ -280,16 +280,23 @@ impl NotificationGuard {
         }
     }
 
-    fn is_expired_kind(title: Option<&str>) -> bool {
-        title.is_some_and(|t| t.ends_with("] Expired"))
+    fn is_repeatable_reminder(title: Option<&str>) -> bool {
+        title.is_some_and(|t| {
+            t.ends_with("] Expired")
+                || t.contains("] Expires in ")
+                || t.ends_with("] Expiring Soon")
+                || t.contains("] Deletion in ")
+        })
     }
 
     fn admit(&self, user_id: u64, title: Option<&str>, now: DateTime<Utc>) -> bool {
+        if !Self::is_repeatable_reminder(title) {
+            return true;
+        }
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
         let entries = sent.entry(user_id).or_default();
         entries.retain(|(at, _)| now - *at < self.window);
-        let duplicate =
-            Self::is_expired_kind(title) && entries.iter().any(|(_, t)| t.as_deref() == title);
+        let duplicate = entries.iter().any(|(_, t)| t.as_deref() == title);
         if duplicate || entries.len() >= self.max_per_user {
             self.dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8030,15 +8037,38 @@ mod tests {
         }
         assert!(!guard.admit(1, Some("[VM9] Expires in 1 day"), t0));
         assert!(guard.admit(2, Some("[VM9] Expires in 1 day"), t0));
-        assert!(guard.admit(1, None, t0 + TimeDelta::seconds(3601)));
+        assert!(guard.admit(
+            1,
+            Some("[VM9] Expires in 1 day"),
+            t0 + TimeDelta::seconds(3601)
+        ));
     }
 
     #[tokio::test]
-    async fn queue_notification_drops_duplicate_expired_titles() -> Result<()> {
+    async fn forty_distinct_payment_notifications_are_all_queued() -> Result<()> {
         let db = Arc::new(MockDb::default());
         let worker = setup_worker(db).await?;
         let t0 = Utc::now();
-        for i in 0..5 {
+        for i in 0..40 {
+            worker
+                .queue_notification_at(
+                    7,
+                    "paid".to_string(),
+                    Some(format!("[VM{i}] Payment received")),
+                    t0,
+                )
+                .await;
+        }
+        assert_eq!(count_notifications(&worker, "Payment received").await, 40);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forty_identical_expired_titles_queue_one() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let worker = setup_worker(db).await?;
+        let t0 = Utc::now();
+        for i in 0..40 {
             worker
                 .queue_notification_at(
                     7,
