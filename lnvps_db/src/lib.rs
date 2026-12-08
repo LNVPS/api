@@ -658,6 +658,9 @@ pub trait LNVpsDbBase: Send + Sync {
     /// Get a VM by its subscription line item ID
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm>;
 
+    /// Like `get_vm_by_line_item` but also returns a soft-deleted VM.
+    async fn get_vm_by_line_item_including_deleted(&self, line_item_id: u64) -> DbResult<Vm>;
+
     /// The (non-deleted) VMs attached to any of the given line items, in one
     /// query. Rows carry `subscription_line_item_id` for grouping.
     async fn list_vms_by_line_items(&self, line_item_ids: &[u64]) -> DbResult<Vec<Vm>>;

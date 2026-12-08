@@ -2367,6 +2367,15 @@ impl LNVpsDbBase for MockDb {
             .ok_or_else(|| anyhow!("VM not found for line item {}", line_item_id).into())
     }
 
+    async fn get_vm_by_line_item_including_deleted(&self, line_item_id: u64) -> DbResult<Vm> {
+        let vms = self.vms.lock().await;
+        vms.values()
+            .filter(|v| v.subscription_line_item_id == line_item_id)
+            .min_by_key(|v| (v.deleted, std::cmp::Reverse(v.id)))
+            .cloned()
+            .ok_or_else(|| anyhow!("VM not found for line item {}", line_item_id).into())
+    }
+
     async fn list_vms_by_line_items(&self, line_item_ids: &[u64]) -> DbResult<Vec<Vm>> {
         let vms = self.vms.lock().await;
         Ok(vms

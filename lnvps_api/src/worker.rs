@@ -223,6 +223,7 @@ pub struct Worker {
     chain_explorer: Option<Arc<dyn crate::chain::ChainExplorer>>,
     ip_orders: Arc<lnvps_api_common::ip_provider::IpOrderService>,
     deposits: Arc<crate::payments::onchain::OnChainPaymentHandler>,
+    notification_guard: Arc<NotificationGuard>,
 }
 
 #[derive(Clone)]
@@ -258,6 +259,49 @@ pub struct WorkerSettings {
     /// leaves nodes' hardware as last reported.
     pub node_control: Option<lnvps_api_common::node_control::NodeControl>,
     pub sanctions: lnvps_api_common::sanctions::SanctionsConfig,
+    pub notification_window_secs: u64,
+    pub notification_max_per_user: u32,
+}
+
+struct NotificationGuard {
+    window: TimeDelta,
+    max_per_user: usize,
+    sent: std::sync::Mutex<HashMap<u64, Vec<(DateTime<Utc>, Option<String>)>>>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl NotificationGuard {
+    fn new(window_secs: u64, max_per_user: u32) -> Self {
+        Self {
+            window: TimeDelta::seconds(window_secs as i64),
+            max_per_user: max_per_user as usize,
+            sent: Default::default(),
+            dropped: Default::default(),
+        }
+    }
+
+    fn is_expired_kind(title: Option<&str>) -> bool {
+        title.is_some_and(|t| t.ends_with("] Expired"))
+    }
+
+    fn admit(&self, user_id: u64, title: Option<&str>, now: DateTime<Utc>) -> bool {
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = sent.entry(user_id).or_default();
+        entries.retain(|(at, _)| now - *at < self.window);
+        let duplicate =
+            Self::is_expired_kind(title) && entries.iter().any(|(_, t)| t.as_deref() == title);
+        if duplicate || entries.len() >= self.max_per_user {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        entries.push((now, title.map(str::to_string)));
+        true
+    }
+
+    fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl From<&Settings> for WorkerSettings {
@@ -296,6 +340,8 @@ impl From<&Settings> for WorkerSettings {
                 .unwrap_or_default(),
             chain_explorer: val.chain_explorer.clone(),
             sanctions: val.sanctions.clone(),
+            notification_window_secs: val.notification_window_secs,
+            notification_max_per_user: val.notification_max_per_user,
             node_control: val.nostr.as_ref().and_then(|n| {
                 match lnvps_api_common::node_control::NodeControl::new(&n.nsec) {
                     Ok(c) => Some(c),
@@ -412,6 +458,10 @@ impl Worker {
         );
 
         Ok(Self {
+            notification_guard: Arc::new(NotificationGuard::new(
+                settings.notification_window_secs,
+                settings.notification_max_per_user,
+            )),
             deposits,
             chain_explorer,
             ip_orders,
@@ -656,6 +706,9 @@ impl Worker {
             let already_handled = self
                 .subscription_expiry_already_handled(sub, &line_items, last_check)
                 .await;
+            if self.all_vps_line_items_deleted(&line_items).await {
+                return Ok(());
+            }
             let grace = self.grace_period(sub);
             if !already_handled {
                 self.queue_notification(
@@ -863,6 +916,20 @@ impl Worker {
         grace_period_for_sub(sub, Utc::now(), self.settings.delete_after)
     }
 
+    async fn all_vps_line_items_deleted(&self, line_items: &[SubscriptionLineItem]) -> bool {
+        let mut any = false;
+        for li in line_items {
+            if li.subscription_type != LineItemType::Vps {
+                continue;
+            }
+            match self.db.get_vm_by_line_item_including_deleted(li.id).await {
+                Ok(vm) if vm.deleted => any = true,
+                _ => return false,
+            }
+        }
+        any
+    }
+
     /// Whether the one-shot "expired" handling for `sub` has already run.
     ///
     /// VPS line items are authoritative: a VM-history `Expired` entry recorded at
@@ -880,12 +947,20 @@ impl Worker {
             return true;
         };
         let mut has_vps = false;
+        let mut has_deleted_vps = false;
         for li in line_items {
             if li.subscription_type != LineItemType::Vps {
                 continue;
             }
+            let vm = self.db.get_vm_by_line_item_including_deleted(li.id).await;
+            if let Ok(vm) = &vm
+                && vm.deleted
+            {
+                has_deleted_vps = true;
+                continue;
+            }
             has_vps = true;
-            let Ok(vm) = self.db.get_vm_by_line_item(li.id).await else {
+            let Ok(vm) = vm else {
                 continue;
             };
             if let Ok(history) = self.db.list_vm_history(vm.id).await
@@ -899,6 +974,8 @@ impl Worker {
         if has_vps {
             // VPS line item(s) present but no Expired entry yet — not handled.
             false
+        } else if has_deleted_vps {
+            true
         } else {
             // No VM history to consult; approximate prior handling with the edge guard.
             expires < last_check
@@ -1519,6 +1596,14 @@ impl Worker {
 
         if let Err(e) = self.check_never_paid_subscriptions().await {
             error!("Failed to sweep never-paid subscriptions: {}", e);
+        }
+
+        let dropped = self.notification_guard.take_dropped();
+        if dropped > 0 {
+            warn!(
+                "Dropped {} duplicate or over-limit notifications this cycle",
+                dropped
+            );
         }
 
         self.set_last_check_subscriptions(Utc::now()).await?;
@@ -2703,6 +2788,23 @@ impl Worker {
     }
 
     async fn queue_notification(&self, user_id: u64, message: String, title: Option<String>) {
+        self.queue_notification_at(user_id, message, title, Utc::now())
+            .await;
+    }
+
+    async fn queue_notification_at(
+        &self,
+        user_id: u64,
+        message: String,
+        title: Option<String>,
+        now: DateTime<Utc>,
+    ) {
+        if !self
+            .notification_guard
+            .admit(user_id, title.as_deref(), now)
+        {
+            return;
+        }
         if let Err(e) = self
             .work_commander
             .send(WorkJob::SendNotification {
@@ -3789,7 +3891,10 @@ impl Worker {
             WorkJob::RescreenHeldDeposits => {
                 let released = self.deposits.rescreen_unscreened_deposits().await?;
                 if released > 0 {
-                    info!("Released {} deposits held only for want of screening", released);
+                    info!(
+                        "Released {} deposits held only for want of screening",
+                        released
+                    );
                 }
             }
             WorkJob::ReleaseHeldDeposit { payment_ref } => {
@@ -7811,6 +7916,139 @@ mod tests {
             second, 0,
             "expired notification must NOT repeat on subsequent cycles within grace"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_subscription_of_deleted_vm_is_never_notified() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let created = Utc::now().sub(TimeDelta::days(40));
+        let (vm_id, subscription_id) = add_vm_with_subscription(&db, created, true).await?;
+        db.delete_vm(vm_id).await?;
+        let sub = db.get_subscription(subscription_id).await?;
+        let worker = setup_worker_with_delete_after(db.clone(), 30).await?;
+
+        let after_expiry = sub.expires.unwrap().add(TimeDelta::minutes(1));
+        for _ in 0..10 {
+            worker.handle_subscription_state(&sub, after_expiry).await?;
+        }
+        assert_eq!(count_notifications(&worker, "Expired").await, 0);
+        let history = db.list_vm_history(vm_id).await?;
+        let expired = history
+            .iter()
+            .filter(|h| matches!(h.action_type, VmHistoryActionType::Expired))
+            .count();
+        assert!(expired <= 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_admin_deleting_the_only_vm_deactivates_its_subscription() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let created = Utc::now().sub(TimeDelta::days(5));
+        let (vm_id, sub_id) = add_vm_with_subscription(&db, created, true).await?;
+        let vm = db.get_vm(vm_id).await?;
+        let admin_id = db.upsert_user(&rand::random::<[u8; 32]>()).await?;
+        let worker = setup_worker(db.clone()).await?;
+
+        worker
+            .try_job(&WorkJob::DeleteVm {
+                vm_id,
+                reason: Some("abuse".to_string()),
+                admin_user_id: Some(admin_id),
+                purge: false,
+                by_owner: false,
+            })
+            .await?;
+
+        let sub = db.get_subscription(sub_id).await?;
+        assert!(!sub.is_active && !sub.auto_renewal_enabled);
+        let item = db
+            .get_subscription_line_item(vm.subscription_line_item_id)
+            .await?;
+        assert!(item.deactivated_at.is_some());
+        let history = db.list_vm_history_paginated(vm_id, 20, 0).await?;
+        let deleted = history
+            .iter()
+            .find(|h| matches!(h.action_type, lnvps_db::VmHistoryActionType::Deleted))
+            .expect("a deleted entry");
+        assert_eq!(deleted.initiated_by_user, Some(admin_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_owner_deleting_the_only_vm_deactivates_its_line_item() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let created = Utc::now().sub(TimeDelta::days(5));
+        let (vm_id, sub_id) = add_vm_with_subscription(&db, created, true).await?;
+        let vm = db.get_vm(vm_id).await?;
+        let worker = setup_worker(db.clone()).await?;
+
+        worker
+            .try_job(&WorkJob::DeleteVm {
+                vm_id,
+                reason: None,
+                admin_user_id: None,
+                purge: false,
+                by_owner: true,
+            })
+            .await?;
+
+        assert!(!db.get_subscription(sub_id).await?.is_active);
+        let item = db
+            .get_subscription_line_item(vm.subscription_line_item_id)
+            .await?;
+        assert!(item.deactivated_at.is_some());
+        let history = db.list_vm_history_paginated(vm_id, 20, 0).await?;
+        assert!(
+            history
+                .iter()
+                .any(|h| matches!(h.action_type, lnvps_db::VmHistoryActionType::Deleted))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn notification_guard_drops_repeated_expired_notice_inside_window() {
+        let guard = NotificationGuard::new(Worker::CHECK_VMS_SECONDS * 2, 100);
+        let t0 = Utc::now();
+        let title = Some("[VM1] Expired");
+        assert!(guard.admit(1, title, t0));
+        assert!(!guard.admit(1, title, t0 + TimeDelta::seconds(30)));
+        assert!(guard.admit(2, title, t0 + TimeDelta::seconds(30)));
+        assert!(guard.admit(1, title, t0 + TimeDelta::seconds(61)));
+        assert_eq!(guard.take_dropped(), 1);
+        assert_eq!(guard.take_dropped(), 0);
+    }
+
+    #[test]
+    fn notification_guard_caps_notifications_per_user() {
+        let guard = NotificationGuard::new(3600, 3);
+        let t0 = Utc::now();
+        for i in 0..3 {
+            assert!(guard.admit(1, Some(&format!("[VM{i}] Expires in 1 day")), t0));
+        }
+        assert!(!guard.admit(1, Some("[VM9] Expires in 1 day"), t0));
+        assert!(guard.admit(2, Some("[VM9] Expires in 1 day"), t0));
+        assert!(guard.admit(1, None, t0 + TimeDelta::seconds(3601)));
+    }
+
+    #[tokio::test]
+    async fn queue_notification_drops_duplicate_expired_titles() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let worker = setup_worker(db).await?;
+        let t0 = Utc::now();
+        for i in 0..5 {
+            worker
+                .queue_notification_at(
+                    7,
+                    "gone".to_string(),
+                    Some("[VM3] Expired".to_string()),
+                    t0 + TimeDelta::seconds(i),
+                )
+                .await;
+        }
+        assert_eq!(count_notifications(&worker, "Expired").await, 1);
         Ok(())
     }
 

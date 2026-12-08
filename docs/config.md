@@ -26,6 +26,13 @@ read-only: false
 # Global cap on how far in advance a subscription may be renewed/prepaid.
 # Overridden per company (max_prepay_days); 0 there inherits this. Default: 365.
 max-prepay-days: 365
+
+# Window (seconds) in which the worker drops a repeated "Expired" notice for the
+# same user and caps queued notifications per user. Default: 3600.
+notification-window-secs: 3600
+
+# Most notifications queued for one user inside that window. Default: 30.
+notification-max-per-user: 30
 ```
 
 Optional `gateway` section (legacy way to use the payment gateway, see

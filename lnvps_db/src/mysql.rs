@@ -2964,6 +2964,15 @@ impl LNVpsDbBase for LNVpsDbMysql {
         )
     }
 
+    async fn get_vm_by_line_item_including_deleted(&self, line_item_id: u64) -> DbResult<Vm> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM vm WHERE subscription_line_item_id = ? ORDER BY deleted ASC, id DESC LIMIT 1",
+        )
+        .bind(line_item_id)
+        .fetch_one(&self.db)
+        .await?)
+    }
+
     async fn list_vms_by_line_items(&self, line_item_ids: &[u64]) -> DbResult<Vec<Vm>> {
         if line_item_ids.is_empty() {
             return Ok(vec![]);

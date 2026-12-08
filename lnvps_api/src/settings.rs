@@ -30,6 +30,12 @@ pub struct Settings {
     #[serde(default = "default_max_prepay_days")]
     pub max_prepay_days: u16,
 
+    #[serde(default = "default_notification_window_secs")]
+    pub notification_window_secs: u64,
+
+    #[serde(default = "default_notification_max_per_user")]
+    pub notification_max_per_user: u32,
+
     /// Per-IP API rate limiting. Enabled unless explicitly turned off, which
     /// is only intended for the E2E suite (hundreds of requests a minute from
     /// one address).
@@ -741,9 +747,19 @@ pub fn default_max_prepay_days() -> u16 {
     365
 }
 
+pub fn default_notification_window_secs() -> u64 {
+    3600
+}
+
+pub fn default_notification_max_per_user() -> u32 {
+    30
+}
+
 #[cfg(test)]
 pub fn mock_settings() -> Settings {
     Settings {
+        notification_window_secs: default_notification_window_secs(),
+        notification_max_per_user: default_notification_max_per_user(),
         listen: None,
         #[cfg(feature = "agent")]
         agent: None,
