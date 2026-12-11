@@ -110,6 +110,7 @@ pub struct DummyVmHost {
     pub start_calls: Arc<Mutex<Vec<u64>>>,
     pub autostart: Arc<Mutex<HashMap<u64, bool>>>,
     pub fail_starts: Arc<std::sync::atomic::AtomicBool>,
+    pub boot_time: Arc<Mutex<Option<i64>>>,
 }
 
 impl Default for DummyVmHost {
@@ -132,6 +133,7 @@ impl DummyVmHost {
             start_calls: Default::default(),
             autostart: Default::default(),
             fail_starts: Default::default(),
+            boot_time: Default::default(),
         }
     }
 
@@ -156,6 +158,7 @@ impl DummyVmHost {
             start_calls: Default::default(),
             autostart: Default::default(),
             fail_starts: Default::default(),
+            boot_time: Default::default(),
         }
     }
 
@@ -471,6 +474,10 @@ impl VmHostClient for DummyVmHost {
     async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
         self.autostart.lock().await.insert(vm.id, enabled);
         Ok(())
+    }
+
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        Ok(*self.boot_time.lock().await)
     }
 
     async fn delete_vm(&self, vm: &Vm) -> OpResult<()> {

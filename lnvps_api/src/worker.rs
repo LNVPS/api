@@ -141,25 +141,25 @@ const NEVER_PAID_SUBSCRIPTION_TTL: TimeDelta = TimeDelta::hours(24);
 /// How long to wait before scanning a VM's host keys again while the capture is
 /// still missing keys.
 const HOST_KEY_SCAN_RETRY_SECS: u64 = 3600;
-const AUTOSTART_SYNC_SECS: u64 = 3600;
-const AUTOSTART_BACKOFF_SECS: u64 = 900;
-const AUTOSTART_SETTLE_SECS: u64 = 120;
+
+#[derive(Default)]
+struct SweepBudget {
+    starts: u32,
+    syncs: u32,
+}
 
 fn autostart_attempt_key(vm_id: u64) -> String {
     format!("vm-reconcile-start:{vm_id}")
+}
+
+fn autostart_seen_running_key(vm_id: u64) -> String {
+    format!("vm-seen-running:{vm_id}")
 }
 
 fn autostart_sync_key(vm_id: u64, desired: bool) -> String {
     format!("vm-autostart-sync:{vm_id}:{}", desired as u8)
 }
 
-fn autostart_backoff_secs(failures: u32) -> u64 {
-    if failures >= 2 {
-        AUTOSTART_BACKOFF_SECS
-    } else {
-        AUTOSTART_SETTLE_SECS
-    }
-}
 
 const HOST_KEY_NEW_VM_WINDOW: TimeDelta = TimeDelta::minutes(30);
 
@@ -2113,7 +2113,8 @@ impl Worker {
         state: &VmRunningStates,
         client: &dyn VmHostClient,
         migrating: bool,
-        started_on_host: &mut bool,
+        boot_time: Option<i64>,
+        budget: &mut SweepBudget,
     ) {
         if vm.deleted || vm.disabled || migrating {
             return;
@@ -2130,18 +2131,35 @@ impl Worker {
         if live.deleted || live.disabled || !unexpired {
             return;
         }
-        self.reconcile_autostart(&live, client).await;
-        if !live.desired_running || *state != VmRunningStates::Stopped || *started_on_host {
+        let cfg = &self.settings.provisioner_config.autostart;
+        self.reconcile_autostart(&live, client, budget).await;
+        if *state == VmRunningStates::Running {
+            self.note_seen_running(vm.id, boot_time).await;
+            return;
+        }
+        if !live.desired_running || *state != VmRunningStates::Stopped {
+            return;
+        }
+        let Some(boot) = boot_time else {
+            return;
+        };
+        if boot <= self.last_running_evidence(vm.id).await {
+            return;
+        }
+        if budget.starts >= cfg.starts_per_sweep {
             return;
         }
         let key = autostart_attempt_key(vm.id);
         let (failures, last) = self.read_autostart_attempt(&key).await;
         let now = Utc::now().timestamp() as u64;
-        if now.saturating_sub(last) < autostart_backoff_secs(failures) {
+        if now.saturating_sub(last) < cfg.retry_secs(failures) {
             return;
         }
-        *started_on_host = true;
-        info!("VM {} should be running but is stopped, starting it", vm.id);
+        budget.starts += 1;
+        info!(
+            "VM {} was running before its host booted and is stopped, starting it",
+            vm.id
+        );
         match client.start_vm(&live).await {
             Ok(()) => {
                 self.store_autostart_attempt(&key, 0, now).await;
@@ -2164,17 +2182,79 @@ impl Worker {
         }
     }
 
-    async fn reconcile_autostart(&self, vm: &Vm, client: &dyn VmHostClient) {
+    async fn note_seen_running(&self, vm_id: u64, boot_time: Option<i64>) {
+        let key = autostart_seen_running_key(vm_id);
+        let stored = self.read_seen_running(&key).await;
+        let stale = match (stored, boot_time) {
+            (None, _) => true,
+            (Some(seen), Some(boot)) => seen < boot,
+            (Some(_), None) => false,
+        };
+        if stale {
+            let now = Utc::now().timestamp() as u64;
+            if let Err(e) = self.kv.store(&key, &now.to_le_bytes()).await {
+                warn!("Failed to record VM {} running: {}", vm_id, e);
+            }
+        }
+    }
+
+    async fn read_seen_running(&self, key: &str) -> Option<i64> {
+        match self.kv.get(key).await {
+            Ok(Some(v)) if v.len() == 8 => {
+                Some(u64::from_le_bytes(v.as_slice().try_into().unwrap_or_default()) as i64)
+            }
+            _ => None,
+        }
+    }
+
+    async fn last_running_evidence(&self, vm_id: u64) -> i64 {
+        let seen = self
+            .read_seen_running(&autostart_seen_running_key(vm_id))
+            .await
+            .unwrap_or(0);
+        let started = self
+            .db
+            .list_vm_history(vm_id)
+            .await
+            .map(|h| {
+                h.iter()
+                    .filter(|h| {
+                        matches!(
+                            h.action_type,
+                            VmHistoryActionType::Created
+                                | VmHistoryActionType::Started
+                                | VmHistoryActionType::Restarted
+                        )
+                    })
+                    .map(|h| h.timestamp.timestamp())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        seen.max(started)
+    }
+
+    async fn reconcile_autostart(
+        &self,
+        vm: &Vm,
+        client: &dyn VmHostClient,
+        budget: &mut SweepBudget,
+    ) {
+        let cfg = &self.settings.provisioner_config.autostart;
         let key = autostart_sync_key(vm.id, vm.desired_running);
         let now = Utc::now().timestamp() as u64;
         if let Ok(Some(v)) = self.kv.get(&key).await
             && v.len() == 8
         {
             let last = u64::from_le_bytes(v.as_slice().try_into().unwrap_or_default());
-            if now.saturating_sub(last) < AUTOSTART_SYNC_SECS {
+            if now.saturating_sub(last) < cfg.sync_secs() {
                 return;
             }
         }
+        if budget.syncs >= cfg.syncs_per_sweep {
+            return;
+        }
+        budget.syncs += 1;
         match client.set_autostart(vm, vm.desired_running).await {
             Ok(()) => {
                 if let Err(e) = self.kv.store(&key, &now.to_le_bytes()).await {
@@ -2218,7 +2298,14 @@ impl Worker {
             .into_iter()
             .map(|m| m.vm_id)
             .collect();
-        let mut started_on_host = false;
+        let boot_time = match client.boot_time().await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("Failed to read the boot time of host {}: {}", host_id, e);
+                None
+            }
+        };
+        let mut budget = SweepBudget::default();
 
         // Every VM here lives on the same node, so the host key scans share one
         // session instead of paying a handshake per guest.
@@ -2239,7 +2326,8 @@ impl Worker {
                     &state.state,
                     client.as_ref(),
                     migrating.contains(&vm.id),
-                    &mut started_on_host,
+                    boot_time,
+                    &mut budget,
                 )
                 .await;
             }
@@ -7303,7 +7391,135 @@ mod tests {
         let host = DummyVmHost::new().with_host_id(1);
         let info = FullVmInfo::load(vm_id, db.clone()).await?;
         host.create_vm(&info).await?;
+        insert_history_at(&db, vm_id, VmHistoryActionType::Started, 3600).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 60);
         Ok((db, worker, vm_id, host))
+    }
+
+    async fn insert_history_at(
+        db: &Arc<MockDb>,
+        vm_id: u64,
+        action_type: VmHistoryActionType,
+        seconds_ago: i64,
+    ) -> Result<()> {
+        db.insert_vm_history(&lnvps_db::VmHistory {
+            id: 0,
+            vm_id,
+            action_type,
+            timestamp: Utc::now() - TimeDelta::seconds(seconds_ago),
+            initiated_by_user: None,
+            previous_state: None,
+            new_state: None,
+            metadata: None,
+            description: None,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn reconcile_with_state(
+        worker: &Worker,
+        db: &Arc<MockDb>,
+        vm_id: u64,
+        host: &lnvps_api_common::host::dummy_host::DummyVmHost,
+        state: VmRunningStates,
+        started_on_host: &mut SweepBudget,
+    ) -> Result<()> {
+        let boot_time = host.boot_time().await?;
+        let vm = db.get_vm(vm_id).await?;
+        worker
+            .reconcile_desired_state(&vm, &state, host, false, boot_time, started_on_host)
+            .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_does_not_restart_a_guest_shutdown_on_an_up_host() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Running, &mut started)
+            .await?;
+        for _ in 0..10 {
+            let mut started = SweepBudget::default();
+            reconcile_with_state(
+                &worker,
+                &db,
+                vm_id,
+                &host,
+                VmRunningStates::Stopped,
+                &mut started,
+            )
+            .await?;
+        }
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_restarts_once_after_a_host_reboot() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Running, &mut started)
+            .await?;
+        worker
+            .kv
+            .store(
+                &autostart_seen_running_key(vm_id),
+                &((Utc::now().timestamp() - 600) as u64).to_le_bytes(),
+            )
+            .await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 300);
+        for _ in 0..3 {
+            let mut started = SweepBudget::default();
+            reconcile_with_state(
+                &worker,
+                &db,
+                vm_id,
+                &host,
+                VmRunningStates::Stopped,
+                &mut started,
+            )
+            .await?;
+        }
+        assert_eq!(*host.start_calls.lock().await, vec![vm_id]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_first_sweep_starts_when_host_booted_after_last_start() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 600);
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
+        assert_eq!(*host.start_calls.lock().await, vec![vm_id]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_first_sweep_leaves_vm_stopped_when_host_booted_before_last_start()
+    -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
+        insert_history_at(&db, vm_id, VmHistoryActionType::Restarted, 600).await?;
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_never_starts_when_the_host_boot_time_is_unknown() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = None;
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
     }
 
     async fn reconcile(
@@ -7312,11 +7528,19 @@ mod tests {
         vm_id: u64,
         host: &lnvps_api_common::host::dummy_host::DummyVmHost,
         migrating: bool,
-        started_on_host: &mut bool,
+        started_on_host: &mut SweepBudget,
     ) -> Result<()> {
+        let boot_time = host.boot_time().await?;
         let vm = db.get_vm(vm_id).await?;
         worker
-            .reconcile_desired_state(&vm, &VmRunningStates::Stopped, host, migrating, started_on_host)
+            .reconcile_desired_state(
+                &vm,
+                &VmRunningStates::Stopped,
+                host,
+                migrating,
+                boot_time,
+                started_on_host,
+            )
             .await;
         Ok(())
     }
@@ -7324,9 +7548,9 @@ mod tests {
     #[tokio::test]
     async fn test_reconcile_starts_desired_running_vm_once() -> Result<()> {
         let (db, worker, vm_id, host) = reconcile_setup(true).await?;
-        let mut started = false;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
-        started = false;
+        started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
         assert_eq!(*host.start_calls.lock().await, vec![vm_id]);
         let history = db.list_vm_history(vm_id).await?;
@@ -7341,7 +7565,7 @@ mod tests {
     #[tokio::test]
     async fn test_reconcile_leaves_vm_stopped_on_purpose() -> Result<()> {
         let (db, worker, vm_id, host) = reconcile_setup(false).await?;
-        let mut started = false;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
         assert!(host.start_calls.lock().await.is_empty());
         Ok(())
@@ -7350,7 +7574,7 @@ mod tests {
     #[tokio::test]
     async fn test_reconcile_never_starts_disabled_deleted_expired_or_migrating() -> Result<()> {
         let (db, worker, vm_id, host) = reconcile_setup(true).await?;
-        let mut started = false;
+        let mut started = SweepBudget::default();
 
         reconcile(&worker, &db, vm_id, &host, true, &mut started).await?;
 
@@ -7396,7 +7620,7 @@ mod tests {
             .map(|m| m.vm_id)
             .collect();
         assert!(open.contains(&vm_id));
-        let mut started = false;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, open.contains(&vm_id), &mut started).await?;
         assert!(host.start_calls.lock().await.is_empty());
         Ok(())
@@ -7410,12 +7634,12 @@ mod tests {
         host.create_vm(&FullVmInfo::load(second, db.clone()).await?)
             .await?;
 
-        let mut started = false;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, first, &host, false, &mut started).await?;
         reconcile(&worker, &db, second, &host, false, &mut started).await?;
         assert_eq!(*host.start_calls.lock().await, vec![first]);
 
-        let mut next_pass = false;
+        let mut next_pass = SweepBudget::default();
         reconcile(&worker, &db, second, &host, false, &mut next_pass).await?;
         assert_eq!(*host.start_calls.lock().await, vec![first, second]);
         Ok(())
@@ -7427,23 +7651,25 @@ mod tests {
         host.fail_starts
             .store(true, std::sync::atomic::Ordering::SeqCst);
         for _ in 0..5 {
-            let mut started = false;
+            let mut started = SweepBudget::default();
             reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
         }
         assert_eq!(host.start_calls.lock().await.len(), 1);
 
+        let cfg = worker.settings.provisioner_config.autostart.clone();
         let key = autostart_attempt_key(vm_id);
+        let now = Utc::now().timestamp() as u64;
         worker
-            .store_autostart_attempt(&key, 2, Utc::now().timestamp() as u64 - 120)
+            .store_autostart_attempt(&key, 2, now - cfg.retry_secs(2) + 60)
             .await;
-        let mut started = false;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
         assert_eq!(host.start_calls.lock().await.len(), 1);
 
         worker
-            .store_autostart_attempt(&key, 2, Utc::now().timestamp() as u64 - 1000)
+            .store_autostart_attempt(&key, 2, now - cfg.retry_secs(2) - 60)
             .await;
-        let mut started = false;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
         assert_eq!(host.start_calls.lock().await.len(), 2);
         Ok(())
@@ -7452,11 +7678,12 @@ mod tests {
     #[tokio::test]
     async fn test_reconcile_autostart_flag_follows_desired_state() -> Result<()> {
         let (db, worker, vm_id, host) = reconcile_setup(true).await?;
-        let mut started = true;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
         assert_eq!(host.autostart.lock().await.get(&vm_id), Some(&true));
 
         db.set_vm_desired_running(vm_id, false).await?;
+        let mut started = SweepBudget::default();
         reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
         assert_eq!(host.autostart.lock().await.get(&vm_id), Some(&false));
         Ok(())
@@ -7472,6 +7699,52 @@ mod tests {
         assert_eq!(host.autostart.lock().await.get(&vm_id), Some(&false));
         lnvps_api_common::host::record_desired_running(&dyn_db, &host, &vm, true).await?;
         assert!(db.get_vm(vm_id).await?.desired_running);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_expiry_stops_the_vm_and_renewal_starts_it_again() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let (vm_id, sub_id) = add_vm_with_subscription(&db, Utc::now(), true).await?;
+        db.set_vm_desired_running(vm_id, true).await?;
+        let worker = setup_worker(db.clone()).await?;
+        let provisioner = worker.subscription_handler.vm_provisioner();
+        let line_item = db
+            .list_subscription_line_items(sub_id)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let sub = db.get_subscription(sub_id).await?;
+
+        let handler = worker
+            .subscription_handler
+            .make_line_item_handler(&line_item)
+            .await?;
+        handler.on_expired(&sub, &line_item).await?;
+        assert!(
+            !db.get_vm(vm_id).await?.desired_running,
+            "expiry stops the VM on purpose, so the reconciler must not undo it"
+        );
+
+        let mut payment = make_subscription_payment(
+            sub_id,
+            sub.user_id,
+            Utc::now(),
+            Utc::now() + TimeDelta::hours(1),
+            9,
+        );
+        payment.is_paid = true;
+        let handler = worker
+            .subscription_handler
+            .make_line_item_handler(&line_item)
+            .await?;
+        handler.on_payment(&payment).await?;
+        let _ = provisioner;
+        assert!(
+            db.get_vm(vm_id).await?.desired_running,
+            "a paid renewal of an expired VM must start it again"
+        );
         Ok(())
     }
 

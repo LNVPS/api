@@ -142,6 +142,8 @@ pub struct NodeInventory {
     pub cpu: NodeCpu,
     #[serde(default)]
     pub memory: NodeMemory,
+    #[serde(default)]
+    pub uptime_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

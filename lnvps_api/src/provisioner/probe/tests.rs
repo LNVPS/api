@@ -564,6 +564,7 @@ fn dummy_cfg() -> lnvps_api_common::host::config::ProvisionerConfig {
         proxmox: None,
         libvirt: None,
         marketplace: None,
+        autostart: Default::default(),
     }
 }
 

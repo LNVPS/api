@@ -1634,8 +1634,6 @@ impl ProxmoxClient {
         cmp!(balloon);
         cmp!(cpu);
         cmp!(cpu_limit);
-        cmp!(on_boot);
-        cmp!(startup);
         cmp!(machine);
         cmp!(os_type);
         cmp!(bios);
@@ -2368,13 +2366,30 @@ impl VmHostClient for ProxmoxClient {
         result
     }
 
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        let nodes = self.list_nodes().await?;
+        Ok(nodes
+            .iter()
+            .find(|n| n.name == self.node)
+            .and_then(|n| n.uptime)
+            .map(|up| chrono::Utc::now().timestamp() - up as i64))
+    }
+
     async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        let want_startup = enabled.then(|| PROXMOX_STARTUP_SPACING.to_string());
+        let current = self.get_vm_config(&self.node, vm.id.into()).await?;
+        let on_boot_matches = current.config.on_boot.unwrap_or(false) == enabled;
+        let startup_matches = !enabled || current.config.startup == want_startup;
+        if on_boot_matches && startup_matches {
+            return Ok(());
+        }
         let task = self
             .configure_vm(ConfigureVm {
                 node: self.node.clone(),
                 vm_id: vm.id.into(),
                 config: VmConfig {
                     on_boot: Some(enabled),
+                    startup: want_startup,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -5535,6 +5550,101 @@ mod tests {
             {"name": "first", "snaptime": 1700000100, "description": ""},
             {"name": "current", "description": "You are here!"}
         ]})
+    }
+
+    #[tokio::test]
+    async fn test_set_autostart_updates_boot_flags_in_place_without_touching_power() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"digest": "d", "name": "VM101", "onboot": 0}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": "UPID:node:0:0:task"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for power in ["start", "stop", "shutdown", "reset", "reboot"] {
+            Mock::given(method("POST"))
+                .and(path_regex(format!(r".*/qemu/201/status/{power}$")))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        mock_finished_task(&server).await;
+        let client = snapshot_test_client(&server.uri())?;
+        let mut vm = mock_full_vm().vm;
+        vm.id = 101;
+
+        VmHostClient::set_autostart(&client, &vm, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let posts: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .collect();
+        assert_eq!(posts.len(), 1);
+        let body = String::from_utf8_lossy(&posts[0].body).to_string();
+        assert!(body.contains("onboot"), "{body}");
+        assert!(body.contains("startup"), "{body}");
+        assert!(!body.contains("cores") && !body.contains("memory") && !body.contains("net0"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_set_autostart_sends_nothing_when_flags_already_match() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "digest": "d",
+                    "onboot": 1,
+                    "startup": PROXMOX_STARTUP_SPACING
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = snapshot_test_client(&server.uri())?;
+        let mut vm = mock_full_vm().vm;
+        vm.id = 101;
+        VmHostClient::set_autostart(&client, &vm, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_boot_flags_alone_never_count_as_config_drift() {
+        let expected = VmConfig {
+            name: Some("VM100".to_string()),
+            on_boot: Some(true),
+            startup: Some(PROXMOX_STARTUP_SPACING.to_string()),
+            ..Default::default()
+        };
+        let current = VmConfig {
+            name: Some("VM100".to_string()),
+            on_boot: Some(false),
+            ..Default::default()
+        };
+        assert!(ProxmoxClient::config_drift(&current, &expected).is_empty());
     }
 
     #[tokio::test]

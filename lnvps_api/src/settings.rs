@@ -771,6 +771,7 @@ pub fn mock_settings() -> Settings {
         read_only: false,
         provisioner: ProvisionerConfig {
             marketplace: None,
+            autostart: Default::default(),
             proxmox: Some(ProxmoxConfig {
                 qemu: QemuConfig {
                     machine: "q35".to_string(),

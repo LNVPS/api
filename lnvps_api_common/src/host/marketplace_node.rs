@@ -162,6 +162,18 @@ impl VmHostClient for MarketplaceNodeHost {
         self.inner.set_autostart(vm, enabled).await
     }
 
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        let status = self
+            .control
+            .status(&self.node, &self.host)
+            .await
+            .map_err(OpError::Transient)?;
+        Ok(status
+            .inventory
+            .uptime_secs
+            .map(|up| chrono::Utc::now().timestamp() - up as i64))
+    }
+
     async fn list_snapshots(&self, vm: &Vm) -> OpResult<Vec<VmSnapshot>> {
         self.inner.list_snapshots(vm).await
     }

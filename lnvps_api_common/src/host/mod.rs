@@ -402,6 +402,10 @@ pub trait VmHostClient: Send + Sync {
         Ok(())
     }
 
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        Ok(None)
+    }
+
     async fn create_snapshot(&self, vm: &Vm, name: &str, description: Option<&str>)
     -> OpResult<()>;
 
@@ -1161,6 +1165,7 @@ mod marketplace_client_tests {
                 pki_dir: dir.path().join("pki"),
                 control_key: None,
             }),
+            autostart: Default::default(),
         }
     }
 
