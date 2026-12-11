@@ -300,6 +300,21 @@ pub fn check_new_snapshot(
     Ok(())
 }
 
+pub async fn record_desired_running(
+    db: &Arc<dyn LNVpsDb>,
+    client: &dyn VmHostClient,
+    vm: &Vm,
+    desired: bool,
+) -> Result<()> {
+    db.set_vm_desired_running(vm.id, desired).await?;
+    let mut vm = vm.clone();
+    vm.desired_running = desired;
+    if let Err(e) = client.set_autostart(&vm, desired).await {
+        log::warn!("Failed to set autostart={} on VM {}: {}", desired, vm.id, e);
+    }
+    Ok(())
+}
+
 pub async fn clear_snapshots(client: &dyn VmHostClient, vm: &Vm) -> OpResult<usize> {
     let snapshots = client.list_snapshots(vm).await?;
     for snapshot in &snapshots {
@@ -381,6 +396,10 @@ pub trait VmHostClient: Send + Sync {
 
     async fn retire_vm(&self, vm: &Vm) -> OpResult<()> {
         self.stop_vm(vm).await
+    }
+
+    async fn set_autostart(&self, _vm: &Vm, _enabled: bool) -> OpResult<()> {
+        Ok(())
     }
 
     async fn create_snapshot(&self, vm: &Vm, name: &str, description: Option<&str>)
@@ -957,6 +976,7 @@ mod tests {
                 fw_policy_in: None,
                 fw_policy_out: None,
                 admin_notes: None,
+                desired_running: false,
             },
             host: VmHost {
                 id: 1,

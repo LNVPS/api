@@ -158,6 +158,10 @@ impl VmHostClient for MarketplaceNodeHost {
         self.inner.retire_vm(vm).await
     }
 
+    async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        self.inner.set_autostart(vm, enabled).await
+    }
+
     async fn list_snapshots(&self, vm: &Vm) -> OpResult<Vec<VmSnapshot>> {
         self.inner.list_snapshots(vm).await
     }

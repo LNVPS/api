@@ -655,6 +655,8 @@ pub trait LNVpsDbBase: Send + Sync {
     /// any caller holding a VM loaded before the capture wipe them.
     async fn set_vm_ssh_host_keys(&self, vm_id: u64, keys: Option<&str>) -> DbResult<()>;
 
+    async fn set_vm_desired_running(&self, vm_id: u64, desired: bool) -> DbResult<()>;
+
     /// Get a VM by its subscription line item ID
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm>;
 

@@ -107,6 +107,9 @@ pub struct DummyVmHost {
     /// can place different VMs on different hosts (which is the whole subject
     /// of placement-drift detection).
     host_id: Option<u64>,
+    pub start_calls: Arc<Mutex<Vec<u64>>>,
+    pub autostart: Arc<Mutex<HashMap<u64, bool>>>,
+    pub fail_starts: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for DummyVmHost {
@@ -126,6 +129,9 @@ impl DummyVmHost {
             vms: Arc::new(Mutex::new(HashMap::new())),
             persist: false,
             host_id: None,
+            start_calls: Default::default(),
+            autostart: Default::default(),
+            fail_starts: Default::default(),
         }
     }
 
@@ -147,6 +153,9 @@ impl DummyVmHost {
             vms: LAZY_VMS.clone(),
             persist: true,
             host_id: None,
+            start_calls: Default::default(),
+            autostart: Default::default(),
+            fail_starts: Default::default(),
         }
     }
 
@@ -459,6 +468,11 @@ impl VmHostClient for DummyVmHost {
         Ok(())
     }
 
+    async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        self.autostart.lock().await.insert(vm.id, enabled);
+        Ok(())
+    }
+
     async fn delete_vm(&self, vm: &Vm) -> OpResult<()> {
         if self.fault().await == Some(DummyFault::DeleteFails) {
             op_fatal!("delete failed");
@@ -475,6 +489,10 @@ impl VmHostClient for DummyVmHost {
     }
 
     async fn start_vm(&self, vm: &Vm) -> OpResult<()> {
+        self.start_calls.lock().await.push(vm.id);
+        if self.fail_starts.load(std::sync::atomic::Ordering::SeqCst) {
+            op_fatal!("start failed");
+        }
         if self.fault().await == Some(DummyFault::StartFails) {
             op_fatal!("start failed");
         }

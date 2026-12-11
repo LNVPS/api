@@ -1833,6 +1833,7 @@ async fn v1_start_vm(
     let host = this.db.get_host(vm.host_id).await?;
     let client = get_host_client(&this.db, &host, &this.settings.provisioner).await?;
     client.start_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, true).await?;
 
     // Log VM start
     this.history.log_vm_started(id, Some(uid), None).await.ok();
@@ -1853,6 +1854,7 @@ async fn v1_stop_vm(
     let host = this.db.get_host(vm.host_id).await?;
     let client = get_host_client(&this.db, &host, &this.settings.provisioner).await?;
     client.stop_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, false).await?;
 
     // Log VM stop
     this.history.log_vm_stopped(id, Some(uid), None).await.ok();
@@ -1937,6 +1939,7 @@ async fn v1_restart_vm(
     // Hard reset (restart) the VM — previously this only issued a stop, leaving
     // the VM powered off.
     client.reset_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, true).await?;
 
     // Log VM restart
     this.history
@@ -4085,6 +4088,7 @@ mod tests {
                     fw_policy_in: None,
                     fw_policy_out: None,
                     admin_notes: None,
+                    desired_running: false,
                 },
             );
         }

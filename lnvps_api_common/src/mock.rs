@@ -392,6 +392,7 @@ impl MockDb {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         }
     }
 }
@@ -2355,6 +2356,14 @@ impl LNVpsDbBase for MockDb {
         let mut vms = self.vms.lock().await;
         if let Some(v) = vms.get_mut(&vm_id) {
             v.ssh_host_keys = keys.map(|k| k.to_string());
+        }
+        Ok(())
+    }
+
+    async fn set_vm_desired_running(&self, vm_id: u64, desired: bool) -> DbResult<()> {
+        let mut vms = self.vms.lock().await;
+        if let Some(v) = vms.get_mut(&vm_id) {
+            v.desired_running = desired;
         }
         Ok(())
     }

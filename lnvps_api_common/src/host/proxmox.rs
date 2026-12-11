@@ -33,6 +33,7 @@ use tokio::time::sleep;
 /// Comment prefix used to tag user-defined firewall rules (#36) on Proxmox so
 /// they can be identified and re-synced without disturbing system rules.
 const USER_FW_MARKER: &str = "lnvps-fw";
+const PROXMOX_STARTUP_SPACING: &str = "up=15";
 const ISO_DIR: &str = "/var/lib/vz/template/iso";
 
 pub type SshExecFn = Arc<dyn Fn(&str) -> Result<(i32, String)> + Send + Sync>;
@@ -1581,7 +1582,8 @@ impl ProxmoxClient {
             machine: Some(self.config.machine.clone()),
             net: Some(net),
             os_type: Some(self.config.os_type.clone()),
-            on_boot: Some(true),
+            on_boot: Some(value.vm.desired_running),
+            startup: Some(PROXMOX_STARTUP_SPACING.to_string()),
             bios: Some(VmBios::OVMF),
             boot: Some("order=scsi0".to_string()),
             cores: Some(vm_resources.cpu as i32),
@@ -1633,6 +1635,7 @@ impl ProxmoxClient {
         cmp!(cpu);
         cmp!(cpu_limit);
         cmp!(on_boot);
+        cmp!(startup);
         cmp!(machine);
         cmp!(os_type);
         cmp!(bios);
@@ -2363,6 +2366,22 @@ impl VmHostClient for ProxmoxClient {
             warn!("Failed to remove half-imported VM {vm_id}: {e}");
         }
         result
+    }
+
+    async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        let task = self
+            .configure_vm(ConfigureVm {
+                node: self.node.clone(),
+                vm_id: vm.id.into(),
+                config: VmConfig {
+                    on_boot: Some(enabled),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await?;
+        self.wait_for_task(&task).await?;
+        Ok(())
     }
 
     async fn retire_vm(&self, vm: &Vm) -> OpResult<()> {
@@ -3617,6 +3636,8 @@ pub struct VmConfig {
     #[serde(default, deserialize_with = "crate::deserialize_int_to_bool")]
     pub on_boot: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bios: Option<VmBios>,
@@ -4779,7 +4800,8 @@ mod tests {
 
     #[test]
     fn test_config() -> Result<()> {
-        let cfg = mock_full_vm();
+        let mut cfg = mock_full_vm();
+        cfg.vm.desired_running = true;
         let template = cfg.template.clone().unwrap();
 
         let q_cfg = QemuConfig {
@@ -4809,6 +4831,11 @@ mod tests {
         // No balloon floor configured => no balloon key
         assert_eq!(vm.balloon, None);
         assert_eq!(vm.on_boot, Some(true));
+        assert_eq!(vm.startup.as_deref(), Some(PROXMOX_STARTUP_SPACING));
+        let mut stopped = mock_full_vm();
+        stopped.vm.desired_running = false;
+        let off = p.make_config(&stopped, None, None)?;
+        assert_eq!(off.on_boot, Some(false));
         let net = vm.net.as_ref().unwrap();
         assert_eq!(net.tag, Some(100));
         assert!(net.firewall);

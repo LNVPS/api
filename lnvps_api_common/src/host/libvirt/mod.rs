@@ -407,6 +407,21 @@ impl VmHostClient for LibVirtHost {
         })
     }
 
+    async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        let vm_id = vm.id;
+        self.conn
+            .run(move |c| {
+                let Some(domain) = LibVirtHost::lookup_domain(c, vm_id)? else {
+                    return Ok(());
+                };
+                domain
+                    .set_autostart(enabled)
+                    .map_err(|e| map_virt_error("set_autostart", e))?;
+                Ok(())
+            })
+            .await
+    }
+
     async fn retire_vm(&self, vm: &Vm) -> OpResult<()> {
         self.stop_vm(vm).await?;
         let vm_id = vm.id;
@@ -653,6 +668,7 @@ impl VmHostClient for LibVirtHost {
         // leaving a disk behind.
         xml::validate(cfg).map_err(OpError::Fatal)?;
 
+        let autostart = cfg.vm.desired_running;
         let vm_id = cfg.vm.id;
 
         // This runs under retry, so it must be idempotent. Re-importing the
@@ -705,6 +721,9 @@ impl VmHostClient for LibVirtHost {
                         .create()
                         .map_err(|e| map_virt_error("start_domain", e))?;
                 }
+                domain
+                    .set_autostart(autostart)
+                    .map_err(|e| map_virt_error("set_autostart", e))?;
                 info!("created domain {}", domain_name(vm_id));
                 Ok(())
             })
@@ -1118,6 +1137,15 @@ mod tests {
             Err(OpError::Fatal(_))
         ));
         host.retire_vm(&vm).await.ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_autostart_tolerates_a_missing_domain() -> Result<()> {
+        let host = host()?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_243;
+        host.set_autostart(&vm, true).await?;
         Ok(())
     }
 

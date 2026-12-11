@@ -279,6 +279,7 @@ impl VmProvisioner {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let new_id = self.db.insert_vm(&new_vm).await?;
@@ -415,6 +416,7 @@ impl VmProvisioner {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let new_id = self.db.insert_vm(&new_vm).await?;
@@ -612,6 +614,7 @@ impl VmProvisioner {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         // Insert with the explicit (mapped) id so lifecycle ops target the right host VM
@@ -684,7 +687,17 @@ impl VmProvisioner {
             )
             .step_with_rollback(
                 "host_spawn",
-                |ctx| Box::pin(async move { ctx.host_client.create_vm(&ctx.info).await }),
+                |ctx| {
+                    Box::pin(async move {
+                        ctx.info.vm.desired_running = true;
+                        ctx.host_client.create_vm(&ctx.info).await?;
+                        ctx.db
+                            .set_vm_desired_running(ctx.info.vm.id, true)
+                            .await
+                            .map_err(|e| lnvps_api_common::retry::OpError::Fatal(e.into()))?;
+                        Ok(())
+                    })
+                },
                 |ctx| Box::pin(async move { ctx.host_client.delete_vm(&ctx.info.vm).await }),
             )
             .step_with_rollback(
@@ -1078,6 +1091,8 @@ impl VmProvisioner {
 
         let client = get_host_client(&self.db, &host, &self.provisioner_config).await?;
         client.start_vm(&vm).await?;
+        lnvps_api_common::host::record_desired_running(&self.db, client.as_ref(), &vm, true)
+            .await?;
         Ok(())
     }
 
@@ -1088,6 +1103,8 @@ impl VmProvisioner {
 
         let client = get_host_client(&self.db, &host, &self.provisioner_config).await?;
         client.stop_vm(&vm).await?;
+        lnvps_api_common::host::record_desired_running(&self.db, client.as_ref(), &vm, false)
+            .await?;
         Ok(())
     }
 

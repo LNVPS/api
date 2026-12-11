@@ -1004,6 +1004,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let ip_assigned = logger
@@ -1163,6 +1164,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
         logger.log_vm_created(&vm, Some(1), None).await.unwrap();
         let history = logger.db.list_vm_history(42).await.unwrap();
@@ -1432,6 +1434,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
         let mut new_vm = old_vm.clone();
         new_vm.image_id = 2;

@@ -229,6 +229,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         assert_eq!(failing_host.start_failures_remaining(), 2);
@@ -277,6 +278,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         assert_eq!(failing_host.stop_failures_remaining(), 1);
@@ -320,6 +322,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         assert_eq!(failing_host.delete_failures_remaining(), 1);

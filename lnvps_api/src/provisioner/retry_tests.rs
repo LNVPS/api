@@ -224,6 +224,7 @@ mod tests {
                 fw_policy_in: None,
                 fw_policy_out: None,
                 admin_notes: None,
+                desired_running: false,
             })
             .await?;
 

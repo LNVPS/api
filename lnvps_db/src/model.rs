@@ -1530,6 +1530,7 @@ pub struct Vm {
     pub fw_policy_out: Option<VmFirewallPolicy>,
     /// Free-form admin-only notes about this VM (not exposed to the customer)
     pub admin_notes: Option<String>,
+    pub desired_running: bool,
 }
 
 #[derive(FromRow, Clone, Debug, Default)]

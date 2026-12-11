@@ -2955,6 +2955,15 @@ impl LNVpsDbBase for LNVpsDbMysql {
         Ok(())
     }
 
+    async fn set_vm_desired_running(&self, vm_id: u64, desired: bool) -> DbResult<()> {
+        sqlx::query("update vm set desired_running=? where id=?")
+            .bind(desired)
+            .bind(vm_id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm> {
         Ok(
             sqlx::query_as("SELECT * FROM vm WHERE subscription_line_item_id = ? AND deleted = 0")
