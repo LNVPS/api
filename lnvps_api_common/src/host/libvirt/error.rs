@@ -21,8 +21,15 @@ pub fn is_not_found(e: &VirtError) -> bool {
             | ErrorNumber::NoStorageVolume
             | ErrorNumber::NoStoragePool
             | ErrorNumber::NoNetwork
-            | ErrorNumber::NoNwfilter
     )
+}
+
+pub fn missing_nwfilter_code(code: ErrorNumber) -> bool {
+    matches!(code, ErrorNumber::NoNwfilter | ErrorNumber::NoSupport)
+}
+
+pub fn is_missing_nwfilter(e: &VirtError) -> bool {
+    missing_nwfilter_code(e.code().unwrap_or(ErrorNumber::InternalError))
 }
 
 pub fn is_snapshot_not_found(e: &VirtError) -> bool {
@@ -94,6 +101,14 @@ mod tests {
             );
             assert!(not_found_for(code), "{code:?} should count as not-found");
         }
+    }
+
+    #[test]
+    fn absent_nwfilters_and_drivers_without_them_count_as_removed() {
+        assert!(missing_nwfilter_code(ErrorNumber::NoNwfilter));
+        assert!(missing_nwfilter_code(ErrorNumber::NoSupport));
+        assert!(!missing_nwfilter_code(ErrorNumber::OperationFailed));
+        assert!(!missing_nwfilter_code(ErrorNumber::InternalError));
     }
 
     #[test]

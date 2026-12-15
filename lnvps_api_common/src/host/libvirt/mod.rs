@@ -774,17 +774,7 @@ impl VmHostClient for LibVirtHost {
             .await?;
 
         self.conn
-            .run(move |c| {
-                match c.lookup_nwfilter_by_name(&nwfilter::filter_name(vm_id)) {
-                    Ok(filter) => match filter.undefine() {
-                        Ok(()) => Ok(()),
-                        Err(e) if is_not_found(&e) => Ok(()),
-                        Err(e) => Err(map_virt_error("undefine_nwfilter", e)),
-                    },
-                    Err(e) if is_not_found(&e) => Ok(()),
-                    Err(e) => Err(map_virt_error("lookup_nwfilter", e)),
-                }
-            })
+            .run(move |c| remove_vm_nwfilter(c, vm_id))
             .await?;
 
         if !extra_volumes.is_empty() {
@@ -1101,6 +1091,24 @@ fn sample_domain(domain: &virt::domain::Domain) -> OpResult<DomainSample> {
     Ok(sample)
 }
 
+trait NwFilterApi {
+    fn undefine_by_name(&self, name: &str) -> Result<(), virt::error::Error>;
+}
+
+impl NwFilterApi for Connect {
+    fn undefine_by_name(&self, name: &str) -> Result<(), virt::error::Error> {
+        self.lookup_nwfilter_by_name(name)?.undefine()
+    }
+}
+
+fn remove_vm_nwfilter<A: NwFilterApi>(api: &A, vm_id: u64) -> OpResult<()> {
+    match api.undefine_by_name(&nwfilter::filter_name(vm_id)) {
+        Ok(()) => Ok(()),
+        Err(e) if error::is_missing_nwfilter(&e) => Ok(()),
+        Err(e) => Err(map_virt_error("undefine_nwfilter", e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,6 +1323,32 @@ mod tests {
         host.unlink_primary_disk(&vm)
             .await
             .map_err(|e| anyhow!("{:?}", e))?;
+        Ok(())
+    }
+
+    struct RecordingNwFilters(std::sync::Mutex<Vec<String>>);
+
+    impl NwFilterApi for RecordingNwFilters {
+        fn undefine_by_name(&self, name: &str) -> Result<(), virt::error::Error> {
+            self.0.lock().unwrap().push(name.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn removing_a_vm_undefines_exactly_its_own_nwfilter() {
+        let api = RecordingNwFilters(Default::default());
+        remove_vm_nwfilter(&api, 424_244).unwrap();
+        assert_eq!(*api.0.lock().unwrap(), vec![nwfilter::filter_name(424_244)]);
+    }
+
+    #[tokio::test]
+    async fn delete_vm_succeeds_on_a_driver_without_nwfilters() -> Result<()> {
+        let host = host()?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_245;
+        host.delete_vm(&vm).await.map_err(|e| anyhow!("{:?}", e))?;
+        host.delete_vm(&vm).await.map_err(|e| anyhow!("{:?}", e))?;
         Ok(())
     }
 
