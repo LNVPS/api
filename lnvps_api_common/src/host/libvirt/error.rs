@@ -28,10 +28,6 @@ pub fn missing_nwfilter_code(code: ErrorNumber) -> bool {
     matches!(code, ErrorNumber::NoNwfilter | ErrorNumber::NoSupport)
 }
 
-pub fn is_missing_nwfilter(e: &VirtError) -> bool {
-    missing_nwfilter_code(e.code().unwrap_or(ErrorNumber::InternalError))
-}
-
 pub fn is_snapshot_not_found(e: &VirtError) -> bool {
     matches!(
         e.code().unwrap_or(ErrorNumber::InternalError),

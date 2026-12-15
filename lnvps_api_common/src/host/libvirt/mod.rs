@@ -43,6 +43,7 @@ use lnvps_db::{Vm, VmOsImage};
 use log::{debug, info, warn};
 use rand::random;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -62,6 +63,7 @@ use xml::{
 pub struct LibVirtHost {
     conn: LibVirtConn,
     cfg: LibVirtConfig,
+    nwfilters: Arc<dyn NwFilterApi>,
 }
 
 impl LibVirtHost {
@@ -69,6 +71,7 @@ impl LibVirtHost {
         Ok(Self {
             conn: LibVirtConn::open(url)?,
             cfg,
+            nwfilters: Arc::new(ConnectNwFilters),
         })
     }
 
@@ -773,8 +776,9 @@ impl VmHostClient for LibVirtHost {
             })
             .await?;
 
+        let nwfilters = self.nwfilters.clone();
         self.conn
-            .run(move |c| remove_vm_nwfilter(c, vm_id))
+            .run(move |c| remove_vm_nwfilter(nwfilters.as_ref(), c, vm_id))
             .await?;
 
         if !extra_volumes.is_empty() {
@@ -1091,21 +1095,38 @@ fn sample_domain(domain: &virt::domain::Domain) -> OpResult<DomainSample> {
     Ok(sample)
 }
 
-trait NwFilterApi {
-    fn undefine_by_name(&self, name: &str) -> Result<(), virt::error::Error>;
+trait NwFilterApi: std::fmt::Debug + Send + Sync {
+    fn undefine_by_name(&self, c: &Connect, name: &str) -> Result<(), NwFilterFailure>;
 }
 
-impl NwFilterApi for Connect {
-    fn undefine_by_name(&self, name: &str) -> Result<(), virt::error::Error> {
-        self.lookup_nwfilter_by_name(name)?.undefine()
+struct NwFilterFailure {
+    code: virt::error::ErrorNumber,
+    message: String,
+}
+
+#[derive(Debug)]
+struct ConnectNwFilters;
+
+impl NwFilterApi for ConnectNwFilters {
+    fn undefine_by_name(&self, c: &Connect, name: &str) -> Result<(), NwFilterFailure> {
+        c.lookup_nwfilter_by_name(name)
+            .and_then(|f| f.undefine())
+            .map_err(|e| NwFilterFailure {
+                code: e.code().unwrap_or(virt::error::ErrorNumber::InternalError),
+                message: e.message().to_string(),
+            })
     }
 }
 
-fn remove_vm_nwfilter<A: NwFilterApi>(api: &A, vm_id: u64) -> OpResult<()> {
-    match api.undefine_by_name(&nwfilter::filter_name(vm_id)) {
+fn remove_vm_nwfilter(api: &dyn NwFilterApi, c: &Connect, vm_id: u64) -> OpResult<()> {
+    match api.undefine_by_name(c, &nwfilter::filter_name(vm_id)) {
         Ok(()) => Ok(()),
-        Err(e) if error::is_missing_nwfilter(&e) => Ok(()),
-        Err(e) => Err(map_virt_error("undefine_nwfilter", e)),
+        Err(e) if error::missing_nwfilter_code(e.code) => Ok(()),
+        Err(e) => Err(OpError::Transient(anyhow!(
+            "libvirt undefine_nwfilter: {} (code={:?})",
+            e.message,
+            e.code
+        ))),
     }
 }
 
@@ -1326,20 +1347,55 @@ mod tests {
         Ok(())
     }
 
-    struct RecordingNwFilters(std::sync::Mutex<Vec<String>>);
+    #[derive(Debug, Default)]
+    struct RecordingNwFilters {
+        calls: std::sync::Mutex<Vec<String>>,
+        fail_with: Option<virt::error::ErrorNumber>,
+    }
 
     impl NwFilterApi for RecordingNwFilters {
-        fn undefine_by_name(&self, name: &str) -> Result<(), virt::error::Error> {
-            self.0.lock().unwrap().push(name.to_string());
-            Ok(())
+        fn undefine_by_name(&self, _c: &Connect, name: &str) -> Result<(), NwFilterFailure> {
+            self.calls.lock().unwrap().push(name.to_string());
+            match self.fail_with {
+                None => Ok(()),
+                Some(code) => Err(NwFilterFailure {
+                    code,
+                    message: "injected".to_string(),
+                }),
+            }
         }
     }
 
-    #[test]
-    fn removing_a_vm_undefines_exactly_its_own_nwfilter() {
-        let api = RecordingNwFilters(Default::default());
-        remove_vm_nwfilter(&api, 424_244).unwrap();
-        assert_eq!(*api.0.lock().unwrap(), vec![nwfilter::filter_name(424_244)]);
+    fn recording_host(fail_with: Option<virt::error::ErrorNumber>) -> Result<(LibVirtHost, Arc<RecordingNwFilters>)> {
+        let fake = Arc::new(RecordingNwFilters {
+            fail_with,
+            ..Default::default()
+        });
+        let mut host = host()?;
+        host.nwfilters = fake.clone();
+        Ok((host, fake))
+    }
+
+    #[tokio::test]
+    async fn delete_vm_undefines_its_nwfilter() -> Result<()> {
+        let (host, fake) = recording_host(None)?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_246;
+        host.delete_vm(&vm).await.map_err(|e| anyhow!("{:?}", e))?;
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            vec![nwfilter::filter_name(vm.id)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_vm_returns_a_real_nwfilter_error() -> Result<()> {
+        let (host, _) = recording_host(Some(virt::error::ErrorNumber::OperationFailed))?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_246;
+        assert!(host.delete_vm(&vm).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
