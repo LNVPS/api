@@ -773,6 +773,20 @@ impl VmHostClient for LibVirtHost {
             })
             .await?;
 
+        self.conn
+            .run(move |c| {
+                match c.lookup_nwfilter_by_name(&nwfilter::filter_name(vm_id)) {
+                    Ok(filter) => match filter.undefine() {
+                        Ok(()) => Ok(()),
+                        Err(e) if is_not_found(&e) => Ok(()),
+                        Err(e) => Err(map_virt_error("undefine_nwfilter", e)),
+                    },
+                    Err(e) if is_not_found(&e) => Ok(()),
+                    Err(e) => Err(map_virt_error("lookup_nwfilter", e)),
+                }
+            })
+            .await?;
+
         if !extra_volumes.is_empty() {
             self.conn
                 .run(move |c| {

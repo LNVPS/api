@@ -21,6 +21,7 @@ pub fn is_not_found(e: &VirtError) -> bool {
             | ErrorNumber::NoStorageVolume
             | ErrorNumber::NoStoragePool
             | ErrorNumber::NoNetwork
+            | ErrorNumber::NoNwfilter
     )
 }
 
