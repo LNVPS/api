@@ -359,7 +359,7 @@ impl VmProvisioner {
             .map_err(|_| anyhow!("disk copy did not finish within {}s", timeout.as_secs()))??;
         let (sent, sent_sha) = probe.finish();
         ctx.migration.bytes_copied = sent;
-        ctx.migration.bytes_sent = imported.data_bytes;
+        ctx.migration.bytes_sent = Some(imported.data_bytes);
         ctx.migration.checksum = Some(sent_sha.clone());
         if sent != expected {
             bail!("source sent {sent} bytes, expected {expected}");

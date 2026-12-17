@@ -442,16 +442,11 @@ impl VmHostClient for DummyVmHost {
         if fault == Some(DummyFault::ImportFails) {
             op_fatal!("import failed");
         }
-        let mut bytes = Vec::new();
+        let mut source = Vec::new();
         disk.reader
-            .read_to_end(&mut bytes)
+            .read_to_end(&mut source)
             .await
             .map_err(|e| crate::retry::OpError::Fatal(e.into()))?;
-        if fault == Some(DummyFault::CorruptImport)
-            && let Some(b) = bytes.first_mut()
-        {
-            *b ^= 0xff;
-        }
         if let Some(DummyFault::StartHostDuringImport(host)) = fault {
             DUMMY_POWERED_ON.lock().await.insert((host, cfg.vm.id));
         }
@@ -459,16 +454,26 @@ impl VmHostClient for DummyVmHost {
             DUMMY_FS_BLOCK,
             disk.sector_size,
         );
-        let (mut wire, probe) = crate::host::sparse::encode_sparse(
-            Box::pin(std::io::Cursor::new(bytes.clone())),
+        let (mut encoded, _) = crate::host::sparse::encode_sparse(
+            Box::pin(std::io::Cursor::new(source)),
             block,
         );
-        tokio::io::copy(&mut wire, &mut tokio::io::sink())
+        let mut wire = Vec::new();
+        encoded
+            .read_to_end(&mut wire)
             .await
             .map_err(|e| crate::retry::OpError::Fatal(e.into()))?;
+        if fault == Some(DummyFault::CorruptImport)
+            && let Some(header_end) = wire.iter().position(|b| *b == b'\n')
+            && let Some(b) = wire.get_mut(header_end + 1)
+        {
+            *b ^= 0xff;
+        }
+        let (bytes, data_bytes) = crate::host::sparse::decode_sparse(&wire)
+            .map_err(|e| crate::retry::OpError::Fatal(anyhow::anyhow!(e)))?;
         let imported = ImportedDisk {
             bytes: bytes.len() as u64,
-            data_bytes: probe.data_bytes(),
+            data_bytes,
             sha256: hex::encode(sha2::Sha256::digest(&bytes)),
         };
         Self::set_disk(self.host_id.unwrap_or_default(), cfg.vm.id, bytes).await;

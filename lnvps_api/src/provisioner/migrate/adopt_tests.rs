@@ -11,7 +11,7 @@ const SRC: u64 = 21;
 const DST: u64 = 22;
 const DST_DISK: u64 = 32;
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+use crate::provisioner::migrate::DUMMY_HOST_LOCK as SERIAL;
 
 struct World {
     db: Arc<MockDb>,
@@ -232,7 +232,32 @@ async fn a_mostly_empty_disk_records_logical_and_sent_bytes_separately() {
     assert_eq!(DummyVmHost::disk(DST, w.vm_id).await, Some(disk));
     let m = &w.db.list_vm_migrations(w.vm_id).await.unwrap()[0];
     assert_eq!(m.bytes_copied, 1_000_000);
-    assert_eq!(m.bytes_sent, 8192 + 4096);
+    assert_eq!(m.bytes_sent, Some(8192 + 4096));
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_libvirt_source_without_a_sector_size_still_copies_densely_to_proxmox() {
+    let _s = SERIAL.lock().await;
+    let w = world(1).await;
+    w.db.hosts
+        .lock()
+        .await
+        .insert(SRC, host(SRC, VmHostKind::LibVirt, 1));
+    let out = w
+        .provisioner
+        .migrate_vm_with(w.vm_id, DST, false, &MigrationOptions::default(), None)
+        .await
+        .expect("migration");
+    assert_eq!(out.method, MigrationMethod::CopyAndAdopt);
+    assert_eq!(DummyVmHost::disk(DST, w.vm_id).await, Some(w.disk.clone()));
+    let m = &w.db.list_vm_migrations(w.vm_id).await.unwrap()[0];
+    assert_eq!(m.bytes_copied, w.disk.len() as u64);
+    assert_eq!(m.bytes_sent, Some(w.disk.len() as u64));
 }
 
 #[tokio::test(start_paused = true)]
@@ -267,6 +292,11 @@ async fn checksum_mismatch_rolls_back_and_restarts_the_source() {
 
     let vm = w.db.get_vm(w.vm_id).await.unwrap();
     assert_eq!((vm.host_id, vm.disk_id), (SRC, 31));
+    assert_eq!(
+        sha256_hex(&DummyVmHost::disk(SRC, w.vm_id).await.unwrap()),
+        sha256_hex(&w.disk),
+        "the source disk is untouched"
+    );
     assert_eq!(state_on(&w, SRC).await, Some(VmRunningStates::Running));
     assert_eq!(state_on(&w, DST).await, None, "half-made copy removed");
     assert!(DummyVmHost::disk(DST, w.vm_id).await.is_none());

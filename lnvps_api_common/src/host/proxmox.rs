@@ -4454,6 +4454,80 @@ mod tests {
         Ok((got, data))
     }
 
+    fn layout_image(parts: &[(bool, usize)]) -> Vec<u8> {
+        let mut image = Vec::new();
+        for (i, (data, len)) in parts.iter().enumerate() {
+            let fill = (i as u8 % 250) + 1;
+            image.extend((0..*len).map(|j| {
+                if *data {
+                    fill.wrapping_add((j % 7) as u8)
+                } else {
+                    0
+                }
+            }));
+        }
+        image
+    }
+
+    #[tokio::test]
+    async fn reference_layouts_land_with_the_source_hash_and_real_holes() -> Result<()> {
+        const MB: usize = 1024 * 1024;
+        let layouts: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "mixed",
+                layout_image(&[
+                    (false, 8 * MB),
+                    (true, 64 * 1024),
+                    (false, 16 * MB),
+                    (true, 100_000),
+                    (false, 8 * MB),
+                ]),
+            ),
+            ("all data", layout_image(&[(true, 4 * MB + 123)])),
+            ("all zero", layout_image(&[(false, 8 * MB + 77)])),
+        ];
+        for (name, image) in layouts {
+            let source_sha = std::process::Command::new("sha256sum")
+                .stdin({
+                    let f = tempfile::NamedTempFile::new()?;
+                    std::fs::write(f.path(), &image)?;
+                    std::fs::File::open(f.keep()?.1)?
+                })
+                .output()?;
+            let source_sha = String::from_utf8(source_sha.stdout)?
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+
+            let dir = tempfile::TempDir::new()?;
+            let staging = dir.path().join("vm7.raw").display().to_string();
+            let (wire, _) = encode_image(&image, 4096).await;
+            let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+            assert!(status.success(), "{name}");
+            let got = parse_received_disk(&out)?;
+            assert_eq!(got.sha256, source_sha, "{name}");
+            let file_sha = std::process::Command::new("sha256sum")
+                .arg(&staging)
+                .output()?;
+            assert!(String::from_utf8(file_sha.stdout)?.starts_with(&source_sha));
+            let allocated = allocated_bytes(&staging);
+            eprintln!(
+                "{name}: logical {} allocated {allocated}",
+                image.len()
+            );
+            if name == "all data" {
+                assert!(allocated.abs_diff(image.len() as u64) <= 4096, "{name}");
+            } else {
+                assert!(allocated < image.len() as u64, "{name}");
+            }
+            if name == "mixed" {
+                assert!(allocated < image.len() as u64 / 10, "{name}");
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_all_zero_disk_sends_no_data_and_lands_as_a_hole() -> Result<()> {
         use sha2::Digest;

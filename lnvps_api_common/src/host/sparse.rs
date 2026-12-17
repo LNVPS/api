@@ -109,9 +109,56 @@ async fn send_run(
     Ok(())
 }
 
+pub fn decode_sparse(wire: &[u8]) -> Result<(Vec<u8>, u64), String> {
+    let mut image: Vec<u8> = Vec::new();
+    let mut data = 0u64;
+    let mut pos = 0usize;
+    loop {
+        let end = wire[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or("stream ended without a trailer")?;
+        let header = std::str::from_utf8(&wire[pos..pos + end]).map_err(|e| e.to_string())?;
+        pos += end + 1;
+        let mut parts = header.split(' ');
+        let kind = parts.next().unwrap_or_default();
+        let a: u64 = parts.next().and_then(|s| s.parse().ok()).ok_or("bad record")?;
+        let b: u64 = parts.next().and_then(|s| s.parse().ok()).ok_or("bad record")?;
+        match kind {
+            "D" => {
+                let stop = pos + b as usize;
+                let payload = wire.get(pos..stop).ok_or("short data record")?;
+                if image.len() < a as usize + payload.len() {
+                    image.resize(a as usize + payload.len(), 0);
+                }
+                image[a as usize..a as usize + payload.len()].copy_from_slice(payload);
+                data += b;
+                pos = stop;
+            }
+            "E" => {
+                if b != data {
+                    return Err(format!("trailer says {b} data bytes, received {data}"));
+                }
+                image.resize(a as usize, 0);
+                return Ok((image, data));
+            }
+            other => return Err(format!("bad record {other}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn decoding_the_wire_gives_back_the_image() {
+        let mut image = vec![0u8; 20_000];
+        image[100..300].fill(4);
+        image[19_990..].fill(8);
+        let (wire, data) = encoded(image.clone(), 512).await;
+        assert_eq!(decode_sparse(&wire).unwrap(), (image, data));
+    }
 
     async fn encoded(image: Vec<u8>, block: u64) -> (Vec<u8>, u64) {
         let (mut reader, probe) = encode_sparse(Box::pin(std::io::Cursor::new(image)), block);

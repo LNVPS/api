@@ -24,6 +24,9 @@ use std::collections::HashMap;
 mod adopt;
 pub use adopt::*;
 
+#[cfg(test)]
+pub(crate) static DUMMY_HOST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Where a migration should put the VM on the destination host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationTarget {
@@ -708,10 +711,8 @@ mod tests {
     use lnvps_api_common::{DiskCapacity, GB, LoadFactors};
     use lnvps_db::{CpuArch, DiskType, VmHostKind};
 
-    static DUMMY_HOST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-        DUMMY_HOST_LOCK.lock().await
+        super::DUMMY_HOST_LOCK.lock().await
     }
 
     fn host(id: u64, region: u64, enabled: bool) -> VmHost {
