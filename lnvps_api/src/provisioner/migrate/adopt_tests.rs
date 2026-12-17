@@ -218,6 +218,24 @@ async fn marketplace_vm_is_copied_byte_for_byte_and_adopted_on_proxmox() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mostly_empty_disk_records_logical_and_sent_bytes_separately() {
+    let _s = SERIAL.lock().await;
+    let w = world(1).await;
+    let mut disk = vec![0u8; 1_000_000];
+    disk[0..4096].fill(1);
+    disk[500_000..504_096].fill(2);
+    DummyVmHost::set_disk(SRC, w.vm_id, disk.clone()).await;
+    w.provisioner
+        .migrate_vm_with(w.vm_id, DST, false, &MigrationOptions::default(), Some(3))
+        .await
+        .expect("migration");
+    assert_eq!(DummyVmHost::disk(DST, w.vm_id).await, Some(disk));
+    let m = &w.db.list_vm_migrations(w.vm_id).await.unwrap()[0];
+    assert_eq!(m.bytes_copied, 1_000_000);
+    assert_eq!(m.bytes_sent, 8192 + 4096);
+}
+
+#[tokio::test(start_paused = true)]
 async fn keep_source_false_deletes_the_source_copy_after_success() {
     let _s = SERIAL.lock().await;
     let w = world(1).await;

@@ -1,0 +1,1 @@
+ALTER TABLE vm_migration ADD COLUMN bytes_sent BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER bytes_copied;

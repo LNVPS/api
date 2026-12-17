@@ -120,6 +120,7 @@ impl Default for DummyVmHost {
 }
 
 /// Path used to persist dummy-host VM state across restarts.
+const DUMMY_FS_BLOCK: u64 = 4096;
 const STATE_FILE: &str = "/tmp/lnvps_dummy_vms.json";
 
 impl DummyVmHost {
@@ -425,6 +426,7 @@ impl VmHostClient for DummyVmHost {
         Ok(DiskStream {
             size: bytes.len() as u64,
             format: crate::host::DiskFormat::Raw,
+            sector_size: None,
             reader: Box::pin(std::io::Cursor::new(bytes)),
         })
     }
@@ -453,8 +455,20 @@ impl VmHostClient for DummyVmHost {
         if let Some(DummyFault::StartHostDuringImport(host)) = fault {
             DUMMY_POWERED_ON.lock().await.insert((host, cfg.vm.id));
         }
+        let block = crate::host::sparse::larger_of_destination_fs_block_and_source_sector(
+            DUMMY_FS_BLOCK,
+            disk.sector_size,
+        );
+        let (mut wire, probe) = crate::host::sparse::encode_sparse(
+            Box::pin(std::io::Cursor::new(bytes.clone())),
+            block,
+        );
+        tokio::io::copy(&mut wire, &mut tokio::io::sink())
+            .await
+            .map_err(|e| crate::retry::OpError::Fatal(e.into()))?;
         let imported = ImportedDisk {
             bytes: bytes.len() as u64,
+            data_bytes: probe.data_bytes(),
             sha256: hex::encode(sha2::Sha256::digest(&bytes)),
         };
         Self::set_disk(self.host_id.unwrap_or_default(), cfg.vm.id, bytes).await;

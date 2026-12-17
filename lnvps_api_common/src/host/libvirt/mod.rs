@@ -406,6 +406,7 @@ impl VmHostClient for LibVirtHost {
         Ok(DiskStream {
             size,
             format,
+            sector_size: None,
             reader,
         })
     }

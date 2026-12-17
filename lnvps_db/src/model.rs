@@ -6458,6 +6458,7 @@ pub struct VmMigration {
     pub source_was_running: bool,
     pub flipped: bool,
     pub bytes_copied: u64,
+    pub bytes_sent: u64,
     pub checksum: Option<String>,
     pub error: Option<String>,
     pub initiated_by: Option<u64>,

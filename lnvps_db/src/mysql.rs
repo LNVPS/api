@@ -1949,8 +1949,8 @@ impl LNVpsDbBase for LNVpsDbMysql {
         let res = sqlx::query(
             "INSERT INTO vm_migration (vm_id, source_host_id, source_disk_id, target_host_id, \
              target_disk_id, state, phase, options, old_ips, source_retained, needs_attention, \
-             source_was_running, flipped, bytes_copied, checksum, error, initiated_by) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             source_was_running, flipped, bytes_copied, bytes_sent, checksum, error, initiated_by) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(m.vm_id)
         .bind(m.source_host_id)
@@ -1966,6 +1966,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(m.source_was_running)
         .bind(m.flipped)
         .bind(m.bytes_copied)
+        .bind(m.bytes_sent)
         .bind(&m.checksum)
         .bind(&m.error)
         .bind(m.initiated_by)
@@ -1978,7 +1979,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         sqlx::query(
             "UPDATE vm_migration SET target_disk_id = ?, state = ?, phase = ?, old_ips = ?, \
              source_retained = ?, needs_attention = ?, source_was_running = ?, flipped = ?, \
-             bytes_copied = ?, checksum = ?, error = ?, \
+             bytes_copied = ?, bytes_sent = ?, checksum = ?, error = ?, \
              finished = ? WHERE id = ?",
         )
         .bind(m.target_disk_id)
@@ -1990,6 +1991,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(m.source_was_running)
         .bind(m.flipped)
         .bind(m.bytes_copied)
+        .bind(m.bytes_sent)
         .bind(&m.checksum)
         .bind(&m.error)
         .bind(m.finished)

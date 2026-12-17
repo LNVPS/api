@@ -28,6 +28,7 @@ mod proxmox;
 pub mod proxmox_config;
 
 pub mod dummy_host;
+pub mod sparse;
 
 /// A request to move a VM from the host this client talks to onto another host.
 ///
@@ -54,6 +55,7 @@ pub type DiskReader = std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>;
 pub struct DiskStream {
     pub size: u64,
     pub format: DiskFormat,
+    pub sector_size: Option<u64>,
     pub reader: DiskReader,
 }
 
@@ -175,9 +177,10 @@ impl tokio::io::AsyncRead for HashingReader {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportedDisk {
     pub bytes: u64,
+    pub data_bytes: u64,
     pub sha256: String,
 }
 

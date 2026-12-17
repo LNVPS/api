@@ -48,8 +48,20 @@ fn migration_staging_path(vm_id: u64, format: DiskFormat) -> String {
     format!("{ISO_DIR}/lnvps-migrate-vm{vm_id}.{}", format.extension())
 }
 
-fn receive_disk_command(staging: &str) -> String {
-    format!("set -o pipefail; tee '{staging}' | sha256sum | cut -d' ' -f1; stat -c %s '{staging}'")
+fn receive_disk_command(staging: &str, logical_size: u64) -> String {
+    format!(
+        "set -o pipefail; : > '{staging}' && truncate -s {logical_size} '{staging}' || exit 1; \
+         data=0; done_size=''; \
+         while IFS=' ' read -r kind a b; do \
+           case \"$kind\" in \
+             D) dd of='{staging}' oflag=seek_bytes seek=\"$a\" conv=notrunc iflag=fullblock,count_bytes count=\"$b\" bs=1M status=none || exit 1; data=$((data+b));; \
+             E) [ \"$a\" = {logical_size} ] && [ \"$b\" = \"$data\" ] || {{ echo \"bad trailer $a $b (received $data)\" >&2; exit 1; }}; done_size=$a; break;; \
+             *) echo \"bad record $kind\" >&2; exit 1;; \
+           esac; \
+         done; \
+         [ -n \"$done_size\" ] || {{ echo 'stream ended without a trailer' >&2; exit 1; }}; \
+         sha256sum < '{staging}' | cut -d' ' -f1; stat -c %s '{staging}'"
+    )
 }
 
 fn parse_received_disk(out: &str) -> Result<ImportedDisk> {
@@ -63,7 +75,11 @@ fn parse_received_disk(out: &str) -> Result<ImportedDisk> {
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("no size in receiver output: {out}"))?;
-    Ok(ImportedDisk { bytes, sha256 })
+    Ok(ImportedDisk {
+        bytes,
+        data_bytes: 0,
+        sha256,
+    })
 }
 
 fn staged_import_command(req: &FullVmInfo, staging: &str) -> String {
@@ -2342,14 +2358,35 @@ impl VmHostClient for ProxmoxClient {
             );
         }
         let result = async {
+            let (code, block_out) = self
+                .ssh_run(format!("stat -f -c %S '{ISO_DIR}'"))
+                .await
+                .map_err(OpError::Transient)?;
+            let destination_fs_block: u64 = block_out.trim().parse().unwrap_or(0);
+            let block = crate::host::sparse::larger_of_destination_fs_block_and_source_sector(
+                destination_fs_block,
+                disk.sector_size,
+            );
+            if code != 0 {
+                op_fatal!("reading the block size of {ISO_DIR} failed (exit {code}): {block_out}");
+            }
+            let logical_size = disk.size;
+            let (reader, probe) = crate::host::sparse::encode_sparse(disk.reader, block);
+            let wire = DiskStream {
+                size: disk.size,
+                format: disk.format,
+                sector_size: disk.sector_size,
+                reader,
+            };
             let (code, out) = self
-                .ssh_stream(&receive_disk_command(&staging), disk)
+                .ssh_stream(&receive_disk_command(&staging, logical_size), wire)
                 .await
                 .map_err(OpError::Transient)?;
             if code != 0 {
                 op_fatal!("receiving the disk failed (exit {code}): {out}");
             }
-            let imported = parse_received_disk(&out).map_err(OpError::Fatal)?;
+            let mut imported = parse_received_disk(&out).map_err(OpError::Fatal)?;
+            imported.data_bytes = probe.data_bytes();
             self.import_staged_disk(req, &staging).await?;
             self.resize_main_disk(req).await?;
             Ok(imported)
@@ -4365,31 +4402,151 @@ mod tests {
     /// The snippet storage lookup must survive exactly one round-trip per
     /// client, no matter how many VMs the sweep walks — `write_snippet` used to
     /// re-issue it on every call.
-    #[test]
-    fn migrated_disk_receiver_writes_and_hashes_exactly_what_it_was_sent() -> Result<()> {
-        use sha2::Digest;
+    async fn run_receiver(
+        staging: &str,
+        logical_size: u64,
+        wire: Vec<u8>,
+    ) -> Result<(std::process::ExitStatus, String)> {
         use std::io::Write;
-        let dir = tempfile::TempDir::new()?;
-        let staging = dir.path().join("vm7.raw").display().to_string();
-        let bytes: Vec<u8> = (0..2_500_000u32).map(|i| (i % 241) as u8).collect();
-
         let mut child = std::process::Command::new("bash")
             .arg("-c")
-            .arg(receive_disk_command(&staging))
+            .arg(receive_disk_command(staging, logical_size))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .spawn()?;
         let mut stdin = child.stdin.take().unwrap();
-        let payload = bytes.clone();
-        let writer = std::thread::spawn(move || stdin.write_all(&payload));
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&wire);
+        });
         let out = child.wait_with_output()?;
-        writer.join().unwrap()?;
-        assert!(out.status.success());
+        writer.join().unwrap();
+        Ok((out.status, String::from_utf8_lossy(&out.stdout).to_string()))
+    }
 
-        let got = parse_received_disk(&String::from_utf8_lossy(&out.stdout))?;
-        assert_eq!(got.bytes, bytes.len() as u64);
-        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(&bytes)));
-        assert_eq!(std::fs::read(&staging)?, bytes);
+    async fn encode_image(image: &[u8], block: u64) -> (Vec<u8>, u64) {
+        use tokio::io::AsyncReadExt;
+        let (mut reader, probe) = crate::host::sparse::encode_sparse(
+            Box::pin(std::io::Cursor::new(image.to_vec())),
+            block,
+        );
+        let mut wire = Vec::new();
+        reader.read_to_end(&mut wire).await.unwrap();
+        (wire, probe.data_bytes())
+    }
+
+    fn allocated_bytes(path: &str) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    async fn receive_image(image: &[u8]) -> Result<(ImportedDisk, u64)> {
+        use sha2::Digest;
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, data) = encode_image(image, 4096).await;
+        let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(image)));
+        assert_eq!(got.bytes, image.len() as u64);
+        assert_eq!(std::fs::read(&staging)?, image);
+        Ok((got, data))
+    }
+
+    #[tokio::test]
+    async fn an_all_zero_disk_sends_no_data_and_lands_as_a_hole() -> Result<()> {
+        use sha2::Digest;
+        let image = vec![0u8; 64 * 1024 * 1024];
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, data) = encode_image(&image, 4096).await;
+        assert_eq!(data, 0);
+        let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_eq!(got.bytes, image.len() as u64);
+        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(&image)));
+        assert!(allocated_bytes(&staging) < image.len() as u64 / 100);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn data_at_the_start_middle_and_end_sends_only_those_ranges() -> Result<()> {
+        use sha2::Digest;
+        let mut image = vec![0u8; 32 * 1024 * 1024];
+        let len = image.len();
+        for (i, b) in image[..8192].iter_mut().enumerate() {
+            *b = (i % 251) as u8 + 1;
+        }
+        for b in image[len / 2..len / 2 + 5000].iter_mut() {
+            *b = 7;
+        }
+        for b in image[len - 4096..].iter_mut() {
+            *b = 9;
+        }
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, data) = encode_image(&image, 4096).await;
+        assert_eq!(data, 8192 + 8192 + 4096);
+        assert!(wire.len() < 64 * 1024);
+        let (status, out) = run_receiver(&staging, len as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(&image)));
+        assert_eq!(std::fs::read(&staging)?, image);
+        assert!(allocated_bytes(&staging) < len as u64 / 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_partial_last_block_of_zeros_still_lands_at_the_full_size() -> Result<()> {
+        let mut image = vec![0u8; 3 * 4096 + 1000];
+        image[10] = 1;
+        let (got, data) = receive_image(&image).await?;
+        assert_eq!(got.bytes, image.len() as u64);
+        assert_eq!(data, 4096);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_partial_last_block_with_data_is_written() -> Result<()> {
+        let mut image = vec![0u8; 3 * 4096 + 1000];
+        image[3 * 4096 + 999] = 5;
+        let (_, data) = receive_image(&image).await?;
+        assert_eq!(data, 1000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_corrupted_data_record_changes_the_received_hash() -> Result<()> {
+        use sha2::Digest;
+        let mut image = vec![0u8; 1024 * 1024];
+        image[5000..9000].fill(3);
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (mut wire, _) = encode_image(&image, 4096).await;
+        let at = wire.iter().position(|b| *b == 3).unwrap();
+        wire[at] ^= 0xff;
+        let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_ne!(got.sha256, hex::encode(sha2::Sha256::digest(&image)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_its_trailer_or_with_a_wrong_trailer_fails() -> Result<()> {
+        let mut image = vec![0u8; 100_000];
+        image[0] = 1;
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, _) = encode_image(&image, 4096).await;
+        let cut = wire.len() - 4;
+        let (status, _) = run_receiver(&staging, image.len() as u64, wire[..cut].to_vec()).await?;
+        assert!(!status.success());
+        let (status, _) = run_receiver(&staging, image.len() as u64 + 1, wire).await?;
+        assert!(!status.success());
         Ok(())
     }
 
@@ -4400,6 +4557,7 @@ mod tests {
             parse_received_disk(&format!("{sha}\n123\n")).unwrap(),
             ImportedDisk {
                 bytes: 123,
+                data_bytes: 0,
                 sha256: sha.clone()
             }
         );
@@ -4497,6 +4655,8 @@ mod tests {
                 log.lock().unwrap().push(cmd.to_string());
                 if cmd.starts_with("df ") {
                     Ok((0, "999999999999\n".to_string()))
+                } else if cmd.starts_with("stat -f") {
+                    Ok((0, "4096\n".to_string()))
                 } else {
                     Ok((0, String::new()))
                 }
@@ -4507,13 +4667,14 @@ mod tests {
                 Box::pin(async move {
                     use sha2::Digest;
                     use tokio::io::AsyncReadExt;
-                    assert!(cmd.contains("tee '/var/lib/vz/template/iso/lnvps-migrate-vm7.raw'"));
+                    assert!(cmd.contains("truncate -s 123457 '/var/lib/vz/template/iso/lnvps-migrate-vm7.raw'"));
+                    let logical_size = disk.size;
                     let mut got = Vec::new();
                     disk.reader.read_to_end(&mut got).await?;
                     let out = format!(
                         "{}\n{}\n",
                         hex::encode(sha2::Sha256::digest(&got)),
-                        got.len()
+                        logical_size
                     );
                     *sink.lock().unwrap() = got;
                     Ok((0, out))
@@ -4531,13 +4692,21 @@ mod tests {
                 DiskStream {
                     size: bytes.len() as u64,
                     format: DiskFormat::Raw,
+                    sector_size: None,
                     reader: Box::pin(std::io::Cursor::new(bytes.clone())),
                 },
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-        assert_eq!(*streamed.lock().unwrap(), bytes);
+        assert!(
+            streamed
+                .lock()
+                .unwrap()
+                .windows(bytes.len())
+                .any(|w| w == bytes.as_slice())
+        );
+        assert_eq!(imported.data_bytes, bytes.len() as u64);
         assert_eq!(imported.bytes, bytes.len() as u64);
         let ran = ran.lock().unwrap().clone();
         assert!(
@@ -4559,6 +4728,7 @@ mod tests {
                     DiskStream {
                         size: 1,
                         format: DiskFormat::Raw,
+                        sector_size: None,
                         reader: Box::pin(std::io::Cursor::new(vec![0u8])),
                     },
                 )

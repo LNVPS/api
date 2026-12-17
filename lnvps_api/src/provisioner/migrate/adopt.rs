@@ -3,7 +3,7 @@ use crate::provisioner::VmProvisioner;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use lnvps_api_common::{
-    IpPolicy, MigrationMethod, MigrationOptions, MigrationPlan, NetworkProvisioner,
+    GB, IpPolicy, MigrationMethod, MigrationOptions, MigrationPlan, NetworkProvisioner,
     VmHistoryLogger, VmRunningStates, load_migration_plan,
 };
 use lnvps_db::{Vm, VmHost, VmIpAssignment, VmMigration, VmMigrationState};
@@ -45,6 +45,10 @@ struct Ctx {
     old_ips: Vec<VmIpAssignment>,
     new_ip_ids: Vec<u64>,
     target_created: bool,
+}
+
+fn human_bytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GB as f64)
 }
 
 impl VmProvisioner {
@@ -252,6 +256,7 @@ impl VmProvisioner {
                     "source_host_id": ctx.source_host.id,
                     "target_host_id": ctx.target_host.id,
                     "bytes_copied": ctx.migration.bytes_copied,
+                    "bytes_sent": ctx.migration.bytes_sent,
                 })),
             )
             .await
@@ -344,6 +349,7 @@ impl VmProvisioner {
         let stream = DiskStream {
             size: expected,
             format: export.format,
+            sector_size: export.sector_size,
             reader,
         };
         let timeout = Duration::from_secs(ctx.options.transfer_timeout_secs(expected));
@@ -353,6 +359,7 @@ impl VmProvisioner {
             .map_err(|_| anyhow!("disk copy did not finish within {}s", timeout.as_secs()))??;
         let (sent, sent_sha) = probe.finish();
         ctx.migration.bytes_copied = sent;
+        ctx.migration.bytes_sent = imported.data_bytes;
         ctx.migration.checksum = Some(sent_sha.clone());
         if sent != expected {
             bail!("source sent {sent} bytes, expected {expected}");
@@ -376,7 +383,11 @@ impl VmProvisioner {
         self.phase(
             ctx,
             "verified",
-            format!("Disk copied and verified ({sent} bytes, sha256 {sent_sha})"),
+            format!(
+                "Disk copied and verified ({} logical, {} sent, sha256 {sent_sha})",
+                human_bytes(sent),
+                human_bytes(imported.data_bytes)
+            ),
         )
         .await;
         Ok(())
@@ -517,6 +528,7 @@ impl VmProvisioner {
                     "ip_policy": ctx.options.ip_policy,
                     "reassigned": reassigned,
                     "bytes": ctx.migration.bytes_copied,
+                    "bytes_sent": ctx.migration.bytes_sent,
                     "sha256": ctx.migration.checksum,
                     "source_retained": ctx.migration.source_retained,
                 })),
