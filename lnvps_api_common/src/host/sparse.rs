@@ -122,8 +122,14 @@ pub fn decode_sparse(wire: &[u8]) -> Result<(Vec<u8>, u64), String> {
         pos += end + 1;
         let mut parts = header.split(' ');
         let kind = parts.next().unwrap_or_default();
-        let a: u64 = parts.next().and_then(|s| s.parse().ok()).ok_or("bad record")?;
-        let b: u64 = parts.next().and_then(|s| s.parse().ok()).ok_or("bad record")?;
+        let a: u64 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or("bad record")?;
+        let b: u64 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or("bad record")?;
         match kind {
             "D" => {
                 let stop = pos + b as usize;

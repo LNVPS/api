@@ -4512,10 +4512,7 @@ mod tests {
                 .output()?;
             assert!(String::from_utf8(file_sha.stdout)?.starts_with(&source_sha));
             let allocated = allocated_bytes(&staging);
-            eprintln!(
-                "{name}: logical {} allocated {allocated}",
-                image.len()
-            );
+            eprintln!("{name}: logical {} allocated {allocated}", image.len());
             if name == "all data" {
                 assert!(allocated.abs_diff(image.len() as u64) <= 4096, "{name}");
             } else {
@@ -4741,7 +4738,9 @@ mod tests {
                 Box::pin(async move {
                     use sha2::Digest;
                     use tokio::io::AsyncReadExt;
-                    assert!(cmd.contains("truncate -s 123457 '/var/lib/vz/template/iso/lnvps-migrate-vm7.raw'"));
+                    assert!(cmd.contains(
+                        "truncate -s 123457 '/var/lib/vz/template/iso/lnvps-migrate-vm7.raw'"
+                    ));
                     let logical_size = disk.size;
                     let mut got = Vec::new();
                     disk.reader.read_to_end(&mut got).await?;
