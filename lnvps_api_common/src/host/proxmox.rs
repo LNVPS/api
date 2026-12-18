@@ -110,6 +110,25 @@ fn staged_import_command(req: &FullVmInfo, staging: &str) -> String {
     )
 }
 
+fn is_sys_modify_denied(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    s.contains("403") && s.contains("Sys.Modify")
+}
+
+fn startup_denial_is_new(node: &str, vm_id: u64) -> bool {
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, u64), i64>>> =
+        std::sync::LazyLock::new(Default::default);
+    let now = Utc::now().timestamp();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match seen.get(&(node.to_string(), vm_id)) {
+        Some(at) if now - at < 86_400 => false,
+        _ => {
+            seen.insert((node.to_string(), vm_id), now);
+            true
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ProxmoxClient {
     ssh_exec: Option<SshExecFn>,
@@ -373,14 +392,30 @@ impl ProxmoxClient {
     /// Configure a VM
     ///
     /// https://pve.proxmox.com/pve-docs/api-viewer/?ref=public_apis#/nodes/{node}/qemu/{vmid}/config
-    pub async fn configure_vm(&self, req: ConfigureVm) -> OpResult<TaskId> {
+    pub async fn configure_vm(&self, mut req: ConfigureVm) -> OpResult<TaskId> {
+        match self.post_vm_config(&req).await {
+            Err(e) if req.config.startup.is_some() && is_sys_modify_denied(e.inner()) => {
+                if startup_denial_is_new(&req.node, req.vm_id.0) {
+                    warn!(
+                        "Proxmox API user lacks Sys.Modify on / for host {}: not writing startup (boot spacing) for VM {}, sending onboot only: {}",
+                        req.node, req.vm_id, e.inner()
+                    );
+                }
+                req.config.startup = None;
+                self.post_vm_config(&req).await
+            }
+            other => other,
+        }
+    }
+
+    async fn post_vm_config(&self, req: &ConfigureVm) -> OpResult<TaskId> {
         let api = &self.api;
         let node_clone = req.node.clone();
 
         let rsp: ResponseBase<Option<String>> = api
             .post(
                 &format!("/api2/json/nodes/{}/qemu/{}/config", req.node, req.vm_id),
-                &req,
+                req,
             )
             .await?;
 
@@ -5843,6 +5878,60 @@ mod tests {
         assert!(body.contains("onboot"), "{body}");
         assert!(body.contains("startup"), "{body}");
         assert!(!body.contains("cores") && !body.contains("memory") && !body.contains("net0"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_startup_denied_falls_back_to_onboot_and_warns_once() -> Result<()> {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"digest": "d", "onboot": 0}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .and(body_string_contains("startup"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("Permission check failed (/, Sys.Modify)"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": "UPID:node:0:0:task"})),
+            )
+            .mount(&server)
+            .await;
+        mock_finished_task(&server).await;
+        let client = snapshot_test_client(&server.uri())?;
+        let mut vm = mock_full_vm().vm;
+        vm.id = 101;
+
+        VmHostClient::set_autostart(&client, &vm, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let posts: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .collect();
+        let last = posts.last().expect("a config write");
+        assert!(last.contains("onboot"), "{last}");
+        assert!(!last.contains("startup"), "{last}");
+        assert!(!startup_denial_is_new("pve", 101));
+        assert!(startup_denial_is_new("pve", 9_999_999));
+        assert!(!startup_denial_is_new("pve", 9_999_999));
         Ok(())
     }
 
