@@ -281,12 +281,28 @@ impl ProxmoxClient {
     /// Create a new VM
     ///
     /// https://pve.proxmox.com/pve-docs/api-viewer/?ref=public_apis#/nodes/{node}/qemu
-    pub async fn create_vm(&self, req: CreateVm) -> OpResult<TaskId> {
+    pub async fn create_vm(&self, mut req: CreateVm) -> OpResult<TaskId> {
+        match self.post_create_vm(&req).await {
+            Err(e) if req.config.startup.is_some() && is_sys_modify_denied(e.inner()) => {
+                if startup_denial_is_new(&req.node, req.vm_id.0) {
+                    warn!(
+                        "Proxmox API user lacks Sys.Modify on / for host {}: creating VM {} without startup (boot spacing), onboot only: {}",
+                        req.node, req.vm_id, e.inner()
+                    );
+                }
+                req.config.startup = None;
+                self.post_create_vm(&req).await
+            }
+            other => other,
+        }
+    }
+
+    async fn post_create_vm(&self, req: &CreateVm) -> OpResult<TaskId> {
         let api = &self.api;
         let node_clone = req.node.clone();
 
         let rsp: ResponseBase<Option<String>> = api
-            .post(&format!("/api2/json/nodes/{}/qemu", req.node), &req)
+            .post(&format!("/api2/json/nodes/{}/qemu", req.node), req)
             .await?;
 
         if let Some(id) = rsp.data {
@@ -5960,6 +5976,47 @@ mod tests {
         VmHostClient::set_autostart(&client, &vm, true)
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_create_vm_startup_denied_retries_without_startup() -> Result<()> {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/nodes/pve2/qemu$"))
+            .and(body_string_contains("startup"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("Permission check failed (/, Sys.Modify)"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/nodes/pve2/qemu$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": "UPID:pve2:0:0:task"})),
+            )
+            .mount(&server)
+            .await;
+        let client = snapshot_test_client(&server.uri())?;
+        let task = client
+            .create_vm(CreateVm {
+                node: "pve2".to_string(),
+                vm_id: ProxmoxVmId(2370),
+                config: VmConfig {
+                    on_boot: Some(true),
+                    startup: Some(PROXMOX_STARTUP_SPACING.to_string()),
+                    ..Default::default()
+                },
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(task.id, "UPID:pve2:0:0:task");
+        let last = server.received_requests().await.unwrap().pop().unwrap();
+        let body = String::from_utf8_lossy(&last.body).to_string();
+        assert!(body.contains("onboot") && !body.contains("startup"), "{body}");
         Ok(())
     }
 
