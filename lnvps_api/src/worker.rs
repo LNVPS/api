@@ -160,6 +160,7 @@ fn autostart_sync_key(vm_id: u64, desired: bool) -> String {
     format!("vm-autostart-sync:{vm_id}:{}", desired as u8)
 }
 
+
 const HOST_KEY_NEW_VM_WINDOW: TimeDelta = TimeDelta::minutes(30);
 
 /// Key holding when a VM's host keys were last scanned.
@@ -2168,7 +2169,11 @@ impl Worker {
                 self.store_autostart_attempt(&key, 0, now).await;
                 if let Err(e) = self
                     .vm_history_logger
-                    .log_vm_started(vm.id, None, Some(serde_json::json!({ "reconciler": true })))
+                    .log_vm_started(
+                        vm.id,
+                        None,
+                        Some(serde_json::json!({ "reconciler": true })),
+                    )
                     .await
                 {
                     warn!("Failed to log reconciled start of VM {}: {}", vm.id, e);
@@ -7381,12 +7386,7 @@ mod tests {
 
     async fn reconcile_setup(
         desired: bool,
-    ) -> Result<(
-        Arc<MockDb>,
-        Worker,
-        u64,
-        lnvps_api_common::host::dummy_host::DummyVmHost,
-    )> {
+    ) -> Result<(Arc<MockDb>, Worker, u64, lnvps_api_common::host::dummy_host::DummyVmHost)> {
         use lnvps_api_common::host::dummy_host::DummyVmHost;
         let db = Arc::new(MockDb::default());
         let (vm_id, _) = add_vm_with_subscription(&db, Utc::now(), true).await?;
@@ -7442,15 +7442,8 @@ mod tests {
         let (db, worker, vm_id, host) = reconcile_setup(true).await?;
         *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
         let mut started = SweepBudget::default();
-        reconcile_with_state(
-            &worker,
-            &db,
-            vm_id,
-            &host,
-            VmRunningStates::Running,
-            &mut started,
-        )
-        .await?;
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Running, &mut started)
+            .await?;
         for _ in 0..10 {
             let mut started = SweepBudget::default();
             reconcile_with_state(
@@ -7472,15 +7465,8 @@ mod tests {
         let (db, worker, vm_id, host) = reconcile_setup(true).await?;
         *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
         let mut started = SweepBudget::default();
-        reconcile_with_state(
-            &worker,
-            &db,
-            vm_id,
-            &host,
-            VmRunningStates::Running,
-            &mut started,
-        )
-        .await?;
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Running, &mut started)
+            .await?;
         worker
             .kv
             .store(
@@ -7510,15 +7496,8 @@ mod tests {
         let (db, worker, vm_id, host) = reconcile_setup(true).await?;
         *host.boot_time.lock().await = Some(Utc::now().timestamp() - 600);
         let mut started = SweepBudget::default();
-        reconcile_with_state(
-            &worker,
-            &db,
-            vm_id,
-            &host,
-            VmRunningStates::Stopped,
-            &mut started,
-        )
-        .await?;
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
         assert_eq!(*host.start_calls.lock().await, vec![vm_id]);
         Ok(())
     }
@@ -7530,15 +7509,8 @@ mod tests {
         *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
         insert_history_at(&db, vm_id, VmHistoryActionType::Restarted, 600).await?;
         let mut started = SweepBudget::default();
-        reconcile_with_state(
-            &worker,
-            &db,
-            vm_id,
-            &host,
-            VmRunningStates::Stopped,
-            &mut started,
-        )
-        .await?;
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
         assert!(host.start_calls.lock().await.is_empty());
         Ok(())
     }
@@ -7548,15 +7520,8 @@ mod tests {
         let (db, worker, vm_id, host) = reconcile_setup(true).await?;
         *host.boot_time.lock().await = None;
         let mut started = SweepBudget::default();
-        reconcile_with_state(
-            &worker,
-            &db,
-            vm_id,
-            &host,
-            VmRunningStates::Stopped,
-            &mut started,
-        )
-        .await?;
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
         assert!(host.start_calls.lock().await.is_empty());
         Ok(())
     }
@@ -7660,15 +7625,7 @@ mod tests {
             .collect();
         assert!(open.contains(&vm_id));
         let mut started = SweepBudget::default();
-        reconcile(
-            &worker,
-            &db,
-            vm_id,
-            &host,
-            open.contains(&vm_id),
-            &mut started,
-        )
-        .await?;
+        reconcile(&worker, &db, vm_id, &host, open.contains(&vm_id), &mut started).await?;
         assert!(host.start_calls.lock().await.is_empty());
         Ok(())
     }
