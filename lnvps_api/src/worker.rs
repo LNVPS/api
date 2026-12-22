@@ -1559,12 +1559,16 @@ impl Worker {
             self.db.clone(),
             self.settings.sanctions.clone(),
         )?;
-        let failed: Vec<String> = fetcher
+        let mut failed: Vec<String> = fetcher
             .refresh()
             .await
             .into_iter()
             .filter_map(|(source, r)| r.err().map(|e| format!("{source}: {e:#}")))
             .collect();
+        failed.extend(lnvps_api_common::sanctions::stale_sources(
+            &self.db.list_sanctions_lists().await?,
+            chrono::Utc::now(),
+        ));
         let released = self.deposits.rescreen_unscreened_deposits().await?;
         if released > 0 {
             info!(
@@ -1577,7 +1581,7 @@ impl Worker {
                 .send(WorkJob::SendAdminNotification {
                     title: Some("Sanctions list refresh failed".to_string()),
                     message: format!(
-                        "The daily sanctions list refresh failed. Screening keeps using the last stored version.\n{}",
+                        "The daily sanctions list refresh failed or a list is missing or stale. Screening keeps using the last stored version.\n{}",
                         failed.join("\n")
                     ),
                 })
