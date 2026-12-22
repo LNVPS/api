@@ -2463,6 +2463,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_reports_without_payment_method_keep_the_old_json_shape() {
+        let state = untaxed_german_sale().await;
+
+        let sales =
+            admin_time_series_report(analytics_auth(), State(state.clone()), ts_query(None))
+                .await
+                .unwrap();
+        let sales = serde_json::to_value(&sales.0.data).unwrap();
+        assert!(sales.get("payment_methods").is_none());
+        assert_eq!(
+            sales,
+            serde_json::json!({
+                "start_date": "2026-01-01",
+                "end_date": "2026-03-31",
+                "payments": [{
+                    "id": "01010101010101010101010101010101",
+                    "vm_id": 1,
+                    "created": "2026-02-10T12:00:00+00:00",
+                    "expires": "2026-03-10T12:00:00+00:00",
+                    "amount": 10000,
+                    "currency": "EUR",
+                    "payment_method": "revolut",
+                    "payment_type": "renewal",
+                    "refunded_payment_id": null,
+                    "external_id": null,
+                    "is_paid": true,
+                    "rate": 1.0,
+                    "time_value": 0,
+                    "tax": 0,
+                    "tax_rate": null,
+                    "tax_country_code": null,
+                    "tax_treatment": null,
+                    "tax_breakdown": null,
+                    "company_id": 1,
+                    "company_name": "Default Company",
+                    "company_base_currency": "EUR",
+                    "user_id": 1,
+                    "host_id": 1,
+                    "host_name": "mock-host",
+                    "region_id": 1,
+                    "region_name": "Mock",
+                }],
+            })
+        );
+
+        let oss = admin_oss_report(analytics_auth(), State(state.clone()), q1_2026(None))
+            .await
+            .unwrap();
+        let oss = serde_json::to_value(&oss.0.data).unwrap();
+        assert!(oss.get("payment_methods").is_none());
+        assert_eq!(
+            oss,
+            serde_json::json!({
+                "start_date": "2026-01-01",
+                "end_date": "2026-03-31",
+                "period": "quarter",
+                "rows": [],
+            })
+        );
+
+        let vat = admin_vat_report(analytics_auth(), State(state), q1_2026(None))
+            .await
+            .unwrap();
+        let vat = serde_json::to_value(&vat.0.data).unwrap();
+        assert!(vat.get("payment_methods").is_none());
+        assert_eq!(
+            vat,
+            serde_json::json!({
+                "start_date": "2026-01-01",
+                "end_date": "2026-03-31",
+                "period": "quarter",
+                "rows": [{
+                    "period": "2026-Q1",
+                    "company_id": 1,
+                    "company_name": "Default Company",
+                    "currency": "EUR",
+                    "treatment": "oss_b2c",
+                    "country_code": "DEU",
+                    "vat_rate": 0.0,
+                    "net_total": 10000,
+                    "tax_total": 0,
+                    "transaction_count": 1,
+                    "inferred": true,
+                }],
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn test_db_filter_returns_only_requested_method_rows() {
         let state = state_with_sales_and_refunds_per_method().await;
         let (start, end) = (dt(2026, 1, 1), dt(2026, 3, 31));
