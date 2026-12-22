@@ -1,0 +1,25 @@
+services:
+  relay:
+    image: ghcr.io/deadhop/relay:0.5.0@sha256:90180ded720c4c33db74a93253a8efb4a3cea644c36b25107b41381d21efd9d3
+    user: "10001"    # the image sets USER 10001:10001 (scratch base, no /etc/passwd)
+    resources: { cpu: 250m, memory: 256Mi }
+    ports:
+      - { name: ws, container: 7447, protocol: http, expose: ingress }
+    env:
+      DEADHOP_RELAY_LISTEN: "0.0.0.0:7447"
+      # The operator page has no sign-in, so it stays off rather than unexposed.
+      DEADHOP_RELAY_STATS_LISTEN: "off"
+      # NIP-42 AUTH only accepts the relay's own public URL.
+      DEADHOP_RELAY_PUBLIC_URLS: "wss://${HOSTNAME}"
+      DEADHOP_RELAY_WHITELIST: "${whitelist}"
+      # Empty means the relay's own default name and description.
+      DEADHOP_RELAY_NAME: "${relay_name}"
+      DEADHOP_RELAY_DESCRIPTION: "${relay_description}"
+    # Events live in memory only briefly: there is no volume and nothing to back up.
+config:
+  # The relay refuses to start with an entry that is not a key, so the shape is
+  # checked at order time: comma-separated `label=npub1…`, `npub1…` or 64-hex keys.
+  - { name: whitelist, label: "Keys allowed to publish (label=npub1…, comma-separated)", type: string, required: true,
+      pattern: ' *([A-Za-z0-9._-]{1,32} *= *)?(npub1[02-9ac-hj-np-z]{58}|[0-9a-fA-F]{64}) *(, *([A-Za-z0-9._-]{1,32} *= *)?(npub1[02-9ac-hj-np-z]{58}|[0-9a-fA-F]{64}) *)*' }
+  - { name: relay_name, label: "Relay name", type: string, default: "", pattern: '[^"\\\r\n]{0,64}' }
+  - { name: relay_description, label: "Description", type: string, default: "", pattern: '[^"\\\r\n]*' }
