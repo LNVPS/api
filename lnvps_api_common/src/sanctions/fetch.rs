@@ -1,5 +1,5 @@
 use super::{ParsedList, SOURCE_EU_FSF, SOURCE_OFAC_SDN, encode_entries, parse_eu, parse_ofac};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use lnvps_db::{LNVpsDb, SanctionsList, SanctionsListInfo};
 use log::{info, warn};
