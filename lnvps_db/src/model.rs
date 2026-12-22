@@ -2912,6 +2912,22 @@ pub enum PaymentMethod {
     Gateway,
 }
 
+impl PaymentMethod {
+    pub const ALL: [PaymentMethod; 7] = [
+        PaymentMethod::Lightning,
+        PaymentMethod::Revolut,
+        PaymentMethod::Paypal,
+        PaymentMethod::Stripe,
+        PaymentMethod::OnChain,
+        PaymentMethod::FixedFloat,
+        PaymentMethod::Gateway,
+    ];
+
+    pub fn api_name(&self) -> String {
+        self.to_string().to_lowercase()
+    }
+}
+
 #[derive(Type, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u16)]
 pub enum PaymentType {
@@ -4794,6 +4810,25 @@ mod tests {
         }
         assert_eq!(PaymentMethod::OnChain.to_string(), "OnChain");
         assert!(PaymentMethod::from_str("bogus").is_err());
+    }
+
+    #[test]
+    fn test_payment_method_all_lists_every_variant_with_a_parsable_name() {
+        fn slot(m: PaymentMethod) -> usize {
+            match m {
+                PaymentMethod::Lightning => 0,
+                PaymentMethod::Revolut => 1,
+                PaymentMethod::Paypal => 2,
+                PaymentMethod::Stripe => 3,
+                PaymentMethod::OnChain => 4,
+                PaymentMethod::FixedFloat => 5,
+                PaymentMethod::Gateway => 6,
+            }
+        }
+        for (i, m) in PaymentMethod::ALL.iter().enumerate() {
+            assert_eq!(slot(*m), i);
+            assert_eq!(PaymentMethod::from_str(&m.api_name()).unwrap(), *m);
+        }
     }
 
     #[test]

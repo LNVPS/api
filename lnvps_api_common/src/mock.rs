@@ -9087,6 +9087,7 @@ impl lnvps_db::AdminDb for MockDb {
         end_date: chrono::DateTime<chrono::Utc>,
         company_id: u64,
         currency: Option<&str>,
+        payment_methods: &[lnvps_db::PaymentMethod],
     ) -> DbResult<Vec<SubscriptionPaymentWithCompany>> {
         let sub_payments = self.subscription_payments.lock().await;
         let vms = self.vms.lock().await;
@@ -9100,6 +9101,10 @@ impl lnvps_db::AdminDb for MockDb {
 
         for payment in sub_payments.iter() {
             if !payment.is_paid || payment.created < start_date || payment.created >= end_date {
+                continue;
+            }
+
+            if !payment_methods.is_empty() && !payment_methods.contains(&payment.payment_method) {
                 continue;
             }
 

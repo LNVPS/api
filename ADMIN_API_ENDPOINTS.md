@@ -5627,6 +5627,7 @@ Query Parameters:
 - `end_date`: string (required) - YYYY-MM-DD format
 - `company_id`: number (required)
 - `currency`: string (optional) - EUR, USD, GBP, CAD, CHF, AUD, JPY, BTC
+- `payment_method`: string (optional) - comma separated: lightning, revolut, paypal, stripe, onchain, fixedfloat, gateway. Refunds follow the method of the payment they reverse. The response echoes `payment_methods` when set. Also accepted by `reports/oss` and `reports/vat`.
 
 Required Permission: `analytics::view`
 

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Admin reports**: `reports/time-series`, `reports/oss` and `reports/vat` take an optional comma separated `payment_method` filter (refunds follow the method of the payment they reverse) and echo `payment_methods` when it is set. Profit/loss, renewals and the payment methods trend are unchanged.
+
 - **Subscription billing interval** (#2968): `ApiSubscription` (list, get, create and update under `/api/v1/subscriptions`) now carries `interval_amount` (number of intervals per cycle) and `interval_type` (`day`, `month`, `year` or `hour`, same values as plan prices), so a client can label a yearly subscription correctly. Additive, no migration.
 
 - **Admin API NIP-98 host allowlist and role guard** (#1989): the admin API now refuses a NIP-98 event whose `u` tag host is not in the new `nip98-allowed-hosts` setting (a list; each entry is a host, `host:port` or an origin, and an entry without a port matches any port; default `admin-api.lnvps.net`, `api.lnvps.net`, `api-uat-admin.lnvps.net`, `localhost`, `127.0.0.1`; an entry without a port matches any port, add the onion host if served over Tor). `PATCH /api/admin/v1/users/{id}` with `admin_role` now needs `roles::update` as well as `users::update`, and applies the same checks as the role assign endpoint (no self assignment, only a super_admin grants super_admin, no granting permissions you lack, no stripping a super_admin unless you are one). Checks run before any role is revoked. Role changes are audited as `admin.role.assign`; payment method create, update and delete as `admin.payment_method.create`, `.update`, `.delete` (field names only, never secrets). No migration.

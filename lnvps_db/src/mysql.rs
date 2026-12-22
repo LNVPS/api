@@ -10626,6 +10626,7 @@ impl AdminDb for LNVpsDbMysql {
         end_date: chrono::DateTime<chrono::Utc>,
         company_id: u64,
         currency: Option<&str>,
+        payment_methods: &[PaymentMethod],
     ) -> DbResult<Vec<SubscriptionPaymentWithCompany>> {
         let mut query = QueryBuilder::new(
             "SELECT sp.*,
@@ -10658,6 +10659,15 @@ impl AdminDb for LNVpsDbMysql {
         if let Some(currency) = currency {
             query.push(" AND sp.currency = ");
             query.push_bind(currency);
+        }
+
+        if !payment_methods.is_empty() {
+            query.push(" AND sp.payment_method IN (");
+            let mut methods = query.separated(", ");
+            for method in payment_methods {
+                methods.push_bind(*method as u16);
+            }
+            query.push(")");
         }
 
         query.push(" ORDER BY sp.created");
