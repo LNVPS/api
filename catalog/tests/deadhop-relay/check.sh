@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# The relay answers NIP-11 as deadhop relay, in whitelist mode, with AUTH.
 set -euo pipefail
 addr="$1"
 nip11="$(curl -sf -m 10 -H 'Accept: application/nostr+json' "http://$addr/")"
