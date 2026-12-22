@@ -1,13 +1,50 @@
 use super::{ParsedList, SOURCE_EU_FSF, SOURCE_OFAC_SDN, encode_entries, parse_eu, parse_ofac};
 use anyhow::{Context, Result};
 use chrono::Utc;
-use lnvps_db::{LNVpsDb, SanctionsList};
+use lnvps_db::{LNVpsDb, SanctionsList, SanctionsListInfo};
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const KEEP_VERSIONS: u64 = 3;
+
+pub const USER_AGENT: &str = concat!("lnvps/", env!("CARGO_PKG_VERSION"));
+
+pub const REFRESH_PERIOD: Duration = Duration::from_secs(86400);
+
+pub const STALE_AFTER: Duration = Duration::from_secs(2 * REFRESH_PERIOD.as_secs());
+
+pub const FETCH_ATTEMPTS: u32 = 3;
+
+pub const RETRY_BASE_DELAY: Duration = Duration::from_secs(30);
+
+pub fn stale_sources(lists: &[SanctionsListInfo], now: chrono::DateTime<Utc>) -> Vec<String> {
+    [SOURCE_OFAC_SDN, SOURCE_EU_FSF]
+        .into_iter()
+        .filter_map(|source| {
+            let newest = lists
+                .iter()
+                .filter(|l| l.source == source)
+                .map(|l| l.checked)
+                .max();
+            match newest {
+                None => Some(format!("{source}: never loaded")),
+                Some(c) if (now - c).to_std().is_ok_and(|age| age > STALE_AFTER) => {
+                    Some(format!("{source}: stale, last checked {c}"))
+                }
+                Some(_) => None,
+            }
+        })
+        .collect()
+}
+
+fn is_transient(e: &reqwest::Error) -> bool {
+    match e.status() {
+        Some(s) => s.is_server_error() || s == reqwest::StatusCode::UNAUTHORIZED,
+        None => true,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -52,6 +89,7 @@ pub struct SanctionsListFetcher {
     db: std::sync::Arc<dyn LNVpsDb>,
     client: reqwest::Client,
     config: SanctionsConfig,
+    retry_base: Duration,
 }
 
 impl SanctionsListFetcher {
@@ -60,22 +98,44 @@ impl SanctionsListFetcher {
             db,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(300))
+                .user_agent(USER_AGENT)
                 .build()?,
             config,
+            retry_base: RETRY_BASE_DELAY,
         })
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+    pub fn with_retry_base(mut self, retry_base: Duration) -> Self {
+        self.retry_base = retry_base;
+        self
+    }
+
+    async fn get_once(&self, url: &str) -> Result<Vec<u8>, reqwest::Error> {
         Ok(self
             .client
             .get(url)
             .send()
-            .await
-            .with_context(|| format!("fetching {url}"))?
+            .await?
             .error_for_status()?
             .bytes()
             .await?
             .to_vec())
+    }
+
+    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+        let mut attempt = 1;
+        loop {
+            match self.get_once(url).await {
+                Ok(b) => return Ok(b),
+                Err(e) if attempt < FETCH_ATTEMPTS && is_transient(&e) => {
+                    let delay = self.retry_base * 2u32.pow(attempt - 1);
+                    warn!("Fetching {url} failed (attempt {attempt}): {e}, retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(anyhow::Error::new(e).context(format!("fetching {url}"))),
+            }
+        }
     }
 
     async fn fetch_ofac(&self) -> Result<(Vec<u8>, ParsedList)> {
@@ -168,6 +228,100 @@ mod tests {
             .await;
     }
 
+    struct NeedsUserAgent;
+
+    impl wiremock::Match for NeedsUserAgent {
+        fn matches(&self, request: &wiremock::Request) -> bool {
+            request.headers.get("user-agent").is_some()
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_sends_a_user_agent_that_the_server_requires() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/eu.csv"))
+            .and(NeedsUserAgent)
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(fixtures::EU_CSV.to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .with_priority(5)
+            .mount(&server)
+            .await;
+        let raw = reqwest::Client::builder().build().unwrap();
+        assert_eq!(
+            raw.get(format!("{}/eu.csv", server.uri()))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let fetcher =
+            SanctionsListFetcher::new(Arc::new(MockDb::default()), config(&server)).unwrap();
+        let (body, _) = fetcher.fetch_eu().await.unwrap();
+        assert_eq!(body, fixtures::EU_CSV.to_vec());
+    }
+
+    #[tokio::test]
+    async fn fetch_retries_transient_errors_then_gives_up_on_permanent_ones() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        serve(&server, "/flaky", b"ok").await;
+        Mock::given(method("GET"))
+            .and(path("/denied"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fetcher = SanctionsListFetcher::new(Arc::new(MockDb::default()), config(&server))
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        assert_eq!(
+            fetcher
+                .get(&format!("{}/flaky", server.uri()))
+                .await
+                .unwrap(),
+            b"ok"
+        );
+        assert!(
+            fetcher
+                .get(&format!("{}/denied", server.uri()))
+                .await
+                .is_err()
+        );
+    }
+
+    fn info(source: &str, checked: chrono::DateTime<Utc>) -> SanctionsListInfo {
+        SanctionsListInfo {
+            source: source.to_string(),
+            checked,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stale_sources_reports_never_loaded_and_old_lists() {
+        let now = Utc::now();
+        let lists = vec![info(SOURCE_EU_FSF, now - chrono::Duration::days(3))];
+        let out = stale_sources(&lists, now);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].starts_with("ofac_sdn: never loaded"));
+        assert!(out[1].starts_with("eu_fsf: stale"));
+        let fresh = vec![
+            info(SOURCE_EU_FSF, now),
+            info(SOURCE_OFAC_SDN, now - chrono::Duration::hours(30)),
+        ];
+        assert!(stale_sources(&fresh, now).is_empty());
+    }
+
     fn config(server: &MockServer) -> SanctionsConfig {
         SanctionsConfig {
             enabled: true,
@@ -229,6 +383,7 @@ mod tests {
         let db = Arc::new(MockDb::default());
         let out = SanctionsListFetcher::new(db.clone(), config(&server))
             .unwrap()
+            .with_retry_base(Duration::from_millis(1))
             .refresh()
             .await;
         assert!(out[0].1.is_err());

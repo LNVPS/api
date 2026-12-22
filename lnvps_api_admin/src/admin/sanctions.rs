@@ -204,7 +204,24 @@ async fn admin_list_lists(
     State(this): State<RouterState>,
 ) -> ApiResult<Vec<SanctionsListInfo>> {
     auth.require_permission(AdminResource::Sanctions, AdminAction::View)?;
-    ApiData::ok(this.db.list_sanctions_lists().await?)
+    let mut lists = this.db.list_sanctions_lists().await?;
+    lists.extend(never_loaded(&lists));
+    ApiData::ok(lists)
+}
+
+fn never_loaded(lists: &[SanctionsListInfo]) -> Vec<SanctionsListInfo> {
+    use lnvps_api_common::sanctions::{SOURCE_EU_FSF, SOURCE_OFAC_SDN};
+    [SOURCE_OFAC_SDN, SOURCE_EU_FSF]
+        .into_iter()
+        .filter(|s| !lists.iter().any(|l| l.source == *s))
+        .map(|s| SanctionsListInfo {
+            source: s.to_string(),
+            version: "never loaded".to_string(),
+            fetched: DateTime::UNIX_EPOCH,
+            checked: DateTime::UNIX_EPOCH,
+            ..Default::default()
+        })
+        .collect()
 }
 
 async fn admin_refresh_lists(
@@ -424,6 +441,18 @@ mod tests {
     use super::*;
     use crate::admin::test_support::{admin, fixture};
     use lnvps_api_common::WorkCommander;
+
+    #[test]
+    fn never_loaded_lists_the_missing_sources() {
+        let have = vec![SanctionsListInfo {
+            source: "eu_fsf".to_string(),
+            ..Default::default()
+        }];
+        let out = never_loaded(&have);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source, "ofac_sdn");
+        assert_eq!(out[0].version, "never loaded");
+    }
     use lnvps_api_common::sanctions::{encode_entries, fixtures};
     use lnvps_db::{LNVpsDbBase, User};
 
