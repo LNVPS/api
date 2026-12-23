@@ -683,12 +683,15 @@ impl crate::swap::SwapProvider for MockSwapProvider {
     }
 }
 
+type RefreshHook = dyn Fn(u64) -> futures::future::BoxFuture<'static, OpResult<()>> + Send + Sync;
+
 #[derive(Clone)]
 pub struct UserDataHost {
     pub inner: DummyVmHost,
     pub capability: u8,
     pub calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
     pub attached_user_data: Arc<std::sync::Mutex<Option<String>>>,
+    pub refresh_hook: Option<Arc<RefreshHook>>,
 }
 
 impl UserDataHost {
@@ -698,6 +701,7 @@ impl UserDataHost {
             capability,
             calls: Default::default(),
             attached_user_data: Default::default(),
+            refresh_hook: None,
         }
     }
 }
@@ -720,6 +724,14 @@ macro_rules! user_data_host {
                 *self.attached_user_data.lock().unwrap() =
                     cfg.vm.user_data.as_ref().map(|script| script.as_str().to_owned());
                 self.inner.configure_vm(cfg).await
+            }
+
+            async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+                self.configure_vm(cfg).await?;
+                if let Some(hook) = &self.refresh_hook {
+                    hook(cfg.vm.id).await?;
+                }
+                Ok(())
             }
 
             $(async fn $name(&self, $($arg: $ty),*) -> $ret {

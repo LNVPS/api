@@ -1040,22 +1040,14 @@ impl VmProvisioner {
             .step("refresh_cloud_init", |ctx| {
                 Box::pin(async move {
                     let fresh = FullVmInfo::load(ctx.vm_id, ctx.db.clone()).await?;
-                    if fresh.vm.deleted
-                        || fresh.vm.user_id != ctx.info.vm.user_id
-                        || fresh.vm.ssh_key_id != ctx.info.vm.ssh_key_id
-                        || fresh.vm.image_id != ctx.info.vm.image_id
-                        || fresh.vm.host_id != ctx.info.vm.host_id
-                        || fresh.vm.disk_id != ctx.info.vm.disk_id
-                    {
-                        op_fatal!(
-                            "The VM changed during reinstall. Start a new reinstall request."
-                        );
-                    }
+                    Self::check_reinstall_vm(&ctx.info.vm, &fresh.vm)?;
                     check_user_data_image(
                         &fresh.image,
                         fresh.vm.user_data.as_ref().map(|script| script.as_str()),
                     )?;
                     ctx.client.refresh_cloud_init(&fresh).await?;
+                    let current = ctx.db.get_vm(ctx.vm_id).await?;
+                    Self::check_reinstall_vm(&fresh.vm, &current)?;
                     ctx.info = fresh;
                     Ok(())
                 })
@@ -1096,6 +1088,19 @@ impl VmProvisioner {
             })
             .execute()
             .await?;
+        Ok(())
+    }
+
+    fn check_reinstall_vm(expected: &Vm, current: &Vm) -> OpResult<()> {
+        if current.deleted
+            || current.user_id != expected.user_id
+            || current.ssh_key_id != expected.ssh_key_id
+            || current.image_id != expected.image_id
+            || current.host_id != expected.host_id
+            || current.disk_id != expected.disk_id
+        {
+            op_fatal!("The VM changed during reinstall. Start a new reinstall request.");
+        }
         Ok(())
     }
 
@@ -1728,14 +1733,129 @@ mod tests {
             .filter(|call| {
                 matches!(
                     *call,
-                    "stop_vm" | "configure_vm" | "unlink_primary_disk" | "start_vm"
+                    "stop_vm"
+                        | "configure_vm"
+                        | "list_snapshots"
+                        | "unlink_primary_disk"
+                        | "import_template_disk"
+                        | "start_vm"
                 )
             })
             .collect();
         assert_eq!(
             phases,
-            ["stop_vm", "configure_vm", "unlink_primary_disk", "start_vm"]
+            [
+                "stop_vm",
+                "configure_vm",
+                "list_snapshots",
+                "unlink_primary_disk",
+                "import_template_disk",
+                "start_vm"
+            ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reinstall_rejects_key_change_during_refresh() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let (owner, key) = add_user(&db).await?;
+        let new_key_id = db
+            .insert_user_ssh_key(&UserSshKey {
+                name: "replacement-key".into(),
+                key_data: "ssh-rsa BBB==".into(),
+                ..key.clone()
+            })
+            .await?;
+        let mut host = UserDataHost::new(1);
+        host.refresh_hook = Some(Arc::new({
+            let db = db.clone();
+            move |vm_id| {
+                let db = db.clone();
+                Box::pin(async move {
+                    let mut vm = db.get_vm(vm_id).await?;
+                    vm.ssh_key_id = Some(new_key_id);
+                    db.update_vm(&vm).await?;
+                    Ok(())
+                })
+            }
+        }));
+        let host = Arc::new(host);
+        let provisioner = make_provisioner(db.clone()).with_host_clients({
+            let host = host.clone();
+            move |_| host.clone()
+        });
+        let vm = provisioner
+            .provision(owner.id, 1, 1, key.id, None, None)
+            .await?;
+
+        let result = provisioner.reinstall_vm(vm.id).await;
+        assert_eq!(db.get_vm(vm.id).await?.ssh_key_id, Some(new_key_id));
+        let error = result.expect_err("a key change during refresh must abort reinstall");
+        assert!(error.is_fatal());
+        assert!(
+            error
+                .inner()
+                .to_string()
+                .contains("The VM changed during reinstall")
+        );
+        assert_eq!(*host.calls.lock().unwrap(), ["stop_vm", "configure_vm"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reinstall_retries_transient_refresh_failure_and_stops_on_permanent_failure()
+    -> Result<()> {
+        use lnvps_api_common::retry::OpError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for permanent in [false, true] {
+            let db = Arc::new(MockDb::default());
+            let (owner, key) = add_user(&db).await?;
+            let mut host = UserDataHost::new(1);
+            let attempts = AtomicUsize::new(0);
+            host.refresh_hook = Some(Arc::new(move |_| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    if permanent {
+                        Err(OpError::Fatal(anyhow!("seed refresh refused")))
+                    } else if attempt == 0 {
+                        Err(OpError::Transient(anyhow!("seed refresh interrupted")))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }));
+            let host = Arc::new(host);
+            let provisioner = make_provisioner(db.clone()).with_host_clients({
+                let host = host.clone();
+                move |_| host.clone()
+            });
+            let vm = provisioner
+                .provision(owner.id, 1, 1, key.id, None, None)
+                .await?;
+
+            let result = provisioner.reinstall_vm(vm.id).await;
+            if permanent {
+                let error = result.expect_err("permanent refresh failure must abort reinstall");
+                assert!(error.inner().to_string().contains("seed refresh refused"));
+                assert_eq!(*host.calls.lock().unwrap(), ["stop_vm", "configure_vm"]);
+            } else {
+                result?;
+                assert_eq!(
+                    *host.calls.lock().unwrap(),
+                    [
+                        "stop_vm",
+                        "configure_vm",
+                        "configure_vm",
+                        "list_snapshots",
+                        "unlink_primary_disk",
+                        "import_template_disk",
+                        "start_vm",
+                    ]
+                );
+            }
+        }
         Ok(())
     }
 
