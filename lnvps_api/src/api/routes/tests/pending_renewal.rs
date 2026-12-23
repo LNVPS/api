@@ -68,7 +68,10 @@ async fn seed_catalogue(db: &LNVpsDbMysql) -> Result<()> {
     )
     .fetch_one(db.pool())
     .await?;
-    ensure!(tables == 0, "The isolated renewal test needs a fresh schema");
+    ensure!(
+        tables == 0,
+        "The isolated renewal test needs a fresh schema"
+    );
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lnvps_db/migrations");
     let migrations = Migrator::new(path.as_path()).await?;
     let prefix = Migrator {
@@ -125,7 +128,10 @@ async fn seed_catalogue(db: &LNVpsDbMysql) -> Result<()> {
     Ok(())
 }
 
-async fn handler(db: Arc<LNVpsDbMysql>, lightning: Arc<HeldInvoice>) -> Result<SubscriptionHandler> {
+async fn handler(
+    db: Arc<LNVpsDbMysql>,
+    lightning: Arc<HeldInvoice>,
+) -> Result<SubscriptionHandler> {
     let rates = Arc::new(MockExchangeRate::new());
     rates.set_rate(Ticker::btc_rate("EUR")?, 100_000.0).await;
     SubscriptionHandler::new(
@@ -257,9 +263,19 @@ async fn overlap_checks(url: String) -> Result<()> {
 
     // Overlap: the first arrival is inside the gateway call when the second
     // arrives. The second either finishes on its own or waits on the lock.
-    let first = tokio::spawn(request(first_handler, subscription_id, PaymentMethod::Lightning, interactive.clone()));
+    let first = tokio::spawn(request(
+        first_handler,
+        subscription_id,
+        PaymentMethod::Lightning,
+        interactive.clone(),
+    ));
     timeout(Duration::from_secs(10), lightning.first_entered.notified()).await?;
-    let mut second = tokio::spawn(request(second_handler.clone(), subscription_id, PaymentMethod::Lightning, interactive.clone()));
+    let mut second = tokio::spawn(request(
+        second_handler.clone(),
+        subscription_id,
+        PaymentMethod::Lightning,
+        interactive.clone(),
+    ));
     let finished_second = tokio::select! {
         result = &mut second => Some(result??),
         result = wait_for_lock(&second_db) => { result?; None },
@@ -282,8 +298,17 @@ async fn overlap_checks(url: String) -> Result<()> {
     assert_eq!(lightning.calls.load(Ordering::SeqCst), 1);
 
     // A sequential repeat also gets the same invoice.
-    let repeat = request(second_handler.clone(), subscription_id, PaymentMethod::Lightning, interactive.clone()).await?;
-    ensure!(repeat.id == first.id, "A sequential repeat created another invoice");
+    let repeat = request(
+        second_handler.clone(),
+        subscription_id,
+        PaymentMethod::Lightning,
+        interactive.clone(),
+    )
+    .await?;
+    ensure!(
+        repeat.id == first.id,
+        "A sequential repeat created another invoice"
+    );
     assert_eq!(lightning.calls.load(Ordering::SeqCst), 1);
 
     // Control: after expiry a request creates a new invoice.
@@ -291,7 +316,13 @@ async fn overlap_checks(url: String) -> Result<()> {
         .bind(&first.id)
         .execute(first_db.pool())
         .await?;
-    let replacement = request(second_handler.clone(), subscription_id, PaymentMethod::Lightning, interactive.clone()).await?;
+    let replacement = request(
+        second_handler.clone(),
+        subscription_id,
+        PaymentMethod::Lightning,
+        interactive.clone(),
+    )
+    .await?;
     ensure!(
         replacement.id != first.id && replacement.external_data != first.external_data,
         "Expired invoice was reused"
@@ -312,7 +343,10 @@ async fn overlap_checks(url: String) -> Result<()> {
     assert_eq!(locked, 1);
     for (method, mode) in [
         (PaymentMethod::Revolut, RenewMode::Saved { method_id: None }),
-        (PaymentMethod::Lightning, RenewMode::Saved { method_id: None }),
+        (
+            PaymentMethod::Lightning,
+            RenewMode::Saved { method_id: None },
+        ),
     ] {
         let saved = timeout(
             Duration::from_secs(10),

@@ -1,3 +1,4 @@
+use crate::subscription_payment_lock::PaymentLocks;
 use crate::{
     AbuseAction, AbuseCase, AbuseChallenge, AbuseChallengeOutcome, AccessPolicy, AccountCredit,
     AccountCreditDebit, AccountCreditEvent, AccountCreditTopup, AgentConversation,
@@ -13,17 +14,15 @@ use crate::{
     PaymentMethodConfig, PaymentType, Referral, ReferralCostUsage, ReferralPayout, Region,
     RegionStats, Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind,
     RouterTunnelTraffic, Subscription, SubscriptionLineItem, SubscriptionPayment,
-    SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User,
-    UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan,
-    VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy,
-    VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmIpAssignment, VmIpWait, VmMigration,
-    VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal, VpnDevice,
+    SubscriptionPaymentLock, SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool,
+    TunnelRoute, User, UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice,
+    VmCostPlan, VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp,
+    VmFirewallPolicy, VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmIpAssignment, VmIpWait,
+    VmMigration, VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal, VpnDevice,
     VpnPeerTemplate, VpnService, VpnSubscription, WebauthnCredential,
 };
 #[cfg(feature = "admin")]
 use crate::{AdminDb, AdminRole, AdminRoleAssignment, AdminVmHost};
-use crate::SubscriptionPaymentLock;
-use sqlx::{Connection, MySqlConnection};
 #[cfg(feature = "nostr-domain")]
 use crate::{LNVPSNostrDb, NostrDomain, NostrDomainHandle};
 use anyhow::{Result, anyhow};
@@ -84,6 +83,7 @@ const REFERRAL_USAGE_FROM: &str = r#"FROM vm v
 #[derive(Clone)]
 pub struct LNVpsDbMysql {
     db: MySqlPool,
+    payment_locks: PaymentLocks,
 }
 
 async fn lock_account_credit(
@@ -230,7 +230,8 @@ async fn account_credit_reserved<'e, E: sqlx::MySqlExecutor<'e>>(
 impl LNVpsDbMysql {
     pub async fn new(conn: &str) -> DbResult<Self> {
         let db = MySqlPool::connect(conn).await?;
-        Ok(Self { db })
+        let payment_locks = PaymentLocks::new(&db);
+        Ok(Self { db, payment_locks })
     }
 
     pub async fn execute(&self, sql: &str) -> DbResult<()> {
@@ -4938,27 +4939,8 @@ impl LNVpsDbBase for LNVpsDbMysql {
         &self,
         subscription_id: u64,
     ) -> DbResult<SubscriptionPaymentLock> {
-        // A named lock rather than a row lock: a held `FOR UPDATE` on the
-        // subscription row would block the payment insert's own foreign-key
-        // check from another pooled connection. The lock belongs to this
-        // connection's session, so it uses its own connection outside the
-        // pool (holders and waiters never take pooled connections the work
-        // inside the lock needs). Dropping the guard closes the connection and
-        // the server releases the lock, as it also does if the process dies.
-        let mut conn = MySqlConnection::connect_with(&self.db.connect_options()).await?;
-        let got: Option<i64> = sqlx::query_scalar(
-            "SELECT GET_LOCK(SHA1(CONCAT(DATABASE(), ':subscription-payment:', ?)), 30)",
-        )
-        .bind(subscription_id)
-        .fetch_one(&mut conn)
-        .await?;
-        if got != Some(1) {
-            return Err(DbError::Source(
-                anyhow!("Another payment request for this subscription is in progress, please retry")
-                    .into_boxed_dyn_error(),
-            ));
-        }
-        Ok(SubscriptionPaymentLock::new(conn))
+        let mysql = Some(self.payment_locks.lock(subscription_id).await?);
+        Ok(SubscriptionPaymentLock { mysql })
     }
 
     async fn insert_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()> {

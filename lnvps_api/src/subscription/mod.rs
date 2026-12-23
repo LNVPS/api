@@ -1151,29 +1151,34 @@ impl SubscriptionHandler {
                 )
                 .await;
         }
-        // Run to completion even if the caller goes away, so the lock is only
-        // released once the payment row is stored or creating it failed.
+        // Keep the connection checked out through the lock query and payment write,
+        // even if the caller disconnects.
         let this = self.clone();
         tokio::spawn(async move {
-            let _lock = this.db.lock_subscription_payments(subscription_id).await?;
-            if let PricedRenewal::Priced { quote, .. } = this
-                .price_renewal(subscription_id, method, intervals, None)
-                .await?
-                && let Some(existing) = this
-                    .find_pending_payment(subscription_id, method, &quote)
+            let lock = this.db.lock_subscription_payments(subscription_id).await?;
+            let result = async {
+                if let PricedRenewal::Priced { quote, .. } = this
+                    .price_renewal(subscription_id, method, intervals, None)
                     .await?
-            {
-                return Ok(existing);
+                    && let Some(existing) = this
+                        .find_pending_payment(subscription_id, method, &quote)
+                        .await?
+                {
+                    return Ok(existing);
+                }
+                this.renew_subscription_inner(
+                    subscription_id,
+                    method,
+                    intervals,
+                    mode,
+                    None,
+                    RenewalSource::Manual,
+                )
+                .await
             }
-            this.renew_subscription_inner(
-                subscription_id,
-                method,
-                intervals,
-                mode,
-                None,
-                RenewalSource::Manual,
-            )
-            .await
+            .await;
+            lock.release().await;
+            result
         })
         .await?
     }
@@ -1208,7 +1213,11 @@ impl SubscriptionHandler {
                 && p.processing_fee == quote.processing_fee
                 && p.currency == currency
                 && p.renewal_source == Some(RenewalSource::Manual)
-                && self.db.get_discount_redemption_by_payment(&p.id).await?.is_none()
+                && self
+                    .db
+                    .get_discount_redemption_by_payment(&p.id)
+                    .await?
+                    .is_none()
                 && self
                     .db
                     .list_account_credit_debits_by_payment(&p.id)

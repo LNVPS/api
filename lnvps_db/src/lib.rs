@@ -15,6 +15,8 @@ mod model;
 mod mysql;
 #[cfg(feature = "nostr-domain")]
 pub mod nostr;
+#[cfg(feature = "mysql")]
+mod subscription_payment_lock;
 
 #[cfg(feature = "nostr-domain")]
 use crate::nostr::LNVPSNostrDb;
@@ -101,6 +103,9 @@ pub enum DbError {
     #[error("{0}")]
     Other(#[source] anyhow::Error),
 
+    #[error("Payment requests are busy, please retry")]
+    SubscriptionPaymentBusy,
+
     #[error("Unknown database error")]
     Unknown,
 }
@@ -151,15 +156,22 @@ impl From<anyhow::Error> for DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
-/// A per-subscription payment lock held until this value is dropped.
+/// A per-subscription payment lock.
 ///
-/// See [`LNVpsDbBase::lock_subscription_payments`].
-pub struct SubscriptionPaymentLock(#[allow(dead_code)] Box<dyn Send>);
+/// Call [`Self::release`] to release it normally. Dropping it also relinquishes it.
+#[derive(Default)]
+pub struct SubscriptionPaymentLock {
+    #[cfg(feature = "mysql")]
+    mysql: Option<subscription_payment_lock::MySqlPaymentLock>,
+}
 
 impl SubscriptionPaymentLock {
-    /// Wrap whatever keeps the lock held; dropping it releases the lock.
-    pub fn new(holder: impl Send + 'static) -> Self {
-        Self(Box::new(holder))
+    /// Release the lock after completing payment creation.
+    pub async fn release(self) {
+        #[cfg(feature = "mysql")]
+        if let Some(lock) = self.mysql {
+            lock.release().await;
+        }
     }
 }
 
@@ -1226,14 +1238,13 @@ pub trait LNVpsDbBase: Send + Sync {
         payment_id: &Vec<u8>,
     ) -> DbResult<Vec<SubscriptionPayment>>;
     /// Serialise payment creation for one subscription across every process
-    /// sharing this database: waits until no other holder exists, and keeps the
-    /// lock until the returned value is dropped. The default holds nothing,
-    /// which is enough for a single in-process store.
+    /// sharing this database. Returns [`DbError::SubscriptionPaymentBusy`] if
+    /// the lock cannot be acquired within the wait limit. The default is a no-op.
     async fn lock_subscription_payments(
         &self,
         _subscription_id: u64,
     ) -> DbResult<SubscriptionPaymentLock> {
-        Ok(SubscriptionPaymentLock::new(()))
+        Ok(SubscriptionPaymentLock::default())
     }
     async fn insert_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()>;
     async fn list_expired_unpaid_gateway_payments(

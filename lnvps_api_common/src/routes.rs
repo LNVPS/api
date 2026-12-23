@@ -164,6 +164,11 @@ impl ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
+        if let Some(busy @ lnvps_db::DbError::SubscriptionPaymentBusy) =
+            value.downcast_ref::<lnvps_db::DbError>()
+        {
+            return Self::with_status(StatusCode::SERVICE_UNAVAILABLE, busy);
+        }
         // Surface known capacity errors as a user-facing 409 instead of a
         // generic internal server error.
         if let Some(cap) = value.downcast_ref::<crate::CapacityError>() {
@@ -316,6 +321,15 @@ mod tests {
             .context("quoting renewal")
             .into();
         assert_eq!(err.code, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_subscription_payment_busy_maps_to_503() {
+        let error: ApiError = anyhow::Error::from(lnvps_db::DbError::SubscriptionPaymentBusy)
+            .context("Failed to generate payment")
+            .into();
+        assert_eq!(error.code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.error, "Payment requests are busy, please retry");
     }
 
     #[test]
