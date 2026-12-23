@@ -263,6 +263,27 @@ async fn flag_suspicious_order(
     }
 }
 
+/// Build the VIES trader details from a user's billing fields.
+fn trader_details(user: &lnvps_db::User) -> TraderDetails {
+    TraderDetails {
+        name: user.billing_name.as_ref().map(|v| v.as_str().to_string()),
+        street: match (&user.billing_address_1, &user.billing_address_2) {
+            (Some(a1), Some(a2)) if !a2.trim().is_empty() => {
+                Some(format!("{} {}", a1.as_str(), a2.as_str()))
+            }
+            (Some(a1), _) => Some(a1.as_str().to_string()),
+            (None, Some(a2)) => Some(a2.as_str().to_string()),
+            _ => None,
+        },
+        postal_code: user
+            .billing_postcode
+            .as_ref()
+            .map(|v| v.as_str().to_string()),
+        city: user.billing_city.as_ref().map(|v| v.as_str().to_string()),
+        company_type: None,
+    }
+}
+
 /// Update user account
 async fn v1_patch_account(
     auth: Nip98Auth,
@@ -388,21 +409,7 @@ async fn v1_patch_account(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let trader = TraderDetails {
-            name: user.billing_name.as_ref().map(|v| v.as_str().to_string()),
-            street: match (&user.billing_address_1, &user.billing_address_2) {
-                (Some(a1), Some(a2)) if !a2.trim().is_empty() => Some(format!("{} {}", a1, a2)),
-                (Some(a1), _) => Some(a1.as_str().to_string()),
-                (None, Some(a2)) => Some(a2.as_str().to_string()),
-                _ => None,
-            },
-            postal_code: user
-                .billing_postcode
-                .as_ref()
-                .map(|v| v.as_str().to_string()),
-            city: user.billing_city.as_ref().map(|v| v.as_str().to_string()),
-            company_type: None,
-        };
+        let trader = trader_details(&user);
         let result = VatClient::new()
             .validate_vat_number_with_trader(tax_id, None, Some(&trader))
             .await
@@ -3971,6 +3978,25 @@ mod tests {
         // Mixed payment: summary rate/country are null but tax was charged.
         let (label, _rc, _oos, _note) = invoice_vat_display(None, 500, None, None, true);
         assert_eq!(label.as_deref(), Some("VAT"));
+    }
+
+    #[test]
+    fn trader_details_reads_decrypted_billing_fields() {
+        let user = lnvps_db::User {
+            billing_name: Some("Alice Example".into()),
+            billing_address_1: Some("1 Main St".into()),
+            billing_address_2: Some("Suite 2".into()),
+            billing_city: Some("Dublin".into()),
+            billing_postcode: Some("D01".into()),
+            ..Default::default()
+        };
+        let trader = trader_details(&user);
+        assert_eq!(trader.name.as_deref(), Some("Alice Example"));
+        assert_eq!(trader.street.as_deref(), Some("1 Main St Suite 2"));
+        assert_eq!(trader.city.as_deref(), Some("Dublin"));
+        assert_eq!(trader.postal_code.as_deref(), Some("D01"));
+        let all = format!("{trader:?}");
+        assert!(!all.contains("[ENCRYPTED]"), "placeholder leaked: {all}");
     }
 
     #[test]
