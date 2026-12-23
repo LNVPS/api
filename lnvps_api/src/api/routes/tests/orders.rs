@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -10,12 +11,15 @@ use base64::Engine;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag};
 use serde_json::{Value, json};
 use sqlx::{MySql, MySqlPool, Transaction};
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use lnvps_api_common::{MockDb, nip98_payload_middleware, payload_hash};
-use lnvps_db::{IntervalType, LNVpsDbBase, LNVpsDbMysql, UserSshKey};
+use lnvps_api_common::{
+    MockDb, WorkCommander, WorkJob, WorkJobMessage, nip98_payload_middleware, payload_hash,
+};
+use lnvps_db::{IntervalType, LNVpsDbBase, LNVpsDbMysql, UserSshKey, VmHistoryActionType};
 
 use super::{MAX_KEYED_VM_ORDERS_PER_ACCOUNT, mock_router_state};
 
@@ -381,6 +385,120 @@ async fn concurrent_claims_retry_after_the_initial_claim_rolls_back() {
     }
     assert!(fixture.deadlocks().await > deadlocks);
     assert_eq!(fixture.rows().await, with_orders(before, 1, 1, false));
+    fixture.cleanup().await;
+}
+
+struct PausedOrderAlert {
+    started: Mutex<Option<oneshot::Sender<String>>>,
+    resume: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl WorkCommander for PausedOrderAlert {
+    async fn send(&self, job: WorkJob) -> anyhow::Result<String> {
+        let WorkJob::SendAdminNotification { message, .. } = job else {
+            panic!("expected a suspicious order alert");
+        };
+        let resume = self.resume.lock().unwrap().take().unwrap();
+        self.started
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(message)
+            .unwrap();
+        resume.await?;
+        Ok("alert".into())
+    }
+
+    async fn recv(&self) -> anyhow::Result<Vec<WorkJobMessage>> {
+        unreachable!()
+    }
+
+    async fn ack(&self, _id: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn committed_order_keeps_its_alert_and_history_after_disconnect() {
+    let Some(fixture) = Fixture::new().await else {
+        eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
+        return;
+    };
+    let (keys, user, key) = fixture.account().await;
+    let mut account = fixture.db.get_user(user).await.unwrap();
+    account.email = "test@mail.tm".into();
+    fixture.db.update_user(&account).await.unwrap();
+    sqlx::query("UPDATE vm_template SET cpu = 16 WHERE id = ?")
+        .bind(CATALOGUE_BASE + 1)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let (started, alert) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    let mut state = mock_router_state(fixture.db.clone()).await;
+    state.work_sender = Arc::new(PausedOrderAlert {
+        started: Mutex::new(Some(started)),
+        resume: Mutex::new(Some(paused)),
+    });
+    let router = super::super::routes()
+        .with_state(state)
+        .layer(middleware::from_fn(nip98_payload_middleware));
+    let order_id = Uuid::new_v4();
+    let mut request = Box::pin(submit(
+        &router,
+        &keys,
+        STANDARD,
+        standard(key, 1),
+        Some(order_id),
+    ));
+    let message = timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            message = alert => message.unwrap(),
+            response = &mut request => panic!("order replied before the alert: {}", response.status()),
+        }
+    })
+    .await
+    .expect("committed order never started its alert");
+    let created = fixture.committed_pair(user, order_id).await;
+    assert!(message.contains(&format!("ordered VM {}", created.0)));
+    assert!(
+        fixture
+            .db
+            .list_vm_history(created.0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(request);
+    resume
+        .send(())
+        .expect("disconnect cancelled the post-commit task");
+    let history = timeout(Duration::from_secs(5), async {
+        loop {
+            let history = fixture.db.list_vm_history(created.0).await.unwrap();
+            if !history.is_empty() {
+                break history;
+            }
+        }
+    })
+    .await
+    .expect("the order history was never recorded");
+    assert_eq!(history.len(), 1);
+    assert!(matches!(
+        history[0].action_type,
+        VmHistoryActionType::Created
+    ));
+
+    let replay = submit(&router, &keys, STANDARD, standard(key, 1), Some(order_id)).await;
+    assert_eq!(pair(replay).await, created);
+    assert_eq!(
+        fixture.db.list_vm_history(created.0).await.unwrap().len(),
+        1
+    );
     fixture.cleanup().await;
 }
 

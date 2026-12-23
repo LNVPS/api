@@ -1546,15 +1546,27 @@ async fn submit_vm_order(
         return Err(error);
     }
 
-    let (vm, subscription_id) = match claim {
-        Some(claim) => {
-            let (vm, subscription_id) = claim.commit(order).await?;
-            (vm, Some(subscription_id))
-        }
-        None => (provisioner.save_vm_order(order).await?, None),
-    };
-    flag_suspicious_order(this, &user, Some(vm.id), cpu, memory).await;
-    this.history.log_vm_created(&vm, Some(uid), None).await.ok();
+    let permit = keyed.map(|(_, _, permit)| permit);
+    let state = this.clone();
+    // Keep creation and its follow-ups running if the request is cancelled.
+    let (vm, subscription_id, _permit) = tokio::spawn(async move {
+        let (vm, subscription_id) = match claim {
+            Some(claim) => {
+                let (vm, subscription_id) = claim.commit(order).await?;
+                (vm, Some(subscription_id))
+            }
+            None => (provisioner.save_vm_order(order).await?, None),
+        };
+        flag_suspicious_order(&state, &user, Some(vm.id), cpu, memory).await;
+        state
+            .history
+            .log_vm_created(&vm, Some(uid), None)
+            .await
+            .ok();
+        Ok::<_, ApiError>((vm, subscription_id, permit))
+    })
+    .await
+    .map_err(ApiError::internal)??;
 
     match subscription_id {
         Some(id) => keyed_vm_order_status(this, uid, vm.id, id).await,
