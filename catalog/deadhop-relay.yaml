@@ -15,6 +15,12 @@ services:
       # Empty means the relay's own default name and description.
       DEADHOP_RELAY_NAME: "${relay_name}"
       DEADHOP_RELAY_DESCRIPTION: "${relay_description}"
+      # Sized for the 256Mi limit. By default the relay stores up to 20,000
+      # events, about 2.5 GiB at the 128 KiB message cap; 1,000 caps it at
+      # about 125 MiB. The relay's own sizing note asks for 256 connections
+      # (default 512) on 256 MiB.
+      DEADHOP_RELAY_STORE_MAX_EVENTS: "1000"
+      DEADHOP_RELAY_MAX_CONNECTIONS: "256"
     # Events live in memory only briefly: there is no volume and nothing to back up.
 config:
   # The relay refuses to start with an entry that is not a key, so the shape is
