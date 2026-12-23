@@ -2025,21 +2025,22 @@ async fn v1_reinstall_vm(
     }
 
     let old_image_id = vm.image_id;
+    let new_image_id = req.image_id.unwrap_or(old_image_id);
+    let changing_image = new_image_id != old_image_id;
 
     // Optionally switch to a different OS image. Persist the change before
     // loading FullVmInfo so the reinstall pipeline provisions the new image.
-    if let Some(new_image_id) = req.image_id
-        && new_image_id != old_image_id
-    {
+    if changing_image || vm.user_data.is_some() {
         let image = this.db.get_os_image(new_image_id).await?;
-        if !image.enabled {
+        if changing_image && !image.enabled {
             return Err(ApiError::forbidden("OS image is not available"));
         }
         check_user_data_image(&image, vm.user_data.as_ref().map(|script| script.as_str()))?;
+    }
+    if changing_image {
         vm.image_id = new_image_id;
         this.db.update_vm(&vm).await?;
     }
-    let new_image_id = vm.image_id;
 
     // Without a real job-feedback service (dev/tests without Redis) run the
     // reinstall pipeline inline so behaviour is unchanged. In production the
@@ -4014,7 +4015,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reinstall_with_user_data_refuses_an_incompatible_image_before_switching() {
+    async fn reinstall_with_user_data_refuses_an_incompatible_effective_image() {
         let seed = 37;
         let (db, state, uid, key) = smtp_state_with_user(seed, "", false).await;
         let vm = state
@@ -4026,23 +4027,36 @@ mod tests {
         db.vms.lock().await.get_mut(&vm.id).unwrap().user_data =
             Some("#!/bin/sh\necho boot".into());
         let mut image = db.get_os_image(vm.image_id).await.unwrap();
-        image.id = 42;
         image.distribution = lnvps_db::OsDistribution::FreeBSD;
-        db.os_images.lock().await.insert(image.id, image);
+        {
+            let mut images = db.os_images.lock().await;
+            images.insert(image.id, image.clone());
+            image.id = 42;
+            images.insert(image.id, image);
+        }
 
-        let err = v1_reinstall_vm(
-            nostr_auth(seed),
-            ClientInfo::default(),
-            State(state),
-            Path(vm.id),
+        for request in [
+            None,
+            Some(Json(ReinstallRequest::default())),
+            Some(Json(ReinstallRequest {
+                image_id: Some(vm.image_id),
+            })),
             Some(Json(ReinstallRequest { image_id: Some(42) })),
-        )
-        .await
-        .err()
-        .expect("reinstall should refuse the incompatible image");
-        assert_eq!(err.code, axum::http::StatusCode::BAD_REQUEST);
-        assert!(err.error.contains("OS image"));
-        assert_eq!(db.get_vm(vm.id).await.unwrap().image_id, vm.image_id);
+        ] {
+            let err = v1_reinstall_vm(
+                nostr_auth(seed),
+                ClientInfo::default(),
+                State(state.clone()),
+                Path(vm.id),
+                request,
+            )
+            .await
+            .err()
+            .expect("reinstall should refuse the incompatible image");
+            assert_eq!(err.code, axum::http::StatusCode::BAD_REQUEST);
+            assert!(err.error.contains("OS image"));
+            assert_eq!(db.get_vm(vm.id).await.unwrap().image_id, vm.image_id);
+        }
     }
 
     #[test]

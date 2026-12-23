@@ -662,11 +662,13 @@ cleared when the VM is deleted. A VM revived after deletion by a late payment
 builds without its erased script once an SSH key is assigned again; deletion also
 clears the SSH key, as before. An order with a script returns HTTP 400 if the
 image cannot process multipart cloud-init or the region's chosen host cannot
-deliver it. FreeBSD uses nuageinit. Alpine is eligible when its image filename
-identifies the cloud-init build. A switch to an incompatible image during
-reinstall also returns HTTP 400 while the VM retains a script. Proxmox
-operators must configure LNVPS's SSH access
-and a storage with the `snippets` content type. Libvirt hosts support scripts
+deliver it. FreeBSD uses nuageinit. Debian requires version 12 or later, and
+Ubuntu releases with a numeric version must be 22.04 or later. Alpine and
+Gentoo are eligible when the image filename identifies the cloud-init build.
+If the VM retains a script, reinstall also returns HTTP 400 when the selected
+image cannot run it, including when the image was replaced in the catalog.
+Proxmox operators must configure LNVPS's SSH access and a storage with the
+`snippets` content type. Libvirt hosts support scripts
 through their NoCloud seed. Scripted Proxmox VMs retain `package_upgrade: true`
 and omit Proxmox's generated `chpasswd` block because LNVPS sets no password.
 Migration to a host that cannot deliver a retained script is refused before the

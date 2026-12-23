@@ -64,16 +64,27 @@ pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) 
         return Ok(());
     }
     let supported = match image.distribution {
-        OsDistribution::Ubuntu
-        | OsDistribution::Debian
-        | OsDistribution::CentOS
+        OsDistribution::Ubuntu => {
+            let mut release = image.version.trim().split(['.', ' ', '-']);
+            let major = release.next().and_then(|part| part.parse::<u16>().ok());
+            let minor = release.next().and_then(|part| part.parse::<u16>().ok());
+            major.zip(minor).is_none_or(|version| version >= (22, 4))
+        }
+        OsDistribution::Debian => image
+            .version
+            .trim()
+            .split(['.', ' ', '-'])
+            .next()
+            .and_then(|major| major.parse::<u16>().ok())
+            .is_some_and(|major| major >= 12),
+        OsDistribution::CentOS
         | OsDistribution::Fedora
         | OsDistribution::OpenSUSE
         | OsDistribution::ArchLinux
         | OsDistribution::RedHatEnterprise
         | OsDistribution::AlmaLinux
         | OsDistribution::RockyLinux => true,
-        OsDistribution::Alpine => image
+        OsDistribution::Alpine | OsDistribution::Gentoo => image
             .url_filename()
             .is_ok_and(|name| name.contains("-cloudinit-")),
         OsDistribution::NixOS => {
@@ -83,7 +94,6 @@ pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) 
         OsDistribution::FreeBSD
         | OsDistribution::OpenBSD
         | OsDistribution::NetBSD
-        | OsDistribution::Gentoo
         | OsDistribution::VoidLinux => false,
     };
     if !supported {
@@ -719,11 +729,12 @@ impl VmProvisioner {
         }
 
         let info = FullVmInfo::load(vm_id, self.db.clone()).await?;
+        check_user_data_image(&info.image, info.vm.user_data.as_ref().map(|s| s.as_str()))?;
 
         let ctx = SpawnVmContext {
             db: self.db.clone(),
             network: self.network.clone(),
-            host_client: get_host_client(&self.db, &info.host, &self.provisioner_config).await?,
+            host_client: self.host_client(&info.host).await?,
             generated_mac: None,
             created_ips: vec![],
             // What the row held before this run touched anything, so a rollback
@@ -979,7 +990,8 @@ impl VmProvisioner {
         }
 
         let info = FullVmInfo::load(vm_id, self.db.clone()).await?;
-        let host_client = get_host_client(&self.db, &info.host, &self.provisioner_config).await?;
+        check_user_data_image(&info.image, info.vm.user_data.as_ref().map(|s| s.as_str()))?;
+        let host_client = self.host_client(&info.host).await?;
 
         struct ReinstallContext {
             vm_id: u64,
@@ -1534,6 +1546,75 @@ mod tests {
 
     use crate::mocks::UserDataHost;
     use lnvps_api_common::VmRunningState;
+
+    #[tokio::test]
+    async fn user_data_image_compatibility_checks_release_and_artifact() -> Result<()> {
+        use OsDistribution::*;
+
+        let db = MockDb::default();
+        let mut image = db.get_os_image(1).await?;
+        for (distribution, version, artifact, supported) in [
+            (Debian, "11", "debian-11-genericcloud-amd64.raw", false),
+            (Debian, "12", "debian-12-genericcloud-amd64.raw", true),
+            (Ubuntu, "20.04", "focal-server-cloudimg-amd64.img", false),
+            (Ubuntu, "22.04.1", "jammy-server-cloudimg-amd64.img", true),
+            (Ubuntu, "Latest", "ubuntu-server-cloudimg-amd64.img", true),
+            (FreeBSD, "14.2", "freebsd.qcow2", false),
+            (Alpine, "3.24", "alpine-x86_64-cloudinit-r0.qcow2", true),
+            (Alpine, "3.24", "alpine-x86_64-tiny-r0.qcow2", false),
+            (
+                Gentoo,
+                "Latest",
+                "di-amd64-cloudinit-20261217T134558Z.qcow2",
+                true,
+            ),
+            (Gentoo, "Latest", "gentoo.qcow2", false),
+        ] {
+            image.distribution = distribution;
+            image.version = version.into();
+            image.url = format!("https://example.com/{artifact}");
+            assert_eq!(
+                check_user_data_image(&image, Some("#!/bin/sh\n")).is_ok(),
+                supported,
+                "{distribution} {version}: {artifact}"
+            );
+            check_user_data_image(&image, None)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_replacement_blocks_scripted_spawn_and_reinstall_before_host_access()
+    -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let (user, key) = add_user(&db).await?;
+        let provisioner =
+            make_provisioner(db.clone()).with_host_clients(|_| Arc::new(UserDataHost::new(1)));
+        let vm = provisioner
+            .provision(user.id, 1, 1, key.id, None, Some("#!/bin/sh\n".into()))
+            .await?;
+        db.os_images
+            .lock()
+            .await
+            .get_mut(&vm.image_id)
+            .unwrap()
+            .distribution = OsDistribution::FreeBSD;
+        let provisioner =
+            provisioner.with_host_clients(|_| panic!("incompatible image reached the host"));
+
+        let error = provisioner
+            .spawn_vm_pipeline(vm.id)
+            .await
+            .err()
+            .expect("spawn should refuse the incompatible image");
+        assert!(error.is::<UserDataUnsupported>());
+        let error = provisioner.reinstall_vm(vm.id).await.unwrap_err();
+        assert!(matches!(
+            error,
+            lnvps_api_common::retry::OpError::Fatal(error) if error.is::<UserDataUnsupported>()
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn user_data_is_checked_before_order_writes_and_stored_for_both_orders() -> Result<()> {
