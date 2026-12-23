@@ -1107,9 +1107,9 @@ impl SubscriptionHandler {
     /// serialise and the later one finds the earlier one's row. A request after
     /// that invoice was paid or expired creates a new one, as before.
     ///
-    /// Decided before locking: a request that uses account credit, or a
-    /// Lightning request on an account with a saved wallet (whose invoices can
-    /// be in collection), takes the plain renewal path without the lock.
+    /// The lock applies to a quote with a VM renewal period. Requests using
+    /// account credit and Lightning requests on an account with a saved wallet
+    /// (whose invoices can be in collection) take the plain renewal path.
     async fn renew_customer_paid(
         &self,
         subscription_id: u64,
@@ -1126,7 +1126,8 @@ impl SubscriptionHandler {
                 subscription,
                 ..
             } => {
-                quote.credit.is_none()
+                quote.time_value > 0
+                    && quote.credit.is_none()
                     && (method != PaymentMethod::Lightning
                         || !self
                             .db

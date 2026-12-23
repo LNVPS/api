@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use chrono::Utc;
 use futures::Stream;
 use payments_rs::lightning::{
     AddInvoiceRequest, AddInvoiceResponse, InvoiceUpdate, LightningNode, PayInvoiceRequest,
@@ -21,7 +22,10 @@ use uuid::Uuid;
 use lnvps_api_common::{
     ChannelWorkCommander, ExchangeRateService, MockExchangeRate, Ticker, VatClient, VmStateCache,
 };
-use lnvps_db::{DbError, LNVpsDbBase, LNVpsDbMysql, PaymentMethod, SubscriptionPayment};
+use lnvps_db::{
+    DbError, IntervalType, LNVpsDbBase, LNVpsDbMysql, LineItemType, PaymentMethod, Subscription,
+    SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType,
+};
 
 use crate::mocks::{MockNode, MockOnChainProvider};
 use crate::subscription::{RenewMode, SubscriptionHandler};
@@ -130,7 +134,7 @@ async fn seed_catalogue(db: &LNVpsDbMysql) -> Result<()> {
 
 async fn handler(
     db: Arc<LNVpsDbMysql>,
-    lightning: Arc<HeldInvoice>,
+    lightning: Arc<dyn LightningNode>,
 ) -> Result<SubscriptionHandler> {
     let rates = Arc::new(MockExchangeRate::new());
     rates.set_rate(Ticker::btc_rate("EUR")?, 100_000.0).await;
@@ -209,8 +213,10 @@ fn with_database(url: &str, name: &str) -> Result<String> {
     Ok(format!("{scheme}://{server}/{name}{options}"))
 }
 
-#[tokio::test]
-async fn overlapping_invoice_requests_share_one_pending_invoice() -> Result<()> {
+async fn with_renewal_database<F>(checks: impl FnOnce(String) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
     let Ok(url) = std::env::var("LNVPS_TEST_DATABASE_URL") else {
         eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
         return Ok(());
@@ -223,7 +229,7 @@ async fn overlapping_invoice_requests_share_one_pending_invoice() -> Result<()> 
         .await?;
     // Run the checks as their own task so the schema is dropped whether they
     // pass, fail or panic.
-    let outcome = tokio::spawn(overlap_checks(schema_url)).await;
+    let outcome = tokio::spawn(checks(schema_url)).await;
     sqlx::query(&format!("DROP DATABASE {name}"))
         .execute(&server)
         .await?;
@@ -232,6 +238,11 @@ async fn overlapping_invoice_requests_share_one_pending_invoice() -> Result<()> 
         Ok(result) => result,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
+}
+
+#[tokio::test]
+async fn overlapping_invoice_requests_share_one_pending_invoice() -> Result<()> {
+    with_renewal_database(overlap_checks).await
 }
 
 async fn overlap_checks(url: String) -> Result<()> {
@@ -372,4 +383,71 @@ async fn overlap_checks(url: String) -> Result<()> {
         .await?;
     assert_eq!(released, 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn non_vm_renewals_bypass_a_held_invoice_lock() -> Result<()> {
+    with_renewal_database(|url| async move {
+        let db = Arc::new(LNVpsDbMysql::new(&url).await?);
+        seed_catalogue(&db).await?;
+        let other_db = LNVpsDbMysql::new(&url).await?;
+        let handler = handler(db.clone(), Arc::new(MockNode::default())).await?;
+        let user_id = db.upsert_user(&rand::random()).await?;
+
+        for subscription_type in [LineItemType::App, LineItemType::IpRange] {
+            let name = subscription_type.to_string();
+            let (id, _) = db
+                .insert_subscription_with_line_items(
+                    &Subscription {
+                        id: 0,
+                        user_id,
+                        company_id: 101,
+                        name: name.clone(),
+                        description: None,
+                        created: Utc::now(),
+                        expires: None,
+                        is_active: true,
+                        is_setup: true,
+                        currency: "EUR".into(),
+                        interval_amount: 1,
+                        interval_type: IntervalType::Month,
+                        setup_fee: 0,
+                        auto_renewal_enabled: false,
+                        external_id: None,
+                    },
+                    vec![SubscriptionLineItem {
+                        id: 0,
+                        subscription_id: 0,
+                        subscription_type,
+                        name: name.clone(),
+                        description: None,
+                        amount: 500,
+                        setup_amount: 0,
+                        configuration: None,
+                        deactivated_at: None,
+                        parent_line_item_id: None,
+                    }],
+                )
+                .await?;
+            let lock = other_db.lock_subscription_payments(id).await?;
+            let payment = timeout(
+                Duration::from_secs(2),
+                request(
+                    handler.clone(),
+                    id,
+                    PaymentMethod::Lightning,
+                    RenewMode::default(),
+                ),
+            )
+            .await;
+            lock.release().await;
+            let payment = payment
+                .with_context(|| format!("{name} renewal waited for the invoice lock"))??;
+            assert_eq!(payment.payment_type, SubscriptionPaymentType::Renewal);
+            assert_eq!(payment.time_value, None);
+            assert_eq!(pending_count(&db, id).await?, 1);
+        }
+        Ok(())
+    })
+    .await
 }
