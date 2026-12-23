@@ -21,7 +21,7 @@ use uuid::Uuid;
 use lnvps_api_common::{
     ChannelWorkCommander, ExchangeRateService, MockExchangeRate, Ticker, VatClient, VmStateCache,
 };
-use lnvps_db::{LNVpsDbBase, LNVpsDbMysql, PaymentMethod, SubscriptionPayment};
+use lnvps_db::{DbError, LNVpsDbBase, LNVpsDbMysql, PaymentMethod, SubscriptionPayment};
 
 use crate::mocks::{MockNode, MockOnChainProvider};
 use crate::subscription::{RenewMode, SubscriptionHandler};
@@ -349,15 +349,21 @@ async fn overlap_checks(url: String) -> Result<()> {
         ),
     ] {
         let saved = timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(2),
             request(second_handler.clone(), subscription_id, method, mode),
         )
         .await
         .context("A saved-method request waited for the invoice lock")?;
-        ensure!(
-            saved.as_ref().map_or(true, |p| p.id != replacement.id),
-            "A saved-method request was handed the interactive invoice"
-        );
+        match saved {
+            Ok(payment) => assert_ne!(payment.id, replacement.id),
+            Err(error) => ensure!(
+                !matches!(
+                    error.downcast_ref::<DbError>(),
+                    Some(DbError::SubscriptionPaymentBusy)
+                ),
+                "A saved-method request attempted to acquire the invoice lock"
+            ),
+        }
         assert_eq!(lock_waiters(&first_db).await?, 0);
     }
     let released: i64 = sqlx::query_scalar(&format!("SELECT RELEASE_LOCK({lock_name})"))

@@ -6,6 +6,7 @@ use anyhow::anyhow;
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::pool::PoolConnection;
 use sqlx::{MySql, MySqlPool};
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::timeout;
 
@@ -59,6 +60,7 @@ impl PaymentLocks {
         })?;
         let mut lock = MySqlPaymentLock {
             conn: Some(conn),
+            runtime: Handle::current(),
             _local: local,
             gate,
         };
@@ -108,6 +110,7 @@ impl Drop for SubscriptionGate {
 
 pub(crate) struct MySqlPaymentLock {
     conn: Option<PoolConnection<MySql>>,
+    runtime: Handle,
     _local: OwnedMutexGuard<()>,
     gate: Arc<SubscriptionGate>,
 }
@@ -132,8 +135,10 @@ impl MySqlPaymentLock {
 
 impl Drop for MySqlPaymentLock {
     fn drop(&mut self) {
-        if let Some(conn) = &mut self.conn {
+        if let Some(mut conn) = self.conn.take() {
+            let _runtime = self.runtime.enter();
             conn.close_on_drop();
+            drop(conn);
         }
     }
 }

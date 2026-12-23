@@ -63,16 +63,11 @@ async fn saturated_lock_pool_times_out_and_discarded_guard_releases_its_lock() -
 
     drop(held.pop().unwrap());
     let replacement = locks.lock(id).await?;
-    let free: i64 = sqlx::query_scalar(
-        "SELECT IS_FREE_LOCK(SHA1(CONCAT(DATABASE(), ':subscription-payment:', ?)))",
-    )
-    .bind(MAX_CONNECTIONS)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(
-        free, 1,
-        "the discarded guard left its lock on a pooled connection"
-    );
+    let observer = PaymentLocks::new(&pool);
+    let previous = timeout(POOL_TIMEOUT * 2, observer.lock(MAX_CONNECTIONS.into()))
+        .await
+        .context("the discarded connection did not release its lock")??;
+    previous.release().await;
     replacement.release().await;
     for lock in held {
         lock.release().await;
@@ -111,4 +106,22 @@ async fn named_lock_contention_times_out_and_failed_release_discards_the_connect
     assert_ne!(connection_id, replacement_id);
     next.release().await;
     Ok(())
+}
+
+#[test]
+fn dropping_lock_outside_its_runtime_releases_it() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let Some((pool, locks)) = runtime.block_on(setup())? else {
+        return Ok(());
+    };
+    let lock = runtime.block_on(locks.lock(10))?;
+    drop(lock);
+    runtime.block_on(async {
+        let observer = PaymentLocks::new(&pool);
+        let lock = timeout(POOL_TIMEOUT * 2, observer.lock(10)).await??;
+        lock.release().await;
+        Ok(())
+    })
 }
