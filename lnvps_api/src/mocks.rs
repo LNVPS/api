@@ -688,6 +688,7 @@ pub struct UserDataHost {
     pub inner: DummyVmHost,
     pub capability: u8,
     pub calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    pub attached_user_data: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl UserDataHost {
@@ -696,6 +697,7 @@ impl UserDataHost {
             inner: DummyVmHost::new(),
             capability,
             calls: Default::default(),
+            attached_user_data: Default::default(),
         }
     }
 }
@@ -712,6 +714,14 @@ macro_rules! user_data_host {
                     _ => Err(OpError::Fatal(anyhow!("capability lookup failed"))),
                 }
             }
+
+            async fn configure_vm(&self, cfg: &FullVmInfo) -> OpResult<()> {
+                self.calls.lock().unwrap().push("configure_vm");
+                *self.attached_user_data.lock().unwrap() =
+                    cfg.vm.user_data.as_ref().map(|script| script.as_str().to_owned());
+                self.inner.configure_vm(cfg).await
+            }
+
             $(async fn $name(&self, $($arg: $ty),*) -> $ret {
                 self.calls.lock().unwrap().push(stringify!($name));
                 self.inner.$name($($arg),*).await
@@ -739,7 +749,6 @@ user_data_host! {
     fn resize_disk(cfg: &FullVmInfo) -> OpResult<()>;
     fn get_vm_state(vm: &Vm) -> OpResult<VmRunningState>;
     fn get_all_vm_states() -> OpResult<Vec<(u64, VmRunningState)>>;
-    fn configure_vm(cfg: &FullVmInfo) -> OpResult<()>;
     fn patch_firewall(cfg: &FullVmInfo) -> OpResult<()>;
     fn get_time_series_data(vm: &Vm, series: TimeSeries) -> OpResult<Vec<TimeSeriesData>>;
     fn connect_terminal(vm: &Vm) -> OpResult<TerminalStream>;

@@ -243,6 +243,10 @@ impl VmHostClient for MarketplaceNodeHost {
         self.inner.import_template_disk(cfg).await
     }
 
+    async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+        self.inner.refresh_cloud_init(cfg).await
+    }
+
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
         self.inner.resize_disk(cfg).await
     }

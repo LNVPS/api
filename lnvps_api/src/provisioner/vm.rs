@@ -59,12 +59,23 @@ use std::time::Duration;
 /// leave a VM with a MAC but no IP.
 pub(crate) const UNASSIGNED_MAC: &str = "ff:ff:ff:ff:ff:ff";
 
-fn leading_version_number(version: &str) -> Option<u16> {
-    version
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
+fn parse_release_version(version: &str) -> Option<(u16, Option<u16>)> {
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let (release, suffix) = version.split_at(end);
+    if !suffix.is_empty()
+        && !suffix
+            .trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_'))
+            .eq_ignore_ascii_case("lts")
+    {
+        return None;
+    }
+
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map(str::parse).transpose().ok()?;
+    parts.all(|part| !part.is_empty()).then_some((major, minor))
 }
 
 pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) -> Result<()> {
@@ -76,15 +87,12 @@ pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) 
     let supported = match image.distribution {
         OsDistribution::Ubuntu => {
             latest
-                || version
-                    .split_once('.')
-                    .and_then(|(major, minor)| {
-                        major.parse::<u16>().ok().zip(leading_version_number(minor))
-                    })
-                    .is_some_and(|release| release >= (22, 4))
+                || parse_release_version(version).is_some_and(|(major, minor)| {
+                    minor.is_some_and(|minor| (major, minor) >= (22, 4))
+                })
         }
         OsDistribution::Debian => {
-            latest || leading_version_number(version).is_some_and(|major| major >= 12)
+            latest || parse_release_version(version).is_some_and(|(major, _)| major >= 12)
         }
         OsDistribution::CentOS
         | OsDistribution::Fedora
@@ -1022,6 +1030,9 @@ impl VmProvisioner {
                     ctx.client.stop_vm(&ctx.info.vm).await
                 })
             })
+            .step("refresh_cloud_init", |ctx| {
+                Box::pin(async move { ctx.client.refresh_cloud_init(&ctx.info).await })
+            })
             .step("clear_snapshots", |ctx| {
                 Box::pin(async move {
                     let cleared = clear_snapshots(ctx.client.as_ref(), &ctx.info.vm).await?;
@@ -1565,6 +1576,9 @@ mod tests {
         for (distribution, version, artifact, supported) in [
             (Debian, "11", "debian-11-genericcloud-amd64.raw", false),
             (Debian, "12", "debian-12-genericcloud-amd64.raw", true),
+            (Debian, "12.8", "debian.img", true),
+            (Debian, "12junk", "debian.img", false),
+            (Debian, "12..8", "debian.img", false),
             (Debian, "bullseye", "debian.img", false),
             (Debian, "LaTeSt", "debian.img", true),
             (Ubuntu, "20", "ubuntu.img", false),
@@ -1572,7 +1586,13 @@ mod tests {
             (Ubuntu, "20.04LTS", "ubuntu.img", false),
             (Ubuntu, "focal", "ubuntu.img", false),
             (Ubuntu, "22.04.1", "jammy-server-cloudimg-amd64.img", true),
+            (Ubuntu, "22.04", "ubuntu.img", true),
+            (Ubuntu, "22.04.4", "ubuntu.img", true),
             (Ubuntu, "22.04LTS", "ubuntu.img", true),
+            (Ubuntu, "22.04 LTS", "ubuntu.img", true),
+            (Ubuntu, "22.04_LTS", "ubuntu.img", true),
+            (Ubuntu, "22.04junk", "ubuntu.img", false),
+            (Ubuntu, "22.04.4junk", "ubuntu.img", false),
             (Ubuntu, "latest", "ubuntu-server-cloudimg-amd64.img", true),
             (FreeBSD, "14.2", "freebsd.qcow2", false),
             (Alpine, "3.24", "alpine-x86_64-cloudinit-r0.qcow2", true),
@@ -1629,6 +1649,60 @@ mod tests {
         let error = lnvps_api_common::ApiError::from(error);
         assert_eq!(error.code, axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(error.error, UserDataUnsupported::Image.to_string());
+        Ok(())
+    }
+
+    #[cfg(feature = "agent")]
+    #[tokio::test]
+    async fn reinstall_refreshes_transferred_vm_cloud_init_before_replacing_disk() -> Result<()> {
+        use lnvps_db::AdminDb;
+
+        let db = Arc::new(MockDb::default());
+        let (old_owner, old_key) = add_user(&db).await?;
+        let (new_owner, new_key) = add_user(&db).await?;
+        let host = Arc::new(UserDataHost::new(1));
+        let provisioner = make_provisioner(db.clone()).with_host_clients({
+            let host = host.clone();
+            move |_| host.clone()
+        });
+        let vm = provisioner
+            .provision(
+                old_owner.id,
+                1,
+                1,
+                old_key.id,
+                None,
+                Some("#!/bin/sh\necho previous-owner".into()),
+            )
+            .await?;
+        let info = FullVmInfo::load(vm.id, db.clone()).await?;
+        host.configure_vm(&info).await?;
+        assert!(host.attached_user_data.lock().unwrap().is_some());
+
+        db.admin_transfer_vm(vm.id, new_owner.id).await?;
+        let mut transferred = db.get_vm(vm.id).await?;
+        transferred.ssh_key_id = Some(new_key.id);
+        db.update_vm(&transferred).await?;
+        host.calls.lock().unwrap().clear();
+
+        provisioner.reinstall_vm(vm.id).await?;
+
+        assert!(host.attached_user_data.lock().unwrap().is_none());
+        let calls = host.calls.lock().unwrap();
+        let phases: Vec<_> = calls
+            .iter()
+            .copied()
+            .filter(|call| {
+                matches!(
+                    *call,
+                    "stop_vm" | "configure_vm" | "unlink_primary_disk" | "start_vm"
+                )
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            ["stop_vm", "configure_vm", "unlink_primary_disk", "start_vm"]
+        );
         Ok(())
     }
 

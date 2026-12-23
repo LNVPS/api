@@ -658,7 +658,8 @@ versions ignore the script part. Address, SSH key and template changes do not
 rerun it.
 
 The script is stored encrypted, is never returned by any API response, and is
-cleared when the VM is deleted. A VM revived after deletion by a late payment
+cleared when the VM is deleted or transferred. Reinstall refreshes the boot
+seed before replacing the disk. A VM revived after deletion by a late payment
 builds without its erased script once an SSH key is assigned again; deletion also
 clears the SSH key, as before. An order with a script returns HTTP 400 if the
 image cannot process multipart cloud-init or the region's chosen host cannot

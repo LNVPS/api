@@ -489,6 +489,11 @@ pub trait VmHostClient: Send + Sync {
     /// Import a fresh disk from the OS template
     async fn import_template_disk(&self, cfg: &FullVmInfo) -> OpResult<()>;
 
+    /// Refresh the boot seed of a stopped VM, even if its primary disk is absent.
+    async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+        self.configure_vm(cfg).await
+    }
+
     /// Resize the primary disk of a VM
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()>;
 

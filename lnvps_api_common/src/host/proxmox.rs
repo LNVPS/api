@@ -2749,6 +2749,46 @@ impl VmHostClient for ProxmoxClient {
         self.import_template_disk(req).await
     }
 
+    async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+        let vm_id = cfg.vm.id.into();
+        let current = self.get_vm_config(&self.node, vm_id).await?;
+        let mut custom = current.config.cicustom.clone().unwrap_or_default();
+        custom.user = self
+            .ensure_user_snippet(cfg)
+            .await?
+            .map(|volume| volume.parse())
+            .transpose()
+            .map_err(anyhow::Error::from)?;
+        let custom = (!custom.is_empty()).then_some(custom);
+        let ssh_keys = SshKeys::maybe_one(&cfg.ssh_key.key_data)
+            .ok_or_else(|| anyhow::anyhow!("VM {} has an empty SSH key", cfg.vm.id))?;
+        let task = self
+            .configure_vm(ConfigureVm {
+                node: self.node.clone(),
+                vm_id,
+                current: None,
+                snapshot: None,
+                digest: Some(current.digest),
+                delete: custom.is_none().then(|| "cicustom".to_string()),
+                config: VmConfig {
+                    cicustom: custom,
+                    ssh_keys: Some(ssh_keys),
+                    ..Default::default()
+                },
+            })
+            .await?;
+        self.wait_for_task(&task).await?;
+
+        let _: ResponseBase<()> = self
+            .api
+            .put(
+                &format!("/api2/json/nodes/{}/qemu/{vm_id}/cloudinit", self.node),
+                serde_json::json!({}),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
         let task = self
             .resize_disk(ResizeDiskRequest {
@@ -4120,6 +4160,62 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn refresh_cloud_init_detaches_old_user_snippet_and_regenerates_seed() -> Result<()> {
+        for (old_custom, retained_vendor) in [
+            ("user=local:snippets/lnvps-user-1.yaml", None),
+            (
+                "user=local:snippets/lnvps-user-1.yaml,vendor=local:snippets/vendor.yaml",
+                Some("vendor=local:snippets/vendor.yaml"),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r".*/qemu/101/config$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": {"digest": "current", "cicustom": old_custom}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r".*/qemu/101/config$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": "UPID:node:0:0:task"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            mock_finished_task(&server).await;
+            Mock::given(method("PUT"))
+                .and(path_regex(r".*/qemu/101/cloudinit$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut client = user_data_client();
+            client.api = JsonApi::token(&server.uri(), "", true)?;
+            let mut cfg = mock_full_vm();
+            cfg.ssh_key.key_data = "ssh-ed25519 AAAAtest new-owner".into();
+
+            client.refresh_cloud_init(&cfg).await?;
+
+            let requests = server.received_requests().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&requests[1].body)?;
+            assert_eq!(body["digest"], "current");
+            assert_eq!(body["sshkeys"], "ssh-ed25519%20AAAAtest%20new-owner");
+            assert_eq!(body["cicustom"].as_str(), retained_vendor);
+            assert_eq!(
+                body["delete"].as_str(),
+                retained_vendor.is_none().then_some("cicustom")
+            );
+            assert!(requests[2].url.path().ends_with("/status"));
+            assert!(requests[3].url.path().ends_with("/cloudinit"));
+        }
+        Ok(())
     }
 
     #[tokio::test]

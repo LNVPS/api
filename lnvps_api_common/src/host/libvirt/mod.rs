@@ -843,6 +843,11 @@ impl VmHostClient for LibVirtHost {
             .await
     }
 
+    async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+        self.write_seed(cfg).await?;
+        Ok(())
+    }
+
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
         let resources = cfg.resources().map_err(OpError::Fatal)?;
         let disk_pool = cfg.disk.name.clone();
@@ -1402,7 +1407,9 @@ mod tests {
         }
     }
 
-    fn recording_host(fail_with: Option<virt::error::ErrorNumber>) -> Result<(LibVirtHost, Arc<RecordingNwFilters>)> {
+    fn recording_host(
+        fail_with: Option<virt::error::ErrorNumber>,
+    ) -> Result<(LibVirtHost, Arc<RecordingNwFilters>)> {
         let fake = Arc::new(RecordingNwFilters {
             fail_with,
             ..Default::default()
