@@ -50,7 +50,7 @@ use crate::host::{
     FullVmInfo, TimeSeries, TimeSeriesData, check_new_snapshot, get_host_client,
     validate_snapshot_name,
 };
-use crate::provisioner::{HostCapacityService, PricingEngine};
+use crate::provisioner::{HostCapacityService, PricingEngine, check_user_data_image};
 
 /// Attach the live-chat support agent websocket.
 ///
@@ -1375,6 +1375,22 @@ async fn v1_custom_template_calc(
     ApiData::ok(ApiCustomVmPrice::from_price(&price, &this.rates).await?)
 }
 
+fn validate_user_data(user_data: Option<&str>) -> Result<(), ApiError> {
+    let Some(script) = user_data else {
+        return Ok(());
+    };
+    if script.len() > 16384 {
+        return Err(ApiError::new("user_data must be at most 16384 bytes"));
+    }
+    if !script.starts_with("#!") {
+        return Err(ApiError::new("user_data must start with #!"));
+    }
+    if script.contains('\0') {
+        return Err(ApiError::new("user_data must not contain NUL bytes"));
+    }
+    Ok(())
+}
+
 /// Create a new VM order
 ///
 /// After order is created please use /api/v1/vm/{id}/renew to pay for VM,
@@ -1390,6 +1406,7 @@ async fn v1_create_custom_vm_order(
     State(this): State<RouterState>,
     Json(req): Json<ApiCustomVmOrder>,
 ) -> ApiResult<ApiVmStatus> {
+    validate_user_data(req.user_data.as_deref())?;
     let pubkey = auth.pubkey();
     let uid = this.db.upsert_user(&pubkey).await?;
     enforce_account_limit(AccountAction::VmOrder, uid).await?;
@@ -1407,7 +1424,14 @@ async fn v1_create_custom_vm_order(
     let rsp = this
         .sub_handler
         .vm_provisioner()
-        .provision_custom(uid, template, req.image_id, req.ssh_key_id, req.ref_code)
+        .provision_custom(
+            uid,
+            template,
+            req.image_id,
+            req.ssh_key_id,
+            req.ref_code,
+            req.user_data,
+        )
         .await?;
     flag_suspicious_order(&this, &user, rsp.id, spec_cpu, spec_memory).await;
 
@@ -1540,6 +1564,7 @@ async fn v1_create_vm_order(
     State(this): State<RouterState>,
     Json(req): Json<CreateVmRequest>,
 ) -> ApiResult<ApiVmStatus> {
+    validate_user_data(req.user_data.as_deref())?;
     let pubkey = auth.pubkey();
     let uid = this.db.upsert_user(&pubkey).await?;
     enforce_account_limit(AccountAction::VmOrder, uid).await?;
@@ -1560,6 +1585,7 @@ async fn v1_create_vm_order(
             req.image_id,
             req.ssh_key_id,
             req.ref_code,
+            req.user_data,
         )
         .await?;
     flag_suspicious_order(&this, &user, rsp.id, template.cpu, template.memory).await;
@@ -1999,20 +2025,22 @@ async fn v1_reinstall_vm(
     }
 
     let old_image_id = vm.image_id;
+    let new_image_id = req.image_id.unwrap_or(old_image_id);
+    let changing_image = new_image_id != old_image_id;
 
     // Optionally switch to a different OS image. Persist the change before
     // loading FullVmInfo so the reinstall pipeline provisions the new image.
-    if let Some(new_image_id) = req.image_id
-        && new_image_id != old_image_id
-    {
+    if changing_image || vm.user_data.is_some() {
         let image = this.db.get_os_image(new_image_id).await?;
-        if !image.enabled {
+        if changing_image && !image.enabled {
             return Err(ApiError::forbidden("OS image is not available"));
         }
+        check_user_data_image(&image, vm.user_data.as_ref().map(|script| script.as_str()))?;
+    }
+    if changing_image {
         vm.image_id = new_image_id;
         this.db.update_vm(&vm).await?;
     }
-    let new_image_id = vm.image_id;
 
     // Without a real job-feedback service (dev/tests without Redis) run the
     // reinstall pipeline inline so behaviour is unchanged. In production the
@@ -3304,6 +3332,78 @@ fn is_vm_expired(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn both_order_handlers_reject_invalid_scripts_before_writing() {
+        use base64::Engine;
+        use nostr_sdk::prelude::{EventBuilder, Keys, Kind};
+        for custom in [false, true] {
+            let db = Arc::new(lnvps_api_common::MockDb::default());
+            let state = mock_router_state(db.clone()).await;
+            let users = db.users.lock().await.len();
+            let vms = db.vms.lock().await.len();
+            let subscriptions = db.subscriptions.lock().await.len();
+            let event = EventBuilder::new(Kind::HttpAuth, "")
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&event).unwrap());
+            let auth = Nip98Auth::from_base64(&encoded).unwrap();
+            let error = if custom {
+                let req = serde_json::from_value(serde_json::json!({
+                    "pricing_id": 1, "cpu": 2, "memory": 2147483648_u64, "disk": 21474836480_u64,
+                    "disk_type": "ssd", "disk_interface": "pcie", "image_id": 1, "ssh_key_id": 1,
+                    "user_data": ""
+                }))
+                .unwrap();
+                v1_create_custom_vm_order(auth, ClientIp(None), State(state), Json(req))
+                    .await
+                    .err()
+                    .unwrap()
+            } else {
+                v1_create_vm_order(
+                    auth,
+                    ClientIp(None),
+                    State(state),
+                    Json(CreateVmRequest {
+                        template_id: 1,
+                        image_id: 1,
+                        ssh_key_id: 1,
+                        ref_code: None,
+                        user_data: Some(String::new()),
+                    }),
+                )
+                .await
+                .err()
+                .unwrap()
+            };
+            assert_eq!(error.code, axum::http::StatusCode::BAD_REQUEST);
+            assert!(error.error.contains("#!"));
+            assert_eq!(db.users.lock().await.len(), users);
+            assert_eq!(db.vms.lock().await.len(), vms);
+            assert_eq!(db.subscriptions.lock().await.len(), subscriptions);
+        }
+    }
+
+    #[test]
+    fn user_data_validation_checks_script_bytes() {
+        assert!(validate_user_data(None).is_ok());
+        assert!(validate_user_data(Some("#!/bin/sh\necho ok")).is_ok());
+        let limit = format!("#!{}", "x".repeat(16382));
+        assert!(validate_user_data(Some(&limit)).is_ok());
+        for (script, message) in [
+            (String::new(), "start with #!"),
+            ("#cloud-config\n{}".into(), "start with #!"),
+            ("Content-Type: multipart/mixed".into(), "start with #!"),
+            ("#!/bin/sh\n\0".into(), "NUL"),
+            (format!("#!{}", "é".repeat(8192)), "16384 bytes"),
+            (format!("{limit}x"), "16384 bytes"),
+        ] {
+            let err = validate_user_data(Some(&script)).unwrap_err();
+            assert_eq!(err.code, axum::http::StatusCode::BAD_REQUEST);
+            assert!(err.error.contains(message));
+        }
+    }
+
     use lnvps_db::LNVpsDbBase;
 
     async fn mock_router_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
@@ -3365,7 +3465,7 @@ mod tests {
         let vm = state
             .sub_handler
             .vm_provisioner()
-            .provision(uid, 1, 1, key, None)
+            .provision(uid, 1, 1, key, None, None)
             .await
             .unwrap();
         assert!(
@@ -3449,7 +3549,7 @@ mod tests {
         state
             .sub_handler
             .vm_provisioner()
-            .provision(uid, 1, 1, key, None)
+            .provision(uid, 1, 1, key, None, None)
             .await
             .map_err(ApiError::from)
     }
@@ -3914,6 +4014,51 @@ mod tests {
         assert_eq!(err.code, axum::http::StatusCode::PAYMENT_REQUIRED);
     }
 
+    #[tokio::test]
+    async fn reinstall_with_user_data_refuses_an_incompatible_effective_image() {
+        let seed = 37;
+        let (db, state, uid, key) = smtp_state_with_user(seed, "", false).await;
+        let vm = state
+            .sub_handler
+            .vm_provisioner()
+            .provision(uid, 1, 1, key, None, None)
+            .await
+            .unwrap();
+        db.vms.lock().await.get_mut(&vm.id).unwrap().user_data =
+            Some("#!/bin/sh\necho boot".into());
+        let mut image = db.get_os_image(vm.image_id).await.unwrap();
+        image.distribution = lnvps_db::OsDistribution::FreeBSD;
+        {
+            let mut images = db.os_images.lock().await;
+            images.insert(image.id, image.clone());
+            image.id = 42;
+            images.insert(image.id, image);
+        }
+
+        for request in [
+            None,
+            Some(Json(ReinstallRequest::default())),
+            Some(Json(ReinstallRequest {
+                image_id: Some(vm.image_id),
+            })),
+            Some(Json(ReinstallRequest { image_id: Some(42) })),
+        ] {
+            let err = v1_reinstall_vm(
+                nostr_auth(seed),
+                ClientInfo::default(),
+                State(state.clone()),
+                Path(vm.id),
+                request,
+            )
+            .await
+            .err()
+            .expect("reinstall should refuse the incompatible image");
+            assert_eq!(err.code, axum::http::StatusCode::BAD_REQUEST);
+            assert!(err.error.contains("OS image"));
+            assert_eq!(db.get_vm(vm.id).await.unwrap().image_id, vm.image_id);
+        }
+    }
+
     #[test]
     fn invoice_vat_display_domestic_shows_rate_line() {
         let (label, rc, oos, note) =
@@ -4082,6 +4227,7 @@ mod tests {
                     disk_id: 1,
                     mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
                     ssh_host_keys: None,
+                    user_data: None,
                     deleted: false,
                     ref_code: None,
                     disabled: false,
@@ -4180,6 +4326,7 @@ mod tests {
                 image_id: 1,
                 ssh_key_id: key,
                 ref_code: None,
+                user_data: None,
             }),
         )
         .await
@@ -4248,6 +4395,7 @@ mod tests {
                 image_id: 1,
                 ssh_key_id: key,
                 ref_code: None,
+                user_data: None,
             }),
         )
         .await

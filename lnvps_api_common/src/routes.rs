@@ -174,6 +174,9 @@ impl From<anyhow::Error> for ApiError {
         if let Some(dis) = value.downcast_ref::<crate::DiscountError>() {
             return Self::bad_request(dis);
         }
+        if let Some(error) = value.downcast_ref::<crate::host::UserDataUnsupported>() {
+            return Self::bad_request(error);
+        }
         if let Some(hold) = value.downcast_ref::<crate::sanctions::SanctionsHoldError>() {
             return Self::forbidden(hold);
         }
@@ -193,7 +196,10 @@ impl From<lnvps_db::DbError> for ApiError {
 
 impl From<crate::retry::OpError<anyhow::Error>> for ApiError {
     fn from(value: crate::retry::OpError<anyhow::Error>) -> Self {
-        use crate::host::SnapshotRejection;
+        use crate::host::{SnapshotRejection, UserDataUnsupported};
+        if let Some(error) = value.inner().downcast_ref::<UserDataUnsupported>() {
+            return Self::bad_request(error);
+        }
         if let Some(rejection) = value.inner().downcast_ref::<SnapshotRejection>() {
             return match rejection {
                 SnapshotRejection::Invalid(m) => Self::bad_request(m),
@@ -278,6 +284,15 @@ mod tests {
         }
         let other = ApiError::from(OpError::Fatal(anyhow::anyhow!("host exploded")));
         assert_eq!(other.code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn unsupported_user_data_maps_to_bad_request_with_message() {
+        let error = ApiError::from(
+            anyhow::Error::new(crate::host::UserDataUnsupported::Host).context("order refused"),
+        );
+        assert_eq!(error.code, StatusCode::BAD_REQUEST);
+        assert_eq!(error.error, "This region's host cannot deliver user_data");
     }
 
     #[test]
