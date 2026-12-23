@@ -177,6 +177,9 @@ impl From<anyhow::Error> for ApiError {
         if let Some(error) = value.downcast_ref::<crate::host::UserDataUnsupported>() {
             return Self::bad_request(error);
         }
+        if let Some(hold) = value.downcast_ref::<crate::sanctions::SanctionsHoldError>() {
+            return Self::forbidden(hold);
+        }
         Self::internal(value)
     }
 }
@@ -242,37 +245,9 @@ pub async fn ensure_custom_domain_free(
     }
 }
 
-pub const CUSTOM_DOMAIN_CHALLENGE_LABEL: &str = "_lnvps-challenge";
-
-pub fn custom_domain_challenge_name(domain: &str) -> String {
-    format!("{CUSTOM_DOMAIN_CHALLENGE_LABEL}.{domain}")
-}
-
-pub fn custom_domain_challenge_token(deployment_id: u64, domain: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!(
-        "lnvps-custom-domain:{deployment_id}:{}",
-        domain.trim_end_matches('.').to_ascii_lowercase()
-    ));
-    format!("lnvps-verify={}", hex::encode(&digest[..16]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn challenge_token_is_bound_to_deployment_and_domain() {
-        let t = custom_domain_challenge_token(1, "blog.example.com");
-        assert_eq!(t, custom_domain_challenge_token(1, "Blog.Example.com."));
-        assert_ne!(t, custom_domain_challenge_token(2, "blog.example.com"));
-        assert_ne!(t, custom_domain_challenge_token(1, "other.example.com"));
-        assert!(t.starts_with("lnvps-verify="));
-        assert_eq!(
-            custom_domain_challenge_name("blog.example.com"),
-            "_lnvps-challenge.blog.example.com"
-        );
-    }
 
     #[test]
     fn test_api_error_json_format() {
@@ -311,7 +286,7 @@ mod tests {
     #[test]
     fn unsupported_user_data_maps_to_bad_request_with_message() {
         let error = ApiError::from(
-            anyhow::Error::new(crate::host::UserDataUnsupported).context("order refused"),
+            anyhow::Error::new(crate::host::UserDataUnsupported::Host).context("order refused"),
         );
         assert_eq!(error.code, StatusCode::BAD_REQUEST);
         assert_eq!(error.error, "This region's host cannot deliver user_data");

@@ -950,7 +950,8 @@ impl PricingEngine {
         if reuse_pending {
             let pending = self.db.list_pending_vm_subscription_payments(vm.id).await?;
             if let Some(px) = pending.into_iter().find(|p| {
-                p.payment_method == method
+                !p.is_collecting()
+                    && p.payment_method == method
                     && p.payment_type == SubscriptionPaymentType::Renewal
                     && p.time_value == Some(requested_time)
             }) {
@@ -4581,6 +4582,8 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         };
         db.insert_subscription_payment(&existing).await?;
@@ -4653,6 +4656,8 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         };
         db.insert_subscription_payment(&existing).await?;
@@ -4764,6 +4769,8 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         };
         db.insert_subscription_payment(&expired).await?;

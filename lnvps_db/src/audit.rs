@@ -254,6 +254,9 @@ pub fn verify_chain(
 pub const HIGH_RISK_ACTIONS: &[&str] = &[
     "admin.role.assign",
     "admin.role.revoke",
+    "admin.payment_method.create",
+    "admin.payment_method.update",
+    "admin.payment_method.delete",
     "admin.refund",
     "admin.vm.delete",
     "admin.vm.purge",
@@ -376,11 +379,17 @@ mod tests {
         e.ip = Some("203.0.113.77".into());
         let prev = c[2].hash.clone();
         let mut sealed = AuditEntry::seal(4, 2000, &prev, e);
-        assert!(verify_chain(&{
-            let mut all = c.clone();
-            all.push(sealed.clone());
-            all
-        }, None).is_ok());
+        assert!(
+            verify_chain(
+                &{
+                    let mut all = c.clone();
+                    all.push(sealed.clone());
+                    all
+                },
+                None
+            )
+            .is_ok()
+        );
         sealed.ip = Some(truncate_ip(sealed.ip.as_deref().unwrap()));
         c.push(sealed);
         assert_eq!(verify_chain(&c, None).unwrap().last_id, 4);

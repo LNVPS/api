@@ -626,7 +626,10 @@ impl ApiVmPayment {
                 PaymentMethod::Lightning => ApiPaymentData::Lightning(value.external_data.into()),
                 PaymentMethod::OnChain => ApiPaymentData::OnChain {
                     address: value.external_data.into(),
-                    outpoint: lnvps_api_common::deposit_outpoint(&value.external_id),
+                    outpoint: lnvps_api_common::deposit_outpoint(
+                        &value.external_id,
+                        value.metadata.as_ref(),
+                    ),
                 },
                 PaymentMethod::FixedFloat => {
                     let data = crate::swap::SwapData::parse(value.external_data.as_str()).map_err(
@@ -636,7 +639,10 @@ impl ApiVmPayment {
                         coin: data.coin,
                         address: data.deposit_address,
                         amount: data.deposit_amount,
-                        outpoint: lnvps_api_common::deposit_outpoint(&value.external_id),
+                        outpoint: lnvps_api_common::deposit_outpoint(
+                            &value.external_id,
+                            value.metadata.as_ref(),
+                        ),
                     }
                 }
                 PaymentMethod::Revolut => {
@@ -1321,6 +1327,8 @@ pub struct ApiSubscription {
     /// `account.tax[].company_id` to gross-up its line-item prices with the
     /// correct VAT rate (applies to every line item — they share this company).
     pub company_id: u64,
+    pub interval_amount: u64,
+    pub interval_type: ApiIntervalType,
     pub line_items: Vec<ApiSubscriptionLineItem>,
 }
 
@@ -1346,6 +1354,8 @@ impl ApiSubscription {
             is_active: subscription.is_active,
             auto_renewal_enabled: subscription.auto_renewal_enabled,
             company_id: subscription.company_id,
+            interval_amount: subscription.interval_amount,
+            interval_type: subscription.interval_type.into(),
             line_items,
         })
     }
@@ -1472,7 +1482,10 @@ impl From<lnvps_db::SubscriptionPayment> for ApiSubscriptionPayment {
             }
             PaymentMethod::OnChain => ApiPaymentData::OnChain {
                 address: payment.external_data.clone().into(),
-                outpoint: lnvps_api_common::deposit_outpoint(&payment.external_id),
+                outpoint: lnvps_api_common::deposit_outpoint(
+                    &payment.external_id,
+                    payment.metadata.as_ref(),
+                ),
             },
             PaymentMethod::FixedFloat => {
                 crate::swap::SwapData::parse(payment.external_data.as_str())
@@ -1480,7 +1493,10 @@ impl From<lnvps_db::SubscriptionPayment> for ApiSubscriptionPayment {
                         coin: d.coin,
                         address: d.deposit_address,
                         amount: d.deposit_amount,
-                        outpoint: lnvps_api_common::deposit_outpoint(&payment.external_id),
+                        outpoint: lnvps_api_common::deposit_outpoint(
+                            &payment.external_id,
+                            payment.metadata.as_ref(),
+                        ),
                     })
                     .unwrap_or_else(|_| ApiPaymentData::Lightning(String::new()))
             }
@@ -1830,6 +1846,30 @@ mod tests {
         );
     }
 
+    async fn subscription_json(amount: u64, interval: lnvps_db::IntervalType) -> serde_json::Value {
+        use lnvps_db::LNVpsDbBase;
+        let db = lnvps_api_common::MockDb::default();
+        let mut sub = db.get_subscription(1).await.unwrap();
+        sub.interval_amount = amount;
+        sub.interval_type = interval;
+        let api = ApiSubscription::from_subscription(&db, sub).await.unwrap();
+        serde_json::to_value(&api).unwrap()
+    }
+
+    #[tokio::test]
+    async fn yearly_subscription_exposes_its_interval() {
+        let json = subscription_json(1, lnvps_db::IntervalType::Year).await;
+        assert_eq!(json["interval_type"], "year");
+        assert_eq!(json["interval_amount"], 1);
+    }
+
+    #[tokio::test]
+    async fn three_month_subscription_exposes_its_interval() {
+        let json = subscription_json(3, lnvps_db::IntervalType::Month).await;
+        assert_eq!(json["interval_type"], "month");
+        assert_eq!(json["interval_amount"], 3);
+    }
+
     #[test]
     fn snapshot_request_description_is_optional() {
         let req: CreateVmSnapshotRequest = serde_json::from_str(r#"{"name":"one"}"#).unwrap();
@@ -1961,6 +2001,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
         let vm = ApiVmPayment::from_subscription_payment(payment.clone(), 1).unwrap();
@@ -2000,6 +2041,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         }
     }
@@ -2134,6 +2176,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
 

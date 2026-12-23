@@ -112,6 +112,10 @@ impl DbError {
     pub fn is_row_not_found(&self) -> bool {
         matches!(self, DbError::SqlxError(sqlx::Error::RowNotFound))
     }
+
+    pub fn row_not_found() -> Self {
+        DbError::SqlxError(sqlx::Error::RowNotFound)
+    }
 }
 
 impl From<DbError> for OpError<anyhow::Error> {
@@ -271,6 +275,50 @@ pub trait LNVpsDbBase: Send + Sync {
     /// Delete closed cases past retention: 12 months after closing, or 6 months
     /// after receipt for a Canadian copyright notice with no proceedings started.
     async fn purge_abuse_cases(&self) -> DbResult<u64>;
+
+    async fn insert_sanctions_list(&self, list: &SanctionsList) -> DbResult<u64>;
+
+    async fn get_sanctions_list(&self, id: u64) -> DbResult<SanctionsList>;
+
+    async fn list_sanctions_lists(&self) -> DbResult<Vec<SanctionsListInfo>>;
+
+    async fn touch_sanctions_list(&self, id: u64) -> DbResult<()>;
+
+    async fn prune_sanctions_lists(&self, source: &str, keep: u64) -> DbResult<u64>;
+
+    async fn insert_sanctions_match(&self, m: &SanctionsMatch) -> DbResult<Option<u64>>;
+
+    async fn get_sanctions_match(&self, id: u64) -> DbResult<SanctionsMatch>;
+
+    async fn list_sanctions_matches(
+        &self,
+        filter: &SanctionsMatchFilter,
+        limit: u64,
+        offset: u64,
+    ) -> DbResult<(Vec<SanctionsMatch>, u64)>;
+
+    async fn resolve_sanctions_match(
+        &self,
+        id: u64,
+        status: SanctionsMatchStatus,
+        admin_id: u64,
+        reason: &str,
+    ) -> DbResult<bool>;
+
+    async fn insert_payment_screening(&self, s: &PaymentScreening) -> DbResult<bool>;
+
+    async fn get_payment_screening(&self, payment_ref: &str) -> DbResult<Option<PaymentScreening>>;
+
+    async fn update_payment_screening(&self, s: &PaymentScreening) -> DbResult<()>;
+
+    async fn list_payment_screenings(
+        &self,
+        filter: &PaymentScreeningFilter,
+        limit: u64,
+        offset: u64,
+    ) -> DbResult<(Vec<PaymentScreening>, u64)>;
+
+    async fn release_payment_screening(&self, payment_ref: &str) -> DbResult<bool>;
 
     /// List all users
     async fn list_users(&self) -> DbResult<Vec<User>>;
@@ -607,8 +655,12 @@ pub trait LNVpsDbBase: Send + Sync {
     /// any caller holding a VM loaded before the capture wipe them.
     async fn set_vm_ssh_host_keys(&self, vm_id: u64, keys: Option<&str>) -> DbResult<()>;
 
+    async fn set_vm_desired_running(&self, vm_id: u64, desired: bool) -> DbResult<()>;
+
     /// Get a VM by its subscription line item ID
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm>;
+
+    async fn get_vm_by_line_item_including_deleted(&self, line_item_id: u64) -> DbResult<Vm>;
 
     /// The (non-deleted) VMs attached to any of the given line items, in one
     /// query. Rows carry `subscription_line_item_id` for grouping.
@@ -671,6 +723,12 @@ pub trait LNVpsDbBase: Send + Sync {
 
     /// Delete assigned VM ip
     async fn delete_vm_ip_assignment(&self, assignment_id: u64) -> DbResult<()>;
+
+    async fn list_vm_extra_allowed_ips(&self, vm_id: u64) -> DbResult<Vec<VmExtraAllowedIp>>;
+
+    async fn insert_vm_extra_allowed_ip(&self, entry: &VmExtraAllowedIp) -> DbResult<u64>;
+
+    async fn delete_vm_extra_allowed_ip(&self, vm_id: u64, id: u64) -> DbResult<()>;
 
     /// Create a firewall rule, returns the new rule id
     async fn insert_vm_firewall_rule(&self, rule: &VmFirewallRule) -> DbResult<u64>;
@@ -1165,6 +1223,7 @@ pub trait LNVpsDbBase: Send + Sync {
         now: DateTime<Utc>,
     ) -> DbResult<Vec<SubscriptionPayment>>;
     async fn update_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()>;
+    async fn delete_collecting_subscription_payment(&self, id: &Vec<u8>) -> DbResult<()>;
     async fn gateway_payment_stats(
         &self,
         company_id: u64,
@@ -2465,6 +2524,7 @@ mod tests {
     #[test]
     fn test_is_row_not_found() {
         assert!(DbError::SqlxError(sqlx::Error::RowNotFound).is_row_not_found());
+        assert!(DbError::row_not_found().is_row_not_found());
         assert!(!DbError::Unknown.is_row_not_found());
         assert!(!DbError::SqlxError(sqlx::Error::PoolClosed).is_row_not_found());
     }

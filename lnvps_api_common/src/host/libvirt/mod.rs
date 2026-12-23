@@ -43,6 +43,7 @@ use lnvps_db::{Vm, VmOsImage};
 use log::{debug, info, warn};
 use rand::random;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -62,6 +63,7 @@ use xml::{
 pub struct LibVirtHost {
     conn: LibVirtConn,
     cfg: LibVirtConfig,
+    nwfilters: Arc<dyn NwFilterApi>,
 }
 
 impl LibVirtHost {
@@ -69,6 +71,7 @@ impl LibVirtHost {
         Ok(Self {
             conn: LibVirtConn::open(url)?,
             cfg,
+            nwfilters: Arc::new(ConnectNwFilters),
         })
     }
 
@@ -407,8 +410,24 @@ impl VmHostClient for LibVirtHost {
         Ok(DiskStream {
             size,
             format,
+            sector_size: None,
             reader,
         })
+    }
+
+    async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        let vm_id = vm.id;
+        self.conn
+            .run(move |c| {
+                let Some(domain) = LibVirtHost::lookup_domain(c, vm_id)? else {
+                    return Ok(());
+                };
+                domain
+                    .set_autostart(enabled)
+                    .map_err(|e| map_virt_error("set_autostart", e))?;
+                Ok(())
+            })
+            .await
     }
 
     async fn retire_vm(&self, vm: &Vm) -> OpResult<()> {
@@ -657,6 +676,7 @@ impl VmHostClient for LibVirtHost {
         // leaving a disk behind.
         xml::validate(cfg).map_err(OpError::Fatal)?;
 
+        let autostart = cfg.vm.desired_running;
         let vm_id = cfg.vm.id;
 
         // This runs under retry, so it must be idempotent. Re-importing the
@@ -709,6 +729,9 @@ impl VmHostClient for LibVirtHost {
                         .create()
                         .map_err(|e| map_virt_error("start_domain", e))?;
                 }
+                domain
+                    .set_autostart(autostart)
+                    .map_err(|e| map_virt_error("set_autostart", e))?;
                 info!("created domain {}", domain_name(vm_id));
                 Ok(())
             })
@@ -756,6 +779,11 @@ impl VmHostClient for LibVirtHost {
                 }
                 Ok(volumes)
             })
+            .await?;
+
+        let nwfilters = self.nwfilters.clone();
+        self.conn
+            .run(move |c| remove_vm_nwfilter(nwfilters.as_ref(), c, vm_id))
             .await?;
 
         if !extra_volumes.is_empty() {
@@ -1072,6 +1100,41 @@ fn sample_domain(domain: &virt::domain::Domain) -> OpResult<DomainSample> {
     Ok(sample)
 }
 
+trait NwFilterApi: std::fmt::Debug + Send + Sync {
+    fn undefine_by_name(&self, c: &Connect, name: &str) -> Result<(), NwFilterFailure>;
+}
+
+struct NwFilterFailure {
+    code: virt::error::ErrorNumber,
+    message: String,
+}
+
+#[derive(Debug)]
+struct ConnectNwFilters;
+
+impl NwFilterApi for ConnectNwFilters {
+    fn undefine_by_name(&self, c: &Connect, name: &str) -> Result<(), NwFilterFailure> {
+        c.lookup_nwfilter_by_name(name)
+            .and_then(|f| f.undefine())
+            .map_err(|e| NwFilterFailure {
+                code: e.code().unwrap_or(virt::error::ErrorNumber::InternalError),
+                message: e.message().to_string(),
+            })
+    }
+}
+
+fn remove_vm_nwfilter(api: &dyn NwFilterApi, c: &Connect, vm_id: u64) -> OpResult<()> {
+    match api.undefine_by_name(c, &nwfilter::filter_name(vm_id)) {
+        Ok(()) => Ok(()),
+        Err(e) if error::missing_nwfilter_code(e.code) => Ok(()),
+        Err(e) => Err(OpError::Transient(anyhow!(
+            "libvirt undefine_nwfilter: {} (code={:?})",
+            e.message,
+            e.code
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,6 +1185,15 @@ mod tests {
             Err(OpError::Fatal(_))
         ));
         host.retire_vm(&vm).await.ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_autostart_tolerates_a_missing_domain() -> Result<()> {
+        let host = host()?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_243;
+        host.set_autostart(&vm, true).await?;
         Ok(())
     }
 
@@ -1308,6 +1380,67 @@ mod tests {
         host.unlink_primary_disk(&vm)
             .await
             .map_err(|e| anyhow!("{:?}", e))?;
+        Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingNwFilters {
+        calls: std::sync::Mutex<Vec<String>>,
+        fail_with: Option<virt::error::ErrorNumber>,
+    }
+
+    impl NwFilterApi for RecordingNwFilters {
+        fn undefine_by_name(&self, _c: &Connect, name: &str) -> Result<(), NwFilterFailure> {
+            self.calls.lock().unwrap().push(name.to_string());
+            match self.fail_with {
+                None => Ok(()),
+                Some(code) => Err(NwFilterFailure {
+                    code,
+                    message: "injected".to_string(),
+                }),
+            }
+        }
+    }
+
+    fn recording_host(fail_with: Option<virt::error::ErrorNumber>) -> Result<(LibVirtHost, Arc<RecordingNwFilters>)> {
+        let fake = Arc::new(RecordingNwFilters {
+            fail_with,
+            ..Default::default()
+        });
+        let mut host = host()?;
+        host.nwfilters = fake.clone();
+        Ok((host, fake))
+    }
+
+    #[tokio::test]
+    async fn delete_vm_undefines_its_nwfilter() -> Result<()> {
+        let (host, fake) = recording_host(None)?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_246;
+        host.delete_vm(&vm).await.map_err(|e| anyhow!("{:?}", e))?;
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            vec![nwfilter::filter_name(vm.id)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_vm_returns_a_real_nwfilter_error() -> Result<()> {
+        let (host, _) = recording_host(Some(virt::error::ErrorNumber::OperationFailed))?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_246;
+        assert!(host.delete_vm(&vm).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_vm_succeeds_on_a_driver_without_nwfilters() -> Result<()> {
+        let host = host()?;
+        let mut vm = vm_info().vm;
+        vm.id = 424_245;
+        host.delete_vm(&vm).await.map_err(|e| anyhow!("{:?}", e))?;
+        host.delete_vm(&vm).await.map_err(|e| anyhow!("{:?}", e))?;
         Ok(())
     }
 

@@ -571,6 +571,8 @@ interface Subscription {
   is_active: boolean;
   auto_renewal_enabled: boolean;
   company_id: number; // seller company billing this subscription; match against account.tax[].company_id for the VAT rate
+  interval_amount: number; // intervals per billing cycle, e.g. 1
+  interval_type: 'day' | 'month' | 'year' | 'hour'; // billing interval unit, e.g. 'year' for a yearly plan
   line_items: SubscriptionLineItem[]; // Services included in this subscription
 }
 
@@ -649,16 +651,21 @@ Both standard and custom VM orders accept optional `user_data`: a script of at m
 cloud-config, includes and MIME documents are not accepted. Omit the field for the
 usual image setup.
 
-Cloud-init runs the script once as root in its final `scripts-user` stage, after
-installing the SSH key and setting up host keys. It runs once per VM disk; a
-reinstall runs it again. The image needs cloud-init 22.1 or later; older images
-ignore the script part. Address, SSH key and template changes do not rerun it.
+Cloud-init runs the script as root in the `scripts-per-once` module of its Final
+stage, before `scripts-user` and after SSH key setup. It runs once per VM disk.
+A reinstall runs it again. The image needs cloud-init 22.1 or later. Older
+versions ignore the script part. Address, SSH key and template changes do not
+rerun it.
 
 The script is stored encrypted, is never returned by any API response, and is
 cleared when the VM is deleted. A VM revived after deletion by a late payment
 builds without its erased script once an SSH key is assigned again; deletion also
-clears the SSH key, as before. An order with a script is refused if the region's
-chosen host cannot deliver it. Proxmox operators must configure LNVPS's SSH access
+clears the SSH key, as before. An order with a script returns HTTP 400 if the
+image cannot process multipart cloud-init or the region's chosen host cannot
+deliver it. FreeBSD uses nuageinit. Alpine is eligible when its image filename
+identifies the cloud-init build. A switch to an incompatible image during
+reinstall also returns HTTP 400 while the VM retains a script. Proxmox
+operators must configure LNVPS's SSH access
 and a storage with the `snippets` content type. Libvirt hosts support scripts
 through their NoCloud seed. Scripted Proxmox VMs retain `package_upgrade: true`
 and omit Proxmox's generated `chpasswd` block because LNVPS sets no password.

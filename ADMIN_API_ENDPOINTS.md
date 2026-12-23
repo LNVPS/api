@@ -3983,6 +3983,55 @@ Customer endpoints: `GET /api/v1/abuse/cases`, `GET /api/v1/abuse/cases/{id}` (d
 withheld ones left out, and the date each can be challenged until) and `POST /api/v1/abuse/cases/{id}/challenges`.
 The reporter's email and the reported IP are never returned to the customer.
 
+### Sanctions Screening
+
+On-chain deposits and customers are screened against the OFAC SDN list and the EU consolidated financial sanctions
+list, refreshed daily by the worker (see `docs/config.md`). A hit holds and flags for review; nothing is rejected
+outright. Every match is logged with the list, its version and fetch time, the matched entry and a score.
+
+Permission resource is `sanctions` (`create`, `view`, `update`, `delete`), granted to `super_admin` by default.
+
+```
+GET  /api/admin/v1/sanctions/lists
+POST /api/admin/v1/sanctions/lists/refresh
+GET  /api/admin/v1/sanctions/matches?open=&status=&subject=&user_id=&payment_ref=&limit=&offset=
+GET  /api/admin/v1/sanctions/matches/{id}
+POST /api/admin/v1/sanctions/matches/{id}/clear
+POST /api/admin/v1/sanctions/matches/{id}/confirm
+GET  /api/admin/v1/sanctions/screenings?held=&user_id=&payment_id=&limit=&offset=
+POST /api/admin/v1/sanctions/users/{id}/screen
+```
+
+- **Lists** (`sanctions::view`): the newest stored version of each list: `id`, `source` (`ofac_sdn`, `eu_fsf`),
+  `version`, `sha256`, `entry_count`, `fetched`, `checked`. **Refresh** (`sanctions::update`) queues the fetch now and
+  is audited as `admin.sanctions.refresh`.
+- **Matches** (`sanctions::view`): `id`, `created`, `subject` (`user`, `payment`), `user_id`, `payment_ref` (the deposit
+  outpoint `txid:vout`), `field` (`name`, `email`, `entity`, `address`), `subject_value`, `list_source`,
+  `list_version`, `list_fetched`, `entry_id`, `entry_name`, `score` (1.0 for an exact or normalised exact match),
+  `status` (`review`, `held`, `cleared`, `confirmed`), `resolved_by`, `resolved_at`, `resolution_reason`. `open=true`
+  lists `review` and `held`. The single match adds `screening` (the payment screening row for a payment match) and
+  `orders_held` (for a user match, whether new orders are still on hold).
+  - `held`: an exact name or email match, a listed source address, or the entity rule (a customer with a tax id whose
+    country or VAT prefix is Russia or Belarus, `list_source: eu_reg_833_2014_art_5b`). New VM orders for the user, or
+    the deposit, are held.
+  - `review`: a near name match (score 0.90 to 0.999) or a single-word name. Nothing is held.
+- **Clear or confirm** (`sanctions::update`): body `{reason}` (required). Only an open match can be resolved; a second
+  call returns 409. Audited as `admin.sanctions.clear` or `admin.sanctions.confirm` with the admin and the reason.
+  Clearing the last blocking match on a held deposit queues `ReleaseHeldDeposit`, which credits it exactly once.
+  Confirming keeps the hold. Customers with a `confirmed` match stay held for new orders. Existing VMs are never
+  touched.
+- **Screenings** (`sanctions::view`): one row per settled payment or detected deposit: `payment_ref`, `payment_id`,
+  `user_id`, `payment_method`, `mode` (`screened` against the lists, `delegated` to the provider, `unscreened` when the
+  sources could not be read or no list was loaded), `provider`, `result` (the hits, or what the provider returned),
+  `held`, `source_addresses`, `amount_msat`, `created`, `released_at`. Unscreened deposits are held and rescreened every
+  10 minutes.
+- **Screen a user now** (`sanctions::update`): returns `{held, review, new_matches}`.
+
+`GET /api/admin/v1/subscription_payments/{id}` includes the payment's `screening` rows when there are any.
+
+When a customer's orders are held, `POST /api/v1/vm` and `POST /api/v1/vm/custom-template` return 403 with
+"New orders on this account are on hold pending a compliance review. Please contact support."
+
 ### Swap Order Clients
 
 Every FixedFloat swap order records who placed it and from where. Rows are kept for 13 months (395 days) and then deleted by
@@ -4153,6 +4202,74 @@ Response:
 
 **Asynchronous Processing:** This endpoint dispatches an `UnassignVmIp` work job for distributed processing. The
 operation returns immediately with a job ID.
+
+### VM Extra Allowed IPs
+
+Addresses a VM may send from in addition to its own assigned IPs, for a floating address that moves between VMs (a
+MetalLB or keepalived VIP). On Proxmox hosts with the firewall on, each entry is added to the VM's `ipfilter-net0`
+set with its comment, and the worker's firewall sync (`PatchHosts`, `ApplyVmFirewall`) keeps it there. Entries are
+admin only and never shown to the customer. They carry no billing, DNS or ARP.
+
+#### List Extra Allowed IPs
+
+```
+GET /api/admin/v1/vms/{id}/extra_allowed_ips
+```
+
+Required Permission: `virtual_machines::view`
+
+Response:
+
+```json
+{
+  "data": [
+    {
+      "id": 1,
+      "vm_id": 2069,
+      "ip": "185.18.221.135",
+      "comment": "k8s ingress VIP",
+      "created": "2026-11-24T15:30:00Z"
+    }
+  ]
+}
+```
+
+#### Add Extra Allowed IP
+
+```
+POST /api/admin/v1/vms/{id}/extra_allowed_ips
+```
+
+Required Permission: `virtual_machines::update`
+
+Body:
+
+```json
+{
+  "ip": "185.18.221.135",
+  "comment": "k8s ingress VIP"
+}
+```
+
+- `ip`: one literal IPv4 or IPv6 address. `/32` and `/128` are accepted and dropped; any other prefix is refused (400).
+  The address is stored in canonical form.
+- `comment`: required, one line, at most 200 characters. It is the comment shown on the Proxmox ipset entry.
+
+Refused with 409 when the address is assigned (`vm_ip_assignment`, not deleted) to a VM of a different user, when it
+is already on this VM's list, or when the VM is deleted. An address assigned to another VM of the same user is
+allowed: that is the floating VIP case. The change is written to the audit log (`admin.vm.extra_ip.add`) and an
+`ApplyVmFirewall` job is queued. Returns the new entry.
+
+#### Remove Extra Allowed IP
+
+```
+DELETE /api/admin/v1/vms/{id}/extra_allowed_ips/{entry_id}
+```
+
+Required Permission: `virtual_machines::update`
+
+Deletes the entry (404 when it does not belong to this VM), writes `admin.vm.extra_ip.remove` to the audit log and
+queues `ApplyVmFirewall`, which removes the address from the ipset.
 
 ### Work Job Feedback System
 
@@ -5510,6 +5627,7 @@ Query Parameters:
 - `end_date`: string (required) - YYYY-MM-DD format
 - `company_id`: number (required)
 - `currency`: string (optional) - EUR, USD, GBP, CAD, CHF, AUD, JPY, BTC
+- `payment_method`: string (optional) - comma separated: lightning, revolut, paypal, stripe, onchain, fixedfloat, gateway. Refunds follow the method of the payment they reverse. The response echoes `payment_methods` when set. Also accepted by `reports/oss` and `reports/vat`.
 
 Required Permission: `analytics::view`
 
@@ -6230,8 +6348,8 @@ Deletion is a soft delete, so `include_deleted=true` is the only way to inspect 
   "name": "new-name",               // DNS-safe; unique per cluster
   "custom_domain": "blog.example.com", // set; "" or null clears. A changed
                                        // domain is held (custom_domain_verified
-                                       // false) until the operator sees the
-                                       // _lnvps-challenge.<domain> TXT token
+                                       // false) until the operator sees it
+                                       // resolve to the deployment hostname
   "config": { "relay_name": "New" }  // validated against the app compose schema; replaces the stored config wholesale
 }
 ```

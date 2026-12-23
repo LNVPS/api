@@ -142,6 +142,25 @@ const NEVER_PAID_SUBSCRIPTION_TTL: TimeDelta = TimeDelta::hours(24);
 /// still missing keys.
 const HOST_KEY_SCAN_RETRY_SECS: u64 = 3600;
 
+#[derive(Default)]
+struct SweepBudget {
+    starts: u32,
+    syncs: u32,
+}
+
+fn autostart_attempt_key(vm_id: u64) -> String {
+    format!("vm-reconcile-start:{vm_id}")
+}
+
+fn autostart_seen_running_key(vm_id: u64) -> String {
+    format!("vm-seen-running:{vm_id}")
+}
+
+fn autostart_sync_key(vm_id: u64, desired: bool) -> String {
+    format!("vm-autostart-sync:{vm_id}:{}", desired as u8)
+}
+
+
 const HOST_KEY_NEW_VM_WINDOW: TimeDelta = TimeDelta::minutes(30);
 
 /// Key holding when a VM's host keys were last scanned.
@@ -222,6 +241,8 @@ pub struct Worker {
     refunds: crate::refund::VmRefundHandler,
     chain_explorer: Option<Arc<dyn crate::chain::ChainExplorer>>,
     ip_orders: Arc<lnvps_api_common::ip_provider::IpOrderService>,
+    deposits: Arc<crate::payments::onchain::OnChainPaymentHandler>,
+    notification_guard: Arc<NotificationGuard>,
 }
 
 #[derive(Clone)]
@@ -256,6 +277,57 @@ pub struct WorkerSettings {
     /// deployment with no nostr key: such a worker patches its own hosts and
     /// leaves nodes' hardware as last reported.
     pub node_control: Option<lnvps_api_common::node_control::NodeControl>,
+    pub sanctions: lnvps_api_common::sanctions::SanctionsConfig,
+    pub notification_window_secs: u64,
+    pub notification_max_per_user: u32,
+}
+
+struct NotificationGuard {
+    window: TimeDelta,
+    max_per_user: usize,
+    sent: std::sync::Mutex<HashMap<u64, Vec<(DateTime<Utc>, Option<String>)>>>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl NotificationGuard {
+    fn new(window_secs: u64, max_per_user: u32) -> Self {
+        Self {
+            window: TimeDelta::seconds(window_secs as i64),
+            max_per_user: max_per_user as usize,
+            sent: Default::default(),
+            dropped: Default::default(),
+        }
+    }
+
+    fn is_repeatable_reminder(title: Option<&str>) -> bool {
+        title.is_some_and(|t| {
+            t.ends_with("] Expired")
+                || t.contains("] Expires in ")
+                || t.ends_with("] Expiring Soon")
+                || t.contains("] Deletion in ")
+        })
+    }
+
+    fn admit(&self, user_id: u64, title: Option<&str>, now: DateTime<Utc>) -> bool {
+        if !Self::is_repeatable_reminder(title) {
+            return true;
+        }
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = sent.entry(user_id).or_default();
+        entries.retain(|(at, _)| now - *at < self.window);
+        let duplicate = entries.iter().any(|(_, t)| t.as_deref() == title);
+        if duplicate || entries.len() >= self.max_per_user {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        entries.push((now, title.map(str::to_string)));
+        true
+    }
+
+    fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl From<&Settings> for WorkerSettings {
@@ -293,6 +365,9 @@ impl From<&Settings> for WorkerSettings {
                 .map(|r| r.fee_estimator.clone())
                 .unwrap_or_default(),
             chain_explorer: val.chain_explorer.clone(),
+            sanctions: val.sanctions.clone(),
+            notification_window_secs: val.notification_window_secs,
+            notification_max_per_user: val.notification_max_per_user,
             node_control: val.nostr.as_ref().and_then(|n| {
                 match lnvps_api_common::node_control::NodeControl::new(&n.nsec) {
                     Ok(c) => Some(c),
@@ -395,7 +470,25 @@ impl Worker {
             work_commander.clone(),
         ));
 
+        let deposits = Arc::new(
+            crate::payments::onchain::OnChainPaymentHandler::for_settlement(
+                db.clone(),
+                subscription_handler.clone(),
+            )
+            .with_screening(crate::payments::onchain::DepositScreening::new(
+                &settings.sanctions,
+                &settings.chain_explorer,
+                db.clone(),
+                work_commander.clone(),
+            )),
+        );
+
         Ok(Self {
+            notification_guard: Arc::new(NotificationGuard::new(
+                settings.notification_window_secs,
+                settings.notification_max_per_user,
+            )),
+            deposits,
             chain_explorer,
             ip_orders,
             db,
@@ -639,6 +732,9 @@ impl Worker {
             let already_handled = self
                 .subscription_expiry_already_handled(sub, &line_items, last_check)
                 .await;
+            if self.all_vps_line_items_deleted(&line_items).await {
+                return Ok(());
+            }
             let grace = self.grace_period(sub);
             if !already_handled {
                 self.queue_notification(
@@ -846,6 +942,20 @@ impl Worker {
         grace_period_for_sub(sub, Utc::now(), self.settings.delete_after)
     }
 
+    async fn all_vps_line_items_deleted(&self, line_items: &[SubscriptionLineItem]) -> bool {
+        let mut any = false;
+        for li in line_items {
+            if li.subscription_type != LineItemType::Vps {
+                continue;
+            }
+            match self.db.get_vm_by_line_item_including_deleted(li.id).await {
+                Ok(vm) if vm.deleted => any = true,
+                _ => return false,
+            }
+        }
+        any
+    }
+
     /// Whether the one-shot "expired" handling for `sub` has already run.
     ///
     /// VPS line items are authoritative: a VM-history `Expired` entry recorded at
@@ -863,12 +973,20 @@ impl Worker {
             return true;
         };
         let mut has_vps = false;
+        let mut has_deleted_vps = false;
         for li in line_items {
             if li.subscription_type != LineItemType::Vps {
                 continue;
             }
+            let vm = self.db.get_vm_by_line_item_including_deleted(li.id).await;
+            if let Ok(vm) = &vm
+                && vm.deleted
+            {
+                has_deleted_vps = true;
+                continue;
+            }
             has_vps = true;
-            let Ok(vm) = self.db.get_vm_by_line_item(li.id).await else {
+            let Ok(vm) = vm else {
                 continue;
             };
             if let Ok(history) = self.db.list_vm_history(vm.id).await
@@ -882,6 +1000,8 @@ impl Worker {
         if has_vps {
             // VPS line item(s) present but no Expired entry yet — not handled.
             false
+        } else if has_deleted_vps {
+            true
         } else {
             // No VM history to consult; approximate prior handling with the edge guard.
             expires < last_check
@@ -1431,6 +1551,45 @@ impl Worker {
     ///
     /// Re-marking it paid here would extend the subscription a second time, so
     /// an unpaid payment is a routing bug and is refused rather than completed.
+    pub async fn refresh_sanctions_lists(&self) -> Result<()> {
+        if !self.settings.sanctions.enabled {
+            return Ok(());
+        }
+        let fetcher = lnvps_api_common::sanctions::SanctionsListFetcher::new(
+            self.db.clone(),
+            self.settings.sanctions.clone(),
+        )?;
+        let mut failed: Vec<String> = fetcher
+            .refresh()
+            .await
+            .into_iter()
+            .filter_map(|(source, r)| r.err().map(|e| format!("{source}: {e:#}")))
+            .collect();
+        failed.extend(lnvps_api_common::sanctions::stale_sources(
+            &self.db.list_sanctions_lists().await?,
+            chrono::Utc::now(),
+        ));
+        let released = self.deposits.rescreen_unscreened_deposits().await?;
+        if released > 0 {
+            info!(
+                "Released {} deposits held only for want of screening",
+                released
+            );
+        }
+        if !failed.is_empty() {
+            self.work_commander
+                .send(WorkJob::SendAdminNotification {
+                    title: Some("Sanctions list refresh failed".to_string()),
+                    message: format!(
+                        "The daily sanctions list refresh failed or a list is missing or stale. Screening keeps using the last stored version.\n{}",
+                        failed.join("\n")
+                    ),
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn apply_subscription_payment(&self, payment_id: &str) -> Result<()> {
         let id = hex::decode(payment_id)?;
         let payment = self.db.get_subscription_payment(&id).await?;
@@ -1467,6 +1626,14 @@ impl Worker {
 
         if let Err(e) = self.check_never_paid_subscriptions().await {
             error!("Failed to sweep never-paid subscriptions: {}", e);
+        }
+
+        let dropped = self.notification_guard.take_dropped();
+        if dropped > 0 {
+            warn!(
+                "Dropped {} duplicate or over-limit notifications this cycle",
+                dropped
+            );
         }
 
         self.set_last_check_subscriptions(Utc::now()).await?;
@@ -1944,6 +2111,182 @@ impl Worker {
         }
     }
 
+    async fn reconcile_desired_state(
+        &self,
+        vm: &Vm,
+        state: &VmRunningStates,
+        client: &dyn VmHostClient,
+        migrating: bool,
+        boot_time: Option<i64>,
+        budget: &mut SweepBudget,
+    ) {
+        if vm.deleted || vm.disabled || migrating {
+            return;
+        }
+        let live = match self.db.get_vm(vm.id).await {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let unexpired = self
+            .vm_expires(&live)
+            .await
+            .map(|e| e > Utc::now())
+            .unwrap_or(false);
+        if live.deleted || live.disabled || !unexpired {
+            return;
+        }
+        let cfg = &self.settings.provisioner_config.autostart;
+        self.reconcile_autostart(&live, client, budget).await;
+        if *state == VmRunningStates::Running {
+            self.note_seen_running(vm.id, boot_time).await;
+            return;
+        }
+        if !live.desired_running || *state != VmRunningStates::Stopped {
+            return;
+        }
+        let Some(boot) = boot_time else {
+            return;
+        };
+        if boot <= self.last_running_evidence(vm.id).await {
+            return;
+        }
+        if budget.starts >= cfg.starts_per_sweep {
+            return;
+        }
+        let key = autostart_attempt_key(vm.id);
+        let (failures, last) = self.read_autostart_attempt(&key).await;
+        let now = Utc::now().timestamp() as u64;
+        if now.saturating_sub(last) < cfg.retry_secs(failures) {
+            return;
+        }
+        budget.starts += 1;
+        info!(
+            "VM {} was running before its host booted and is stopped, starting it",
+            vm.id
+        );
+        match client.start_vm(&live).await {
+            Ok(()) => {
+                self.store_autostart_attempt(&key, 0, now).await;
+                if let Err(e) = self
+                    .vm_history_logger
+                    .log_vm_started(
+                        vm.id,
+                        None,
+                        Some(serde_json::json!({ "reconciler": true })),
+                    )
+                    .await
+                {
+                    warn!("Failed to log reconciled start of VM {}: {}", vm.id, e);
+                }
+            }
+            Err(e) => {
+                warn!("Reconciled start of VM {} failed: {}", vm.id, e);
+                self.store_autostart_attempt(&key, failures + 1, now).await;
+            }
+        }
+    }
+
+    async fn note_seen_running(&self, vm_id: u64, boot_time: Option<i64>) {
+        let key = autostart_seen_running_key(vm_id);
+        let stored = self.read_seen_running(&key).await;
+        let stale = match (stored, boot_time) {
+            (None, _) => true,
+            (Some(seen), Some(boot)) => seen < boot,
+            (Some(_), None) => false,
+        };
+        if stale {
+            let now = Utc::now().timestamp() as u64;
+            if let Err(e) = self.kv.store(&key, &now.to_le_bytes()).await {
+                warn!("Failed to record VM {} running: {}", vm_id, e);
+            }
+        }
+    }
+
+    async fn read_seen_running(&self, key: &str) -> Option<i64> {
+        match self.kv.get(key).await {
+            Ok(Some(v)) if v.len() == 8 => {
+                Some(u64::from_le_bytes(v.as_slice().try_into().unwrap_or_default()) as i64)
+            }
+            _ => None,
+        }
+    }
+
+    async fn last_running_evidence(&self, vm_id: u64) -> i64 {
+        let seen = self
+            .read_seen_running(&autostart_seen_running_key(vm_id))
+            .await
+            .unwrap_or(0);
+        let started = self
+            .db
+            .list_vm_history(vm_id)
+            .await
+            .map(|h| {
+                h.iter()
+                    .filter(|h| {
+                        matches!(
+                            h.action_type,
+                            VmHistoryActionType::Created
+                                | VmHistoryActionType::Started
+                                | VmHistoryActionType::Restarted
+                        )
+                    })
+                    .map(|h| h.timestamp.timestamp())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        seen.max(started)
+    }
+
+    async fn reconcile_autostart(
+        &self,
+        vm: &Vm,
+        client: &dyn VmHostClient,
+        budget: &mut SweepBudget,
+    ) {
+        let cfg = &self.settings.provisioner_config.autostart;
+        let key = autostart_sync_key(vm.id, vm.desired_running);
+        let now = Utc::now().timestamp() as u64;
+        if let Ok(Some(v)) = self.kv.get(&key).await
+            && v.len() == 8
+        {
+            let last = u64::from_le_bytes(v.as_slice().try_into().unwrap_or_default());
+            if now.saturating_sub(last) < cfg.sync_secs() {
+                return;
+            }
+        }
+        if budget.syncs >= cfg.syncs_per_sweep {
+            return;
+        }
+        budget.syncs += 1;
+        match client.set_autostart(vm, vm.desired_running).await {
+            Ok(()) => {
+                if let Err(e) = self.kv.store(&key, &now.to_le_bytes()).await {
+                    warn!("Failed to record autostart sync of VM {}: {}", vm.id, e);
+                }
+            }
+            Err(e) => warn!("Failed to sync autostart of VM {}: {}", vm.id, e),
+        }
+    }
+
+    async fn read_autostart_attempt(&self, key: &str) -> (u32, u64) {
+        match self.kv.get(key).await {
+            Ok(Some(v)) if v.len() == 12 => (
+                u32::from_le_bytes(v[..4].try_into().unwrap_or_default()),
+                u64::from_le_bytes(v[4..].try_into().unwrap_or_default()),
+            ),
+            _ => (0, 0),
+        }
+    }
+
+    async fn store_autostart_attempt(&self, key: &str, failures: u32, at: u64) {
+        let mut buf = failures.to_le_bytes().to_vec();
+        buf.extend_from_slice(&at.to_le_bytes());
+        if let Err(e) = self.kv.store(key, &buf).await {
+            warn!("Failed to record start attempt {}: {}", key, e);
+        }
+    }
+
     /// Check multiple VMs on a single host using bulk API
     async fn check_vms_on_host(&self, host_id: u64, vms: &[&Vm]) -> Result<()> {
         debug!("Checking {} VMs on host {}", vms.len(), host_id);
@@ -1952,6 +2295,21 @@ impl Worker {
 
         let states = client.get_all_vm_states().await?;
         let state_map: HashMap<u64, VmRunningState> = states.into_iter().collect();
+        let migrating: std::collections::HashSet<u64> = self
+            .db
+            .list_open_vm_migrations()
+            .await?
+            .into_iter()
+            .map(|m| m.vm_id)
+            .collect();
+        let boot_time = match client.boot_time().await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("Failed to read the boot time of host {}: {}", host_id, e);
+                None
+            }
+        };
+        let mut budget = SweepBudget::default();
 
         // Every VM here lives on the same node, so the host key scans share one
         // session instead of paying a handshake per guest.
@@ -1966,6 +2324,17 @@ impl Worker {
                 &vm,
             )
             .await?;
+            if let Some(state) = state_map.get(&vm.id) {
+                self.reconcile_desired_state(
+                    vm,
+                    &state.state,
+                    client.as_ref(),
+                    migrating.contains(&vm.id),
+                    boot_time,
+                    &mut budget,
+                )
+                .await;
+            }
             // Self-heal any DNS records that failed to create during spawn.
             self.reconcile_vm_dns(vm).await;
             // This sweep is the only pass that visits every VM, so capture has
@@ -2651,6 +3020,23 @@ impl Worker {
     }
 
     async fn queue_notification(&self, user_id: u64, message: String, title: Option<String>) {
+        self.queue_notification_at(user_id, message, title, Utc::now())
+            .await;
+    }
+
+    async fn queue_notification_at(
+        &self,
+        user_id: u64,
+        message: String,
+        title: Option<String>,
+        now: DateTime<Utc>,
+    ) {
+        if !self
+            .notification_guard
+            .admit(user_id, title.as_deref(), now)
+        {
+            return;
+        }
         if let Err(e) = self
             .work_commander
             .send(WorkJob::SendNotification {
@@ -3730,6 +4116,21 @@ impl Worker {
             }
             WorkJob::ApplySubscriptionPayment { payment_id } => {
                 self.apply_subscription_payment(payment_id).await?;
+            }
+            WorkJob::RefreshSanctionsLists => {
+                self.refresh_sanctions_lists().await?;
+            }
+            WorkJob::RescreenHeldDeposits => {
+                let released = self.deposits.rescreen_unscreened_deposits().await?;
+                if released > 0 {
+                    info!(
+                        "Released {} deposits held only for want of screening",
+                        released
+                    );
+                }
+            }
+            WorkJob::ReleaseHeldDeposit { payment_ref } => {
+                self.deposits.release_held_deposit(payment_ref).await?;
             }
             WorkJob::SpawnVm { vm_id } => {
                 let vm = self.db.get_vm(*vm_id).await?;
@@ -6626,6 +7027,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         }
     }
@@ -6986,6 +7388,374 @@ mod tests {
         assert!(
             worker.kv.get(&host_key_attempt_key(vm_id)).await?.is_some(),
             "periodic sweep did not attempt host key capture"
+        );
+        Ok(())
+    }
+
+    async fn reconcile_setup(
+        desired: bool,
+    ) -> Result<(Arc<MockDb>, Worker, u64, lnvps_api_common::host::dummy_host::DummyVmHost)> {
+        use lnvps_api_common::host::dummy_host::DummyVmHost;
+        let db = Arc::new(MockDb::default());
+        let (vm_id, _) = add_vm_with_subscription(&db, Utc::now(), true).await?;
+        db.set_vm_desired_running(vm_id, desired).await?;
+        let worker = setup_worker(db.clone()).await?;
+        let host = DummyVmHost::new().with_host_id(1);
+        let info = FullVmInfo::load(vm_id, db.clone()).await?;
+        host.create_vm(&info).await?;
+        insert_history_at(&db, vm_id, VmHistoryActionType::Started, 3600).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 60);
+        Ok((db, worker, vm_id, host))
+    }
+
+    async fn insert_history_at(
+        db: &Arc<MockDb>,
+        vm_id: u64,
+        action_type: VmHistoryActionType,
+        seconds_ago: i64,
+    ) -> Result<()> {
+        db.insert_vm_history(&lnvps_db::VmHistory {
+            id: 0,
+            vm_id,
+            action_type,
+            timestamp: Utc::now() - TimeDelta::seconds(seconds_ago),
+            initiated_by_user: None,
+            previous_state: None,
+            new_state: None,
+            metadata: None,
+            description: None,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn reconcile_with_state(
+        worker: &Worker,
+        db: &Arc<MockDb>,
+        vm_id: u64,
+        host: &lnvps_api_common::host::dummy_host::DummyVmHost,
+        state: VmRunningStates,
+        started_on_host: &mut SweepBudget,
+    ) -> Result<()> {
+        let boot_time = host.boot_time().await?;
+        let vm = db.get_vm(vm_id).await?;
+        worker
+            .reconcile_desired_state(&vm, &state, host, false, boot_time, started_on_host)
+            .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_does_not_restart_a_guest_shutdown_on_an_up_host() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Running, &mut started)
+            .await?;
+        for _ in 0..10 {
+            let mut started = SweepBudget::default();
+            reconcile_with_state(
+                &worker,
+                &db,
+                vm_id,
+                &host,
+                VmRunningStates::Stopped,
+                &mut started,
+            )
+            .await?;
+        }
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_restarts_once_after_a_host_reboot() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Running, &mut started)
+            .await?;
+        worker
+            .kv
+            .store(
+                &autostart_seen_running_key(vm_id),
+                &((Utc::now().timestamp() - 600) as u64).to_le_bytes(),
+            )
+            .await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 300);
+        for _ in 0..3 {
+            let mut started = SweepBudget::default();
+            reconcile_with_state(
+                &worker,
+                &db,
+                vm_id,
+                &host,
+                VmRunningStates::Stopped,
+                &mut started,
+            )
+            .await?;
+        }
+        assert_eq!(*host.start_calls.lock().await, vec![vm_id]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_first_sweep_starts_when_host_booted_after_last_start() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 600);
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
+        assert_eq!(*host.start_calls.lock().await, vec![vm_id]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_first_sweep_leaves_vm_stopped_when_host_booted_before_last_start()
+    -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = Some(Utc::now().timestamp() - 86_400);
+        insert_history_at(&db, vm_id, VmHistoryActionType::Restarted, 600).await?;
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_never_starts_when_the_host_boot_time_is_unknown() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        *host.boot_time.lock().await = None;
+        let mut started = SweepBudget::default();
+        reconcile_with_state(&worker, &db, vm_id, &host, VmRunningStates::Stopped, &mut started)
+            .await?;
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    async fn reconcile(
+        worker: &Worker,
+        db: &Arc<MockDb>,
+        vm_id: u64,
+        host: &lnvps_api_common::host::dummy_host::DummyVmHost,
+        migrating: bool,
+        started_on_host: &mut SweepBudget,
+    ) -> Result<()> {
+        let boot_time = host.boot_time().await?;
+        let vm = db.get_vm(vm_id).await?;
+        worker
+            .reconcile_desired_state(
+                &vm,
+                &VmRunningStates::Stopped,
+                host,
+                migrating,
+                boot_time,
+                started_on_host,
+            )
+            .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_starts_desired_running_vm_once() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        assert_eq!(*host.start_calls.lock().await, vec![vm_id]);
+        let history = db.list_vm_history(vm_id).await?;
+        assert!(
+            history
+                .iter()
+                .any(|h| matches!(h.action_type, VmHistoryActionType::Started))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_leaves_vm_stopped_on_purpose() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(false).await?;
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_never_starts_disabled_deleted_expired_or_migrating() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        let mut started = SweepBudget::default();
+
+        reconcile(&worker, &db, vm_id, &host, true, &mut started).await?;
+
+        let mut vm = db.get_vm(vm_id).await?;
+        vm.disabled = true;
+        db.update_vm(&vm).await?;
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        vm.disabled = false;
+        db.update_vm(&vm).await?;
+
+        let mut sub = db
+            .get_subscription_by_line_item_id(vm.subscription_line_item_id)
+            .await?;
+        let expires = sub.expires;
+        sub.expires = Some(Utc::now() - TimeDelta::days(1));
+        db.update_subscription(&sub).await?;
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        sub.expires = expires;
+        db.update_subscription(&sub).await?;
+
+        db.vms.lock().await.get_mut(&vm_id).unwrap().deleted = true;
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_never_restarts_a_migration_source() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        db.insert_vm_migration(&lnvps_db::VmMigration {
+            vm_id,
+            source_host_id: 1,
+            target_host_id: 2,
+            state: lnvps_db::VmMigrationState::InProgress,
+            ..Default::default()
+        })
+        .await?;
+        let open: std::collections::HashSet<u64> = db
+            .list_open_vm_migrations()
+            .await?
+            .into_iter()
+            .map(|m| m.vm_id)
+            .collect();
+        assert!(open.contains(&vm_id));
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, open.contains(&vm_id), &mut started).await?;
+        assert!(host.start_calls.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_staggers_starts_on_one_host() -> Result<()> {
+        let (db, worker, first, host) = reconcile_setup(true).await?;
+        let (second, _) = add_vm_with_subscription(&db, Utc::now(), true).await?;
+        db.set_vm_desired_running(second, true).await?;
+        host.create_vm(&FullVmInfo::load(second, db.clone()).await?)
+            .await?;
+
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, first, &host, false, &mut started).await?;
+        reconcile(&worker, &db, second, &host, false, &mut started).await?;
+        assert_eq!(*host.start_calls.lock().await, vec![first]);
+
+        let mut next_pass = SweepBudget::default();
+        reconcile(&worker, &db, second, &host, false, &mut next_pass).await?;
+        assert_eq!(*host.start_calls.lock().await, vec![first, second]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_backs_off_after_failed_starts() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        host.fail_starts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..5 {
+            let mut started = SweepBudget::default();
+            reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        }
+        assert_eq!(host.start_calls.lock().await.len(), 1);
+
+        let cfg = worker.settings.provisioner_config.autostart.clone();
+        let key = autostart_attempt_key(vm_id);
+        let now = Utc::now().timestamp() as u64;
+        worker
+            .store_autostart_attempt(&key, 2, now - cfg.retry_secs(2) + 60)
+            .await;
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        assert_eq!(host.start_calls.lock().await.len(), 1);
+
+        worker
+            .store_autostart_attempt(&key, 2, now - cfg.retry_secs(2) - 60)
+            .await;
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        assert_eq!(host.start_calls.lock().await.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_autostart_flag_follows_desired_state() -> Result<()> {
+        let (db, worker, vm_id, host) = reconcile_setup(true).await?;
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        assert_eq!(host.autostart.lock().await.get(&vm_id), Some(&true));
+
+        db.set_vm_desired_running(vm_id, false).await?;
+        let mut started = SweepBudget::default();
+        reconcile(&worker, &db, vm_id, &host, false, &mut started).await?;
+        assert_eq!(host.autostart.lock().await.get(&vm_id), Some(&false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_stop_and_start_record_desired_state() -> Result<()> {
+        let (db, _worker, vm_id, host) = reconcile_setup(true).await?;
+        let dyn_db: Arc<dyn LNVpsDb> = db.clone();
+        let vm = db.get_vm(vm_id).await?;
+        lnvps_api_common::host::record_desired_running(&dyn_db, &host, &vm, false).await?;
+        assert!(!db.get_vm(vm_id).await?.desired_running);
+        assert_eq!(host.autostart.lock().await.get(&vm_id), Some(&false));
+        lnvps_api_common::host::record_desired_running(&dyn_db, &host, &vm, true).await?;
+        assert!(db.get_vm(vm_id).await?.desired_running);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_expiry_stops_the_vm_and_renewal_starts_it_again() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let (vm_id, sub_id) = add_vm_with_subscription(&db, Utc::now(), true).await?;
+        db.set_vm_desired_running(vm_id, true).await?;
+        let worker = setup_worker(db.clone()).await?;
+        let provisioner = worker.subscription_handler.vm_provisioner();
+        let line_item = db
+            .list_subscription_line_items(sub_id)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let sub = db.get_subscription(sub_id).await?;
+
+        let handler = worker
+            .subscription_handler
+            .make_line_item_handler(&line_item)
+            .await?;
+        handler.on_expired(&sub, &line_item).await?;
+        assert!(
+            !db.get_vm(vm_id).await?.desired_running,
+            "expiry stops the VM on purpose, so the reconciler must not undo it"
+        );
+
+        let mut payment = make_subscription_payment(
+            sub_id,
+            sub.user_id,
+            Utc::now(),
+            Utc::now() + TimeDelta::hours(1),
+            9,
+        );
+        payment.is_paid = true;
+        let handler = worker
+            .subscription_handler
+            .make_line_item_handler(&line_item)
+            .await?;
+        handler.on_payment(&payment).await?;
+        let _ = provisioner;
+        assert!(
+            db.get_vm(vm_id).await?.desired_running,
+            "a paid renewal of an expired VM must start it again"
         );
         Ok(())
     }
@@ -7754,6 +8524,162 @@ mod tests {
             second, 0,
             "expired notification must NOT repeat on subsequent cycles within grace"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_subscription_of_deleted_vm_is_never_notified() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let created = Utc::now().sub(TimeDelta::days(40));
+        let (vm_id, subscription_id) = add_vm_with_subscription(&db, created, true).await?;
+        db.delete_vm(vm_id).await?;
+        let sub = db.get_subscription(subscription_id).await?;
+        let worker = setup_worker_with_delete_after(db.clone(), 30).await?;
+
+        let after_expiry = sub.expires.unwrap().add(TimeDelta::minutes(1));
+        for _ in 0..10 {
+            worker.handle_subscription_state(&sub, after_expiry).await?;
+        }
+        assert_eq!(count_notifications(&worker, "Expired").await, 0);
+        let history = db.list_vm_history(vm_id).await?;
+        let expired = history
+            .iter()
+            .filter(|h| matches!(h.action_type, VmHistoryActionType::Expired))
+            .count();
+        assert!(expired <= 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_admin_deleting_the_only_vm_deactivates_its_subscription() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let created = Utc::now().sub(TimeDelta::days(5));
+        let (vm_id, sub_id) = add_vm_with_subscription(&db, created, true).await?;
+        let vm = db.get_vm(vm_id).await?;
+        let admin_id = db.upsert_user(&rand::random::<[u8; 32]>()).await?;
+        let worker = setup_worker(db.clone()).await?;
+
+        worker
+            .try_job(&WorkJob::DeleteVm {
+                vm_id,
+                reason: Some("abuse".to_string()),
+                admin_user_id: Some(admin_id),
+                purge: false,
+                by_owner: false,
+            })
+            .await?;
+
+        let sub = db.get_subscription(sub_id).await?;
+        assert!(!sub.is_active && !sub.auto_renewal_enabled);
+        let item = db
+            .get_subscription_line_item(vm.subscription_line_item_id)
+            .await?;
+        assert!(item.deactivated_at.is_some());
+        let history = db.list_vm_history_paginated(vm_id, 20, 0).await?;
+        let deleted = history
+            .iter()
+            .find(|h| matches!(h.action_type, lnvps_db::VmHistoryActionType::Deleted))
+            .expect("a deleted entry");
+        assert_eq!(deleted.initiated_by_user, Some(admin_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_owner_deleting_the_only_vm_deactivates_its_line_item() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let created = Utc::now().sub(TimeDelta::days(5));
+        let (vm_id, sub_id) = add_vm_with_subscription(&db, created, true).await?;
+        let vm = db.get_vm(vm_id).await?;
+        let worker = setup_worker(db.clone()).await?;
+
+        worker
+            .try_job(&WorkJob::DeleteVm {
+                vm_id,
+                reason: None,
+                admin_user_id: None,
+                purge: false,
+                by_owner: true,
+            })
+            .await?;
+
+        assert!(!db.get_subscription(sub_id).await?.is_active);
+        let item = db
+            .get_subscription_line_item(vm.subscription_line_item_id)
+            .await?;
+        assert!(item.deactivated_at.is_some());
+        let history = db.list_vm_history_paginated(vm_id, 20, 0).await?;
+        assert!(
+            history
+                .iter()
+                .any(|h| matches!(h.action_type, lnvps_db::VmHistoryActionType::Deleted))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn notification_guard_drops_repeated_expired_notice_inside_window() {
+        let guard = NotificationGuard::new(Worker::CHECK_VMS_SECONDS * 2, 100);
+        let t0 = Utc::now();
+        let title = Some("[VM1] Expired");
+        assert!(guard.admit(1, title, t0));
+        assert!(!guard.admit(1, title, t0 + TimeDelta::seconds(30)));
+        assert!(guard.admit(2, title, t0 + TimeDelta::seconds(30)));
+        assert!(guard.admit(1, title, t0 + TimeDelta::seconds(61)));
+        assert_eq!(guard.take_dropped(), 1);
+        assert_eq!(guard.take_dropped(), 0);
+    }
+
+    #[test]
+    fn notification_guard_caps_notifications_per_user() {
+        let guard = NotificationGuard::new(3600, 3);
+        let t0 = Utc::now();
+        for i in 0..3 {
+            assert!(guard.admit(1, Some(&format!("[VM{i}] Expires in 1 day")), t0));
+        }
+        assert!(!guard.admit(1, Some("[VM9] Expires in 1 day"), t0));
+        assert!(guard.admit(2, Some("[VM9] Expires in 1 day"), t0));
+        assert!(guard.admit(
+            1,
+            Some("[VM9] Expires in 1 day"),
+            t0 + TimeDelta::seconds(3601)
+        ));
+    }
+
+    #[tokio::test]
+    async fn forty_distinct_payment_notifications_are_all_queued() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let worker = setup_worker(db).await?;
+        let t0 = Utc::now();
+        for i in 0..40 {
+            worker
+                .queue_notification_at(
+                    7,
+                    "paid".to_string(),
+                    Some(format!("[VM{i}] Payment received")),
+                    t0,
+                )
+                .await;
+        }
+        assert_eq!(count_notifications(&worker, "Payment received").await, 40);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forty_identical_expired_titles_queue_one() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let worker = setup_worker(db).await?;
+        let t0 = Utc::now();
+        for i in 0..40 {
+            worker
+                .queue_notification_at(
+                    7,
+                    "gone".to_string(),
+                    Some("[VM3] Expired".to_string()),
+                    t0 + TimeDelta::seconds(i),
+                )
+                .await;
+        }
+        assert_eq!(count_notifications(&worker, "Expired").await, 1);
         Ok(())
     }
 
@@ -9667,5 +10593,240 @@ mod tests {
         assert_eq!(template.transfer_gb, Some(3000));
         assert_eq!(template.network_mbps, None, "an uncapped VM stays uncapped");
         Ok(())
+    }
+
+    mod ingress_vip_ipfilter {
+        use super::*;
+        use lnvps_api_common::host::config::FirewallConfig;
+        use std::collections::BTreeSet;
+        use std::sync::Mutex as StdMutex;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        const VIP4: &str = "185.18.221.135";
+        const VIP6: &str = "2a13:2c0::4dbc:733d:4d68:2e08";
+
+        type IpSets = Arc<StdMutex<HashMap<(String, String), BTreeSet<String>>>>;
+
+        struct FakeProxmox {
+            sets: IpSets,
+        }
+
+        fn ok(data: serde_json::Value) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data }))
+        }
+
+        impl Respond for FakeProxmox {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let path = req.url.path().to_string();
+                let parts: Vec<String> = path
+                    .trim_start_matches("/api2/json/")
+                    .split('/')
+                    .map(|p| urlencoding::decode(p).unwrap().into_owned())
+                    .collect();
+                let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                let method = req.method.as_str();
+                match (method, parts.as_slice()) {
+                    ("GET", ["nodes"]) => ok(serde_json::json!([
+                        {"node": "k8s-1", "status": "online", "maxcpu": 4, "maxmem": 1u64 << 34},
+                        {"node": "k8s-2", "status": "online", "maxcpu": 4, "maxmem": 1u64 << 34},
+                        {"node": "k8s-3", "status": "online", "maxcpu": 4, "maxmem": 1u64 << 34}
+                    ])),
+                    ("GET", ["nodes", _, "storage"]) => ok(serde_json::json!([])),
+                    ("GET", ["nodes", _, "qemu", vmid, "config"]) => ok(serde_json::json!({
+                        "digest": "d",
+                        "scsi0": format!("mock-disk:vm-{vmid}-disk-0,size=100G"),
+                    })),
+                    ("POST", ["nodes", node, "qemu", _, "config"]) => ok(serde_json::json!(
+                        format!("UPID:{node}:0:0:0:qmconfig::root@pam:")
+                    )),
+                    ("PUT", ["nodes", _, "qemu", _, "firewall", "options"]) => {
+                        ok(serde_json::json!(null))
+                    }
+                    ("GET", ["nodes", _, "qemu", _, "firewall", "rules"]) => {
+                        ok(serde_json::json!([]))
+                    }
+                    ("GET", ["nodes", node, "qemu", vmid, "firewall", "ipset", _]) => {
+                        let sets = self.sets.lock().unwrap();
+                        match sets.get(&(node.to_string(), vmid.to_string())) {
+                            Some(set) => ok(serde_json::Value::Array(
+                                set.iter()
+                                    .map(|cidr| serde_json::json!({ "cidr": cidr }))
+                                    .collect(),
+                            )),
+                            None => ResponseTemplate::new(404),
+                        }
+                    }
+                    ("POST", ["nodes", node, "qemu", vmid, "firewall", "ipset"]) => {
+                        self.sets
+                            .lock()
+                            .unwrap()
+                            .entry((node.to_string(), vmid.to_string()))
+                            .or_default();
+                        ok(serde_json::json!(null))
+                    }
+                    ("POST", ["nodes", node, "qemu", vmid, "firewall", "ipset", _]) => {
+                        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        self.sets
+                            .lock()
+                            .unwrap()
+                            .entry((node.to_string(), vmid.to_string()))
+                            .or_default()
+                            .insert(body["cidr"].as_str().unwrap().to_string());
+                        ok(serde_json::json!(null))
+                    }
+                    ("DELETE", ["nodes", node, "qemu", vmid, "firewall", "ipset", _, cidr]) => {
+                        if let Some(set) = self
+                            .sets
+                            .lock()
+                            .unwrap()
+                            .get_mut(&(node.to_string(), vmid.to_string()))
+                        {
+                            set.remove(*cidr);
+                        }
+                        ok(serde_json::json!(null))
+                    }
+                    _ => ResponseTemplate::new(501).set_body_string(format!("{method} {path}")),
+                }
+            }
+        }
+
+        async fn proxmox_host(db: &Arc<MockDb>, server: &MockServer, name: &str) -> Result<u64> {
+            let host_id = db
+                .create_host(&VmHost {
+                    kind: VmHostKind::Proxmox,
+                    region_id: 1,
+                    name: name.to_string(),
+                    ip: server.uri(),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .await?;
+            db.host_disks.lock().await.insert(
+                host_id,
+                lnvps_db::VmHostDisk {
+                    id: host_id,
+                    host_id,
+                    name: "mock-disk".to_string(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+            Ok(host_id)
+        }
+
+        async fn k8s_vm(db: &Arc<MockDb>, host_id: u64, own_ip: &str) -> Result<u64> {
+            let (vm_id, _) = add_vm_with_subscription(db, Utc::now(), true).await?;
+            {
+                let mut vms = db.vms.lock().await;
+                let vm = vms.get_mut(&vm_id).unwrap();
+                vm.host_id = host_id;
+                vm.disk_id = host_id;
+            }
+            db.insert_vm_ip_assignment(&lnvps_db::VmIpAssignment {
+                vm_id,
+                ip_range_id: 1,
+                ip: own_ip.to_string(),
+                ..Default::default()
+            })
+            .await?;
+            Ok(vm_id)
+        }
+
+        async fn assign(db: &Arc<MockDb>, vm_id: u64, ip: &str, range: u64) -> Result<()> {
+            db.insert_vm_ip_assignment(&lnvps_db::VmIpAssignment {
+                vm_id,
+                ip_range_id: range,
+                ip: ip.to_string(),
+                ..Default::default()
+            })
+            .await?;
+            Ok(())
+        }
+
+        async fn extra(db: &Arc<MockDb>, vm_id: u64, ip: &str) -> Result<()> {
+            db.insert_vm_extra_allowed_ip(&lnvps_db::VmExtraAllowedIp {
+                vm_id,
+                ip: ip.to_string(),
+                comment: "k8s ingress VIP".to_string(),
+                ..Default::default()
+            })
+            .await?;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn patch_hosts_keeps_the_ingress_vips_on_every_k8s_node() -> Result<()> {
+            let server = MockServer::start().await;
+            let sets: IpSets = Default::default();
+            Mock::given(wiremock::matchers::any())
+                .respond_with(FakeProxmox { sets: sets.clone() })
+                .mount(&server)
+                .await;
+
+            let db = Arc::new(MockDb::default());
+            let k8s1_host = proxmox_host(&db, &server, "k8s-1").await?;
+            let k8s2_host = proxmox_host(&db, &server, "k8s-2").await?;
+            let k8s3_host = proxmox_host(&db, &server, "k8s-3").await?;
+            let k8s1 = k8s_vm(&db, k8s1_host, VIP4).await?;
+            let k8s2 = k8s_vm(&db, k8s2_host, "10.0.0.12").await?;
+            let k8s3 = k8s_vm(&db, k8s3_host, "10.0.0.13").await?;
+            assign(&db, k8s1, VIP6, 2).await?;
+            for vm in [k8s2, k8s3] {
+                extra(&db, vm, VIP4).await?;
+                extra(&db, vm, VIP6).await?;
+            }
+
+            {
+                let mut s = sets.lock().unwrap();
+                for (node, vm, own) in [("k8s-2", k8s2, "10.0.0.12"), ("k8s-3", k8s3, "10.0.0.13")]
+                {
+                    s.insert(
+                        (node.to_string(), (vm + 100).to_string()),
+                        [own, VIP4, VIP6, "10.9.9.9"]
+                            .into_iter()
+                            .map(String::from)
+                            .collect(),
+                    );
+                }
+            }
+
+            let mut settings = mock_settings();
+            settings
+                .provisioner
+                .proxmox
+                .as_mut()
+                .unwrap()
+                .qemu
+                .firewall_config = Some(FirewallConfig {
+                dhcp: None,
+                enable: Some(true),
+                ip_filter: Some(true),
+                mac_filter: Some(true),
+                ndp: None,
+                policy_in: None,
+                policy_out: None,
+            });
+            let mut worker = setup_worker(db.clone()).await?;
+            worker.settings = (&settings).into();
+
+            for _ in 0..2 {
+                worker.try_job(&WorkJob::PatchHosts).await?;
+            }
+
+            let s = sets.lock().unwrap();
+            for (node, vm, own) in [
+                ("k8s-1", k8s1, VIP4),
+                ("k8s-2", k8s2, "10.0.0.12"),
+                ("k8s-3", k8s3, "10.0.0.13"),
+            ] {
+                let got = s
+                    .get(&(node.to_string(), (vm + 100).to_string()))
+                    .unwrap_or_else(|| panic!("{node} has no ipfilter set"));
+                let want: BTreeSet<String> =
+                    [own, VIP4, VIP6].into_iter().map(String::from).collect();
+                assert_eq!(got, &want, "{node}");
+            }
+            Ok(())
+        }
     }
 }

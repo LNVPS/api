@@ -40,15 +40,21 @@ use std::time::{Duration, Instant};
 use crate::swap::{SwapOrder, SwapOrderRequest, SwapProvider};
 pub use crypto::OnChainAddress;
 use crypto::{CryptoContext, ONCHAIN_EXPIRE_SECS, SWAP_EXPIRE_SECS};
+use gateway_card::CARD_EXPIRE_SECS;
+
+use saved_charge::{ChargeKind, PendingCharge};
 
 mod app;
 mod crypto;
 mod gateway_card;
 #[cfg(test)]
+mod gateway_contract_tests;
+#[cfg(test)]
 mod gateway_crypto_tests;
 #[cfg(test)]
 mod gateway_row_tests;
 mod ip_range;
+mod saved_charge;
 mod marketplace_node_fee;
 mod vm;
 mod vm_addon;
@@ -316,6 +322,7 @@ pub struct SubscriptionHandler {
     /// Global default cap (days) on how far in advance a subscription may be
     /// prepaid/renewed. Used when a company's own `max_prepay_days` is 0.
     max_prepay_days: u16,
+    public_url: String,
 }
 
 impl SubscriptionHandler {
@@ -332,6 +339,7 @@ impl SubscriptionHandler {
         vm_state_cache: VmStateCache,
     ) -> Result<Self> {
         let max_prepay_days = settings.max_prepay_days;
+        let public_url = settings.public_url.clone();
         Ok(Self {
             revolut,
             swap: None,
@@ -351,6 +359,7 @@ impl SubscriptionHandler {
             vm_state_cache,
             saved_payment_settle_timeout: SAVED_PAYMENT_SETTLE_TIMEOUT,
             max_prepay_days,
+            public_url,
         })
     }
 
@@ -757,6 +766,8 @@ impl SubscriptionHandler {
         payment: &SubscriptionPayment,
     ) -> Result<CompletePaymentResult> {
         self.db.subscription_payment_paid(payment).await?;
+        lnvps_api_common::sanctions::record_delegated_payment(self.db.as_ref(), payment, None)
+            .await;
         self.apply_payment(payment).await
     }
 
@@ -1215,6 +1226,7 @@ impl SubscriptionHandler {
         );
 
         let reservation = self.reserve_credit(credit.as_ref()).await?;
+        let mut pending: Option<PendingCharge> = None;
         let created = async {
             let payment = self
                 .build_payment(
@@ -1235,10 +1247,10 @@ impl SubscriptionHandler {
                     tax_breakdown,
                     source,
                     credit.as_ref(),
+                    &mut pending,
                 )
                 .await?;
-            self.db.insert_subscription_payment(&payment).await?;
-            Ok::<_, anyhow::Error>(payment)
+            self.persist_and_charge(payment, pending.take()).await
         }
         .await;
         let mut subscription_payment = match created {
@@ -1617,6 +1629,7 @@ impl SubscriptionHandler {
         tax_breakdown: Option<serde_json::Value>,
         source: RenewalSource,
         credit: Option<&AppliedCredit>,
+        pending: &mut Option<PendingCharge>,
     ) -> Result<SubscriptionPayment> {
         if credit_covers(credit, converted_amount, tax) {
             info!("Credit fully funds subscription {subscription_id} payment: no invoice");
@@ -1651,6 +1664,7 @@ impl SubscriptionHandler {
                 tax_evidence,
                 tax_breakdown,
                 refunded_payment_id: None,
+                status: Default::default(),
             });
         }
         let credit_covered = credit_amount(credit);
@@ -1678,23 +1692,22 @@ impl SubscriptionHandler {
                 payment_type != SubscriptionPaymentType::Refund,
                 "Cannot create an invoice for a refund"
             );
-            let charge = self
-                .charge_gateway_saved_method(
-                    subscription.company_id,
-                    method,
-                    &saved,
-                    subscription_id,
-                    subscription.user_id,
-                    payment_type,
-                    converted_amount + tax + processing_fee - credit_covered,
-                    tax,
-                    &converted_currency.to_string(),
-                    description,
-                )
-                .await?;
+            let payment_id: [u8; 32] = rand::random();
+            *pending = Some(PendingCharge {
+                kind: ChargeKind::Gateway(saved),
+                company_id: subscription.company_id,
+                method,
+                subscription_id,
+                user_id: subscription.user_id,
+                payment_type,
+                amount: converted_amount + tax + processing_fee - credit_covered,
+                tax,
+                currency: converted_currency.to_string(),
+                description,
+            });
             return Ok(SubscriptionPayment {
                 renewal_source: Some(source),
-                id: charge.payment_id,
+                id: payment_id.to_vec(),
                 subscription_id,
                 user_id: subscription.user_id,
                 created: Utc::now(),
@@ -1704,7 +1717,7 @@ impl SubscriptionHandler {
                 payment_method: method,
                 payment_type,
                 external_data: gateway_card::GATEWAY_CARD_EXTERNAL_DATA.into(),
-                external_id: Some(charge.external_id),
+                external_id: None,
                 is_paid: false,
                 rate,
                 time_value: if time_value > 0 {
@@ -1722,6 +1735,56 @@ impl SubscriptionHandler {
                 tax_evidence,
                 tax_breakdown,
                 refunded_payment_id: None,
+                status: Default::default(),
+            });
+        }
+        if matches!(method, PaymentMethod::Revolut | PaymentMethod::Stripe)
+            && let Some(order) = self
+                .gateway_card_order(
+                    subscription.company_id,
+                    method,
+                    mode,
+                    user,
+                    subscription_id,
+                    payment_type,
+                    converted_amount + tax + processing_fee - credit_covered,
+                    tax,
+                    &converted_currency.to_string(),
+                    format!("Subscription {payment_type:?}: {}", subscription.name),
+                )
+                .await?
+        {
+            return Ok(SubscriptionPayment {
+                renewal_source: Some(source),
+                id: order.payment_id,
+                subscription_id,
+                user_id: subscription.user_id,
+                created: Utc::now(),
+                expires: Utc::now().add(Duration::from_secs(CARD_EXPIRE_SECS as u64)),
+                amount: converted_amount,
+                currency: converted_currency.to_string(),
+                payment_method: method,
+                payment_type,
+                external_data: order.external_data.into(),
+                external_id: Some(order.external_id),
+                is_paid: false,
+                rate,
+                time_value: if time_value > 0 {
+                    Some(time_value)
+                } else {
+                    None
+                },
+                metadata: None,
+                tax,
+                processing_fee,
+                paid_at: None,
+                tax_rate: tax_summary.rate,
+                tax_country_code: tax_summary.country_code.clone(),
+                tax_treatment: tax_summary.treatment.clone(),
+                tax_evidence,
+                tax_breakdown,
+                refunded_payment_id: None,
+                status: Default::default(),
             });
         }
         Ok(match method {
@@ -1807,6 +1870,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Revolut => {
@@ -1846,9 +1910,6 @@ impl SubscriptionHandler {
                 let order_amount = CurrencyAmount::from_u64(converted_currency, external_amount);
                 let (external_id, raw_data) = match &mode {
                     RenewMode::Saved { method_id } => {
-                        // Merchant-initiated charge against a saved Revolut
-                        // payment method (specific one if requested, else the
-                        // default) — no customer interaction.
                         let method = self.revolut_payment_method(user.id, *method_id).await?;
                         let customer_id: String = method
                             .external_customer_id
@@ -1856,30 +1917,40 @@ impl SubscriptionHandler {
                             .ok_or_else(|| anyhow::anyhow!("Revolut method missing customer id"))?
                             .into();
                         let payment_method_id: String = method.external_id.clone().into();
-                        let info = rev
-                            .charge_subscription(
-                                &customer_id,
-                                &payment_method_id,
+                        *pending = Some(PendingCharge {
+                            kind: ChargeKind::Revolut {
+                                customer_id,
+                                payment_method_id,
                                 order_amount,
-                                &desc,
-                            )
-                            .await?;
-                        (info.external_id, info.raw_data)
+                            },
+                            company_id: subscription.company_id,
+                            method: PaymentMethod::Revolut,
+                            subscription_id,
+                            user_id: subscription.user_id,
+                            payment_type,
+                            amount: external_amount,
+                            tax,
+                            currency: converted_currency.to_string(),
+                            description: desc.clone(),
+                        });
+                        (None, gateway_card::GATEWAY_CARD_EXTERNAL_DATA.to_string())
                     }
                     RenewMode::FixedFloat { .. } => {
                         bail!("A coin cannot be used with this payment method")
                     }
                     RenewMode::Interactive { save_card } => {
-                        self.create_revolut_order(
-                            rev,
-                            &subscription,
-                            &user,
-                            payment_type,
-                            &desc,
-                            order_amount,
-                            *save_card,
-                        )
-                        .await?
+                        let (id, raw) = self
+                            .create_revolut_order(
+                                rev,
+                                &subscription,
+                                &user,
+                                payment_type,
+                                &desc,
+                                order_amount,
+                                *save_card,
+                            )
+                            .await?;
+                        (Some(id), raw)
                     }
                 };
 
@@ -1896,7 +1967,7 @@ impl SubscriptionHandler {
                     payment_method: method,
                     payment_type,
                     external_data: raw_data.into(),
-                    external_id: Some(external_id),
+                    external_id,
                     is_paid: false,
                     rate,
                     time_value: if time_value > 0 {
@@ -1914,6 +1985,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::OnChain => {
@@ -1994,6 +2066,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::FixedFloat => {
@@ -2066,6 +2139,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Paypal => bail!("PayPal not implemented"),
@@ -2445,6 +2519,7 @@ impl SubscriptionHandler {
         };
         ensure_credit_funded_if_hourly(&subscription, credit.as_ref(), p.amount, p.tax)?;
         let reservation = self.reserve_credit(credit.as_ref()).await?;
+        let mut pending: Option<PendingCharge> = None;
         let created = async {
             let payment = self
                 .build_priced_payment(
@@ -2457,10 +2532,10 @@ impl SubscriptionHandler {
                     metadata,
                     &mode,
                     credit.as_ref(),
+                    &mut pending,
                 )
                 .await?;
-            self.db.insert_subscription_payment(&payment).await?;
-            Ok::<_, anyhow::Error>(payment)
+            self.persist_and_charge(payment, pending.take()).await
         }
         .await;
         let mut payment = match created {
@@ -2490,6 +2565,7 @@ impl SubscriptionHandler {
         metadata: Option<serde_json::Value>,
         mode: &RenewMode,
         credit: Option<&AppliedCredit>,
+        pending: &mut Option<PendingCharge>,
     ) -> Result<SubscriptionPayment> {
         // Record the tax values on the payment. Single line item, so the
         // breakdown has exactly one entry.
@@ -2528,10 +2604,58 @@ impl SubscriptionHandler {
                 tax_evidence,
                 tax_breakdown,
                 refunded_payment_id: None,
+                status: Default::default(),
             });
         }
         let credit_covered = credit_amount(credit);
         let priced_company_id = self.db.get_subscription(subscription_id).await?.company_id;
+        if matches!(method, PaymentMethod::Revolut | PaymentMethod::Stripe) {
+            let user = self.db.get_user(user_id).await?;
+            if let Some(order) = self
+                .gateway_card_order(
+                    priced_company_id,
+                    method,
+                    mode,
+                    &user,
+                    subscription_id,
+                    payment_type,
+                    p.amount + p.tax + p.processing_fee - credit_covered,
+                    p.tax,
+                    &p.currency.to_string(),
+                    desc.clone(),
+                )
+                .await?
+            {
+                return Ok(SubscriptionPayment {
+                    renewal_source: Some(RenewalSource::Manual),
+                    id: order.payment_id,
+                    subscription_id,
+                    user_id,
+                    created: Utc::now(),
+                    expires: Utc::now().add(Duration::from_secs(CARD_EXPIRE_SECS as u64)),
+                    amount: p.amount,
+                    currency: p.currency.to_string(),
+                    payment_method: method,
+                    payment_type,
+                    external_data: order.external_data.into(),
+                    external_id: Some(order.external_id),
+                    is_paid: false,
+                    rate: p.rate.rate,
+                    time_value: Some(p.time_value),
+                    metadata,
+                    tax: p.tax,
+                    processing_fee: p.processing_fee,
+                    paid_at: None,
+                    tax_rate: tax_summary.rate,
+                    tax_country_code: tax_summary.country_code.clone(),
+                    tax_treatment: tax_summary.treatment.clone(),
+                    tax_evidence,
+                    tax_breakdown,
+                    refunded_payment_id: None,
+                    status: Default::default(),
+                });
+            }
+        }
         Ok(match method {
             PaymentMethod::Gateway => bail!("Gateway is not a payment method"),
             PaymentMethod::Lightning => {
@@ -2588,6 +2712,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Revolut => {
@@ -2616,30 +2741,40 @@ impl SubscriptionHandler {
                             .ok_or_else(|| anyhow::anyhow!("Revolut method missing customer id"))?
                             .into();
                         let payment_method_id: String = method.external_id.clone().into();
-                        let info = rev
-                            .charge_subscription(
-                                &customer_id,
-                                &payment_method_id,
+                        *pending = Some(PendingCharge {
+                            kind: ChargeKind::Revolut {
+                                customer_id,
+                                payment_method_id,
                                 order_amount,
-                                &desc,
-                            )
-                            .await?;
-                        (info.external_id, info.raw_data)
+                            },
+                            company_id: priced_company_id,
+                            method: PaymentMethod::Revolut,
+                            subscription_id,
+                            user_id,
+                            payment_type,
+                            amount: external_amount,
+                            tax: p.tax,
+                            currency: p.currency.to_string(),
+                            description: desc.clone(),
+                        });
+                        (None, gateway_card::GATEWAY_CARD_EXTERNAL_DATA.to_string())
                     }
                     RenewMode::FixedFloat { .. } => {
                         bail!("A coin cannot be used with this payment method")
                     }
                     RenewMode::Interactive { save_card } => {
-                        self.create_revolut_order(
-                            rev,
-                            &subscription,
-                            &user,
-                            payment_type,
-                            &desc,
-                            order_amount,
-                            *save_card,
-                        )
-                        .await?
+                        let (id, raw) = self
+                            .create_revolut_order(
+                                rev,
+                                &subscription,
+                                &user,
+                                payment_type,
+                                &desc,
+                                order_amount,
+                                *save_card,
+                            )
+                            .await?;
+                        (Some(id), raw)
                     }
                 };
                 let new_id: [u8; 32] = rand::random();
@@ -2657,7 +2792,7 @@ impl SubscriptionHandler {
                     payment_method: method,
                     payment_type,
                     external_data: raw_data.into(),
-                    external_id: Some(external_id),
+                    external_id,
                     is_paid: false,
                     rate: p.rate.rate,
                     time_value: Some(p.time_value),
@@ -2671,6 +2806,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::OnChain => {
@@ -2729,6 +2865,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::FixedFloat => {
@@ -2780,6 +2917,7 @@ impl SubscriptionHandler {
                     tax_evidence: tax_evidence.clone(),
                     tax_breakdown: tax_breakdown.clone(),
                     refunded_payment_id: None,
+                    status: Default::default(),
                 }
             }
             PaymentMethod::Paypal => bail!("PayPal not implemented"),
@@ -3411,6 +3549,8 @@ pub(crate) mod revolut_offline_tests {
         charged: Mutex<Vec<(String, String, u64)>>,
         created_subscription: Mutex<bool>,
         created_order: Mutex<bool>,
+        pub(crate) crash_after_charge: Mutex<bool>,
+        pub(crate) fail_charge: Mutex<bool>,
     }
 
     impl FiatPaymentService for MockFiat {
@@ -3461,7 +3601,15 @@ pub(crate) mod revolut_offline_tests {
                 payment_method_id.to_string(),
                 amount.value(),
             ));
-            Box::pin(async {
+            let crash = *self.crash_after_charge.lock().unwrap();
+            let fail = *self.fail_charge.lock().unwrap();
+            Box::pin(async move {
+                if fail {
+                    anyhow::bail!("POST /api/orders: 422 Unprocessable Entity: card declined");
+                }
+                if crash {
+                    anyhow::bail!("connection lost");
+                }
                 Ok(FiatPaymentInfo {
                     external_id: "charge_mock".to_string(),
                     raw_data: "{}".to_string(),
@@ -3671,6 +3819,193 @@ pub(crate) mod revolut_offline_tests {
             db.list_subscription_payments(sub_id).await.unwrap().len(),
             before
         );
+    }
+
+    #[tokio::test]
+    async fn crash_after_gateway_charge_is_replayed_with_the_same_key_not_charged_twice() {
+        let (db, sub, fake, _user, sub_id) = gateway_setup("revolut", Some(77)).await;
+        *fake.crash_after_charge.lock().unwrap() = true;
+        assert!(
+            sub.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .is_err()
+        );
+        let rows = db.list_subscription_payments(sub_id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_collecting());
+        assert_eq!(fake.charges.lock().unwrap()[0].payment_id, rows[0].id);
+
+        *fake.crash_after_charge.lock().unwrap() = false;
+        let payment = sub
+            .renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .unwrap();
+        let rows = db.list_subscription_payments(sub_id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(payment.id, rows[0].id);
+        assert!(!rows[0].is_collecting());
+        assert!(rows[0].external_id.is_some());
+        let charges = fake.charges.lock().unwrap();
+        assert!(charges.iter().all(|c| c.payment_id == rows[0].id));
+    }
+
+    #[tokio::test]
+    async fn crash_after_direct_revolut_charge_blocks_a_second_charge() {
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        *fiat.crash_after_charge.lock().unwrap() = true;
+        sub.set_revolut_for_test(fiat.clone());
+        assert!(
+            sub.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fiat.charged.lock().unwrap().len(), 1);
+        *fiat.crash_after_charge.lock().unwrap() = false;
+        assert!(
+            sub.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fiat.charged.lock().unwrap().len(), 1);
+        assert_eq!(
+            db.list_subscription_payments(sub_id).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn declined_direct_revolut_charge_leaves_no_row_and_can_retry() {
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        *fiat.fail_charge.lock().unwrap() = true;
+        sub.set_revolut_for_test(fiat.clone());
+        async fn renew(s: &SubscriptionHandler, sub_id: u64) -> Result<SubscriptionPayment> {
+            s.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+        }
+        assert!(renew(&sub, sub_id).await.is_err());
+        assert!(
+            db.list_subscription_payments(sub_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        *fiat.fail_charge.lock().unwrap() = false;
+        assert!(renew(&sub, sub_id).await.is_ok());
+        assert_eq!(fiat.charged.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn crash_after_direct_revolut_upgrade_charge_blocks_a_second_charge() {
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        sub.set_revolut_for_test(fiat.clone());
+        let user_id = db.get_subscription(sub_id).await.unwrap().user_id;
+        let tax_details = sub
+            .pricing_engine()
+            .determine_tax(user_id, 500, 1)
+            .await
+            .unwrap();
+        let p = NewPaymentInfo {
+            amount: 500,
+            currency: Currency::EUR,
+            rate: lnvps_api_common::TickerRate {
+                ticker: lnvps_api_common::Ticker::btc_rate("EUR").unwrap(),
+                rate: 100_000.0,
+            },
+            time_value: 0,
+            new_expiry: Default::default(),
+            tax: 0,
+            tax_details,
+            processing_fee: 0,
+        };
+        async fn run(
+            s: &SubscriptionHandler,
+            sub_id: u64,
+            user_id: u64,
+            p: &NewPaymentInfo,
+        ) -> Result<SubscriptionPayment> {
+            s.price_to_payment_for_subscription(
+                sub_id,
+                user_id,
+                "upgrade".to_string(),
+                PaymentMethod::Revolut,
+                CostResult::New(p.clone()),
+                SubscriptionPaymentType::Upgrade,
+                None,
+                RenewMode::Saved { method_id: None },
+                false,
+            )
+            .await
+        }
+        *fiat.crash_after_charge.lock().unwrap() = true;
+        assert!(run(&sub, sub_id, user_id, &p).await.is_err());
+        *fiat.crash_after_charge.lock().unwrap() = false;
+        assert!(run(&sub, sub_id, user_id, &p).await.is_err());
+        assert_eq!(fiat.charged.lock().unwrap().len(), 1);
+        assert_eq!(
+            db.list_subscription_payments(sub_id).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_collecting_row_is_listed_and_does_not_block_a_new_charge() {
+        use lnvps_db::PaymentStatus;
+        let (db, mut sub, _fake, _user, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        *fiat.crash_after_charge.lock().unwrap() = true;
+        sub.set_revolut_for_test(fiat.clone());
+        let renew = |s: &SubscriptionHandler| {
+            let s = s.clone();
+            async move {
+                s.renew_subscription_with_mode(
+                    sub_id,
+                    PaymentMethod::Revolut,
+                    1,
+                    RenewMode::Saved { method_id: None },
+                )
+                .await
+            }
+        };
+        assert!(renew(&sub).await.is_err());
+        {
+            let mut rows = db.subscription_payments.lock().await;
+            rows[0].created = Utc::now() - chrono::Duration::hours(48);
+            assert_eq!(rows[0].status, PaymentStatus::Collecting);
+        }
+        let all = db.list_subscription_payments(sub_id).await.unwrap();
+        let stale = saved_charge::stale_collecting(&all, Utc::now() - chrono::Duration::hours(24));
+        assert_eq!(stale.len(), 1);
+        *fiat.crash_after_charge.lock().unwrap() = false;
+        assert!(renew(&sub).await.is_ok());
+        assert_eq!(fiat.charged.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -4478,6 +4813,8 @@ pub(crate) mod revolut_offline_tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         }
     }

@@ -50,7 +50,7 @@ use crate::host::{
     FullVmInfo, TimeSeries, TimeSeriesData, check_new_snapshot, get_host_client,
     validate_snapshot_name,
 };
-use crate::provisioner::{HostCapacityService, PricingEngine};
+use crate::provisioner::{HostCapacityService, PricingEngine, check_user_data_image};
 
 /// Attach the live-chat support agent websocket.
 ///
@@ -422,7 +422,14 @@ async fn v1_patch_account(
         }
     }
 
+    let screen_needed = req.name.is_some()
+        || req.tax_id.is_some()
+        || req.country_code.is_some()
+        || req.email.is_some();
     this.db.update_user(&user).await?;
+    if screen_needed {
+        crate::api::screen_customer(&this, uid).await;
+    }
 
     // Queue verification email after successful save
     if let Some(token) = pending_verification {
@@ -1390,6 +1397,9 @@ fn validate_user_data(user_data: Option<&str>) -> Result<(), ApiError> {
 /// VM's are initially created in "expired" state
 ///
 /// Unpaid VM orders will be deleted after 1 hour
+///
+/// A verified email address is not required to order. Verify one with
+/// /api/v1/account/verify-email to receive expiry and renewal notices by email.
 async fn v1_create_custom_vm_order(
     auth: Nip98Auth,
     client_ip: ClientIp,
@@ -1403,16 +1413,9 @@ async fn v1_create_custom_vm_order(
 
     // Capture place-of-supply evidence at purchase time (see capture_client_geo).
     capture_client_geo(&this, uid, client_ip).await;
+    crate::api::screen_customer(&this, uid).await;
 
     let user = this.db.get_user(uid).await?;
-    // Email verification is only enforced when SMTP is configured; otherwise
-    // there's no way to send the verification email, so the requirement is
-    // skipped to keep ordering usable on installs without email.
-    if this.settings.smtp.is_some() && !user.email_verified {
-        return Err(ApiError::forbidden(
-            "Email verification is required before creating a VM",
-        ));
-    }
 
     // create a fake template from the request to generate the order
     let template = req.spec.clone().into();
@@ -1552,6 +1555,9 @@ async fn v1_delete_ssh_key(
 /// VM's are initially created in "expired" state
 ///
 /// Unpaid VM orders will be deleted after 1 hour
+///
+/// A verified email address is not required to order. Verify one with
+/// /api/v1/account/verify-email to receive expiry and renewal notices by email.
 async fn v1_create_vm_order(
     auth: Nip98Auth,
     client_ip: ClientIp,
@@ -1565,15 +1571,9 @@ async fn v1_create_vm_order(
 
     // Capture place-of-supply evidence at purchase time (see capture_client_geo).
     capture_client_geo(&this, uid, client_ip).await;
+    crate::api::screen_customer(&this, uid).await;
 
     let user = this.db.get_user(uid).await?;
-    // Email verification is only enforced when SMTP is configured (see
-    // v1_create_custom_vm_order for rationale).
-    if this.settings.smtp.is_some() && !user.email_verified {
-        return Err(ApiError::forbidden(
-            "Email verification is required before creating a VM",
-        ));
-    }
 
     let template = this.db.get_vm_template(req.template_id).await?;
     let rsp = this
@@ -1859,6 +1859,7 @@ async fn v1_start_vm(
     let host = this.db.get_host(vm.host_id).await?;
     let client = get_host_client(&this.db, &host, &this.settings.provisioner).await?;
     client.start_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, true).await?;
 
     // Log VM start
     this.history.log_vm_started(id, Some(uid), None).await.ok();
@@ -1879,6 +1880,7 @@ async fn v1_stop_vm(
     let host = this.db.get_host(vm.host_id).await?;
     let client = get_host_client(&this.db, &host, &this.settings.provisioner).await?;
     client.stop_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, false).await?;
 
     // Log VM stop
     this.history.log_vm_stopped(id, Some(uid), None).await.ok();
@@ -1963,6 +1965,7 @@ async fn v1_restart_vm(
     // Hard reset (restart) the VM — previously this only issued a stop, leaving
     // the VM powered off.
     client.reset_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, true).await?;
 
     // Log VM restart
     this.history
@@ -2032,6 +2035,7 @@ async fn v1_reinstall_vm(
         if !image.enabled {
             return Err(ApiError::forbidden("OS image is not available"));
         }
+        check_user_data_image(&image, vm.user_data.as_ref().map(|script| script.as_str()))?;
         vm.image_id = new_image_id;
         this.db.update_vm(&vm).await?;
     }
@@ -3435,6 +3439,7 @@ mod tests {
             work_sender: commander,
             feedback: None,
             geoip: None,
+            screener: None,
         }
     }
 
@@ -3489,6 +3494,110 @@ mod tests {
         );
         db.set_account_credit_auto_apply(uid, true).await.unwrap();
         assert!(ensure_hourly_order_funded(&state, &vm).await.is_ok());
+    }
+
+    async fn screened_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
+        use lnvps_api_common::sanctions::{encode_entries, fixtures};
+        for list in [fixtures::ofac().unwrap(), fixtures::eu().unwrap()] {
+            db.insert_sanctions_list(&lnvps_db::SanctionsList {
+                source: list.source.clone(),
+                version: "fixture".into(),
+                sha256: "00".into(),
+                entry_count: list.entries.len() as u32,
+                entries: encode_entries(&list.entries).unwrap(),
+                fetched: Utc::now(),
+                checked: Utc::now(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let mut state = mock_router_state(db.clone()).await;
+        state.screener = crate::api::build_screener(&state.settings, db, state.work_sender.clone());
+        state
+    }
+
+    async fn customer(
+        db: &lnvps_api_common::MockDb,
+        seed: u8,
+        name: &str,
+        country: &str,
+        tax_id: Option<&str>,
+    ) -> (u64, u64) {
+        let uid = db.upsert_user(&[seed; 32]).await.unwrap();
+        let mut user = db.get_user(uid).await.unwrap();
+        user.billing_name = Some(name.into());
+        user.country_code = Some(country.to_string());
+        user.billing_tax_id = tax_id.map(Into::into);
+        db.update_user(&user).await.unwrap();
+        let key = db
+            .insert_user_ssh_key(&lnvps_db::UserSshKey {
+                id: 0,
+                name: "k".to_string(),
+                user_id: uid,
+                created: Default::default(),
+                key_data: "ssh-rsa AAA==".into(),
+            })
+            .await
+            .unwrap();
+        (uid, key)
+    }
+
+    async fn order(state: &RouterState, uid: u64, key: u64) -> Result<Vm, ApiError> {
+        crate::api::screen_customer(state, uid).await;
+        state
+            .sub_handler
+            .vm_provisioner()
+            .provision(uid, 1, 1, key, None, None)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    #[tokio::test]
+    async fn a_russian_individual_can_order() {
+        let db = Arc::new(lnvps_api_common::MockDb::default());
+        let state = screened_state(db.clone()).await;
+        let (uid, key) = customer(&db, 31, "Olga Fixture Example", "RUS", None).await;
+        order(&state, uid, key).await.unwrap();
+        assert!(db.sanctions_matches.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_russian_company_order_is_held() {
+        let db = Arc::new(lnvps_api_common::MockDb::default());
+        let state = screened_state(db.clone()).await;
+        let (uid, key) = customer(&db, 32, "Fixture Widgets OOO", "RUS", Some("7700000000")).await;
+        let err = order(&state, uid, key).await.unwrap_err();
+        assert_eq!(err.code, axum::http::StatusCode::FORBIDDEN);
+        assert!(err.error.contains("compliance review"), "{}", err.error);
+        assert!(db.vms.lock().await.values().all(|v| v.user_id != uid));
+        let matches = db.sanctions_matches.lock().await;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].status, lnvps_db::SanctionsMatchStatus::Held);
+    }
+
+    #[tokio::test]
+    async fn a_near_match_customer_goes_to_review_and_can_still_order() {
+        let db = Arc::new(lnvps_api_common::MockDb::default());
+        let state = screened_state(db.clone()).await;
+        let (uid, key) = customer(&db, 33, "Ivan Petrovitch Testov", "DEU", None).await;
+        order(&state, uid, key).await.unwrap();
+        let matches = db.sanctions_matches.lock().await;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].status, lnvps_db::SanctionsMatchStatus::Review);
+    }
+
+    #[tokio::test]
+    async fn an_exact_listed_name_holds_orders_until_cleared() {
+        let db = Arc::new(lnvps_api_common::MockDb::default());
+        let state = screened_state(db.clone()).await;
+        let (uid, key) = customer(&db, 34, "Ivan Petrovich Testov", "DEU", None).await;
+        assert!(order(&state, uid, key).await.is_err());
+        let id = db.sanctions_matches.lock().await[0].id;
+        db.resolve_sanctions_match(id, lnvps_db::SanctionsMatchStatus::Cleared, 1, "fixture")
+            .await
+            .unwrap();
+        order(&state, uid, key).await.unwrap();
     }
 
     /// The LNURL top-up helper books a Lightning top-up for the VM owner, so a
@@ -3904,6 +4013,38 @@ mod tests {
         assert_eq!(err.code, axum::http::StatusCode::PAYMENT_REQUIRED);
     }
 
+    #[tokio::test]
+    async fn reinstall_with_user_data_refuses_an_incompatible_image_before_switching() {
+        let seed = 37;
+        let (db, state, uid, key) = smtp_state_with_user(seed, "", false).await;
+        let vm = state
+            .sub_handler
+            .vm_provisioner()
+            .provision(uid, 1, 1, key, None, None)
+            .await
+            .unwrap();
+        db.vms.lock().await.get_mut(&vm.id).unwrap().user_data =
+            Some("#!/bin/sh\necho boot".into());
+        let mut image = db.get_os_image(vm.image_id).await.unwrap();
+        image.id = 42;
+        image.distribution = lnvps_db::OsDistribution::FreeBSD;
+        db.os_images.lock().await.insert(image.id, image);
+
+        let err = v1_reinstall_vm(
+            nostr_auth(seed),
+            ClientInfo::default(),
+            State(state),
+            Path(vm.id),
+            Some(Json(ReinstallRequest { image_id: Some(42) })),
+        )
+        .await
+        .err()
+        .expect("reinstall should refuse the incompatible image");
+        assert_eq!(err.code, axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.error.contains("OS image"));
+        assert_eq!(db.get_vm(vm.id).await.unwrap().image_id, vm.image_id);
+    }
+
     #[test]
     fn invoice_vat_display_domestic_shows_rate_line() {
         let (label, rc, oos, note) =
@@ -4079,6 +4220,7 @@ mod tests {
                     fw_policy_in: None,
                     fw_policy_out: None,
                     admin_notes: None,
+                    desired_running: false,
                 },
             );
         }
@@ -4125,6 +4267,144 @@ mod tests {
             &base64::engine::general_purpose::STANDARD.encode(nostr::JsonUtil::as_json(&event)),
         )
         .unwrap()
+    }
+
+    async fn smtp_state_with_user(
+        seed: u8,
+        email: &str,
+        verified: bool,
+    ) -> (Arc<lnvps_api_common::MockDb>, RouterState, u64, u64) {
+        let db = Arc::new(lnvps_api_common::MockDb::default());
+        let mut state = mock_router_state(db.clone()).await;
+        state.settings.smtp = Some(crate::settings::SmtpConfig {
+            admin: None,
+            server: "smtp.example.com:587".to_string(),
+            from: None,
+            username: "u".to_string(),
+            password: "p".to_string(),
+        });
+        let uid = db.upsert_user(&nostr_auth(seed).pubkey()).await.unwrap();
+        let mut user = db.get_user(uid).await.unwrap();
+        user.email = email.to_string().into();
+        user.email_verified = verified;
+        db.update_user(&user).await.unwrap();
+        let key = db
+            .insert_user_ssh_key(&lnvps_db::UserSshKey {
+                id: 0,
+                name: "k".to_string(),
+                user_id: uid,
+                created: Default::default(),
+                key_data: "ssh-rsa AAA==".into(),
+            })
+            .await
+            .unwrap();
+        (db, state, uid, key)
+    }
+
+    async fn order_template_vm(seed: u8, email: &str, verified: bool) {
+        let (db, state, uid, key) = smtp_state_with_user(seed, email, verified).await;
+        let rsp = v1_create_vm_order(
+            nostr_auth(seed),
+            ClientIp(None),
+            State(state),
+            Json(CreateVmRequest {
+                template_id: 1,
+                image_id: 1,
+                ssh_key_id: key,
+                ref_code: None,
+                user_data: None,
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("order refused: {}", e.error));
+        assert_eq!(db.get_vm(rsp.0.data.id).await.unwrap().user_id, uid);
+    }
+
+    async fn order_custom_vm(seed: u8, email: &str, verified: bool) {
+        let (db, state, uid, key) = smtp_state_with_user(seed, email, verified).await;
+        let pricing_id = 77;
+        db.custom_pricing.lock().await.insert(
+            pricing_id,
+            lnvps_db::VmCustomPricing {
+                id: pricing_id,
+                name: "p".to_string(),
+                enabled: true,
+                region_id: 1,
+                currency: "EUR".to_string(),
+                cpu_cost: 100,
+                memory_cost: 50,
+                ip4_cost: 150,
+                ip6_cost: 5,
+                min_cpu: 1,
+                max_cpu: 32,
+                min_memory: 1024 * 1024 * 1024,
+                max_memory: 128 * 1024 * 1024 * 1024,
+                min_ip4: 1,
+                max_ip4: 1,
+                min_ip6: 1,
+                max_ip6: 1,
+                ..Default::default()
+            },
+        );
+        db.custom_pricing_disk.lock().await.insert(
+            pricing_id,
+            lnvps_db::VmCustomPricingDisk {
+                id: pricing_id,
+                pricing_id,
+                kind: lnvps_db::DiskType::SSD,
+                interface: lnvps_db::DiskInterface::PCIe,
+                cost: 5,
+                min_disk_size: 1024 * 1024 * 1024,
+                max_disk_size: 10 * 1024 * 1024 * 1024 * 1024,
+            },
+        );
+        let rsp = v1_create_custom_vm_order(
+            nostr_auth(seed),
+            ClientIp(None),
+            State(state),
+            Json(ApiCustomVmOrder {
+                spec: ApiCustomVmRequest {
+                    pricing_id,
+                    cpu: 2,
+                    memory: 4 * 1024 * 1024 * 1024,
+                    disk: 50 * 1024 * 1024 * 1024,
+                    disk_type: lnvps_api_common::ApiDiskType::SSD,
+                    disk_interface: lnvps_api_common::ApiDiskInterface::PCIe,
+                    cpu_mfg: None,
+                    cpu_arch: None,
+                    cpu_feature: vec![],
+                    ip4_count: 1,
+                    ip6_count: 1,
+                    transfer_gb: None,
+                    network_mbps: None,
+                },
+                image_id: 1,
+                ssh_key_id: key,
+                ref_code: None,
+                user_data: None,
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("order refused: {}", e.error));
+        assert_eq!(db.get_vm(rsp.0.data.id).await.unwrap().user_id, uid);
+    }
+
+    #[tokio::test]
+    async fn an_unverified_email_does_not_block_a_vm_order() {
+        order_template_vm(31, "a@example.com", false).await;
+        order_custom_vm(32, "a@example.com", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_verified_email_can_order_a_vm() {
+        order_template_vm(33, "b@example.com", true).await;
+        order_custom_vm(34, "b@example.com", true).await;
+    }
+
+    #[tokio::test]
+    async fn no_email_does_not_block_a_vm_order() {
+        order_template_vm(35, "", false).await;
+        order_custom_vm(36, "", false).await;
     }
 
     #[tokio::test]

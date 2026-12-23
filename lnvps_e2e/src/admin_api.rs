@@ -3610,6 +3610,25 @@ mod tests {
     // ========================================================================
 
     #[tokio::test]
+    async fn test_admin_payment_methods_time_series_report() {
+        let client = setup().await;
+        let resp = client
+            .get_auth("/api/admin/v1/reports/payment-methods/time-series?start_date=2026-01-01&end_date=2026-01-31&company_id=1&interval=week")
+            .await
+            .unwrap();
+        assert!(
+            resp.status() == StatusCode::OK || resp.status() == StatusCode::INTERNAL_SERVER_ERROR,
+            "Payment methods report should return 200 or 500, got: {}",
+            resp.status()
+        );
+        let bad = client
+            .get_auth("/api/admin/v1/reports/payment-methods/time-series?start_date=2026-01-01&end_date=2026-01-31&company_id=1&interval=year")
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_admin_time_series_report() {
         let client = setup().await;
         let resp = client

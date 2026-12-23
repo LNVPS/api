@@ -107,6 +107,10 @@ pub struct DummyVmHost {
     /// can place different VMs on different hosts (which is the whole subject
     /// of placement-drift detection).
     host_id: Option<u64>,
+    pub start_calls: Arc<Mutex<Vec<u64>>>,
+    pub autostart: Arc<Mutex<HashMap<u64, bool>>>,
+    pub fail_starts: Arc<std::sync::atomic::AtomicBool>,
+    pub boot_time: Arc<Mutex<Option<i64>>>,
 }
 
 impl Default for DummyVmHost {
@@ -116,6 +120,7 @@ impl Default for DummyVmHost {
 }
 
 /// Path used to persist dummy-host VM state across restarts.
+const DUMMY_FS_BLOCK: u64 = 4096;
 const STATE_FILE: &str = "/tmp/lnvps_dummy_vms.json";
 
 impl DummyVmHost {
@@ -126,6 +131,10 @@ impl DummyVmHost {
             vms: Arc::new(Mutex::new(HashMap::new())),
             persist: false,
             host_id: None,
+            start_calls: Default::default(),
+            autostart: Default::default(),
+            fail_starts: Default::default(),
+            boot_time: Default::default(),
         }
     }
 
@@ -147,6 +156,10 @@ impl DummyVmHost {
             vms: LAZY_VMS.clone(),
             persist: true,
             host_id: None,
+            start_calls: Default::default(),
+            autostart: Default::default(),
+            fail_starts: Default::default(),
+            boot_time: Default::default(),
         }
     }
 
@@ -416,6 +429,7 @@ impl VmHostClient for DummyVmHost {
         Ok(DiskStream {
             size: bytes.len() as u64,
             format: crate::host::DiskFormat::Raw,
+            sector_size: None,
             reader: Box::pin(std::io::Cursor::new(bytes)),
         })
     }
@@ -431,21 +445,38 @@ impl VmHostClient for DummyVmHost {
         if fault == Some(DummyFault::ImportFails) {
             op_fatal!("import failed");
         }
-        let mut bytes = Vec::new();
+        let mut source = Vec::new();
         disk.reader
-            .read_to_end(&mut bytes)
+            .read_to_end(&mut source)
             .await
             .map_err(|e| crate::retry::OpError::Fatal(e.into()))?;
-        if fault == Some(DummyFault::CorruptImport)
-            && let Some(b) = bytes.first_mut()
-        {
-            *b ^= 0xff;
-        }
         if let Some(DummyFault::StartHostDuringImport(host)) = fault {
             DUMMY_POWERED_ON.lock().await.insert((host, cfg.vm.id));
         }
+        let block = crate::host::sparse::larger_of_destination_fs_block_and_source_sector(
+            DUMMY_FS_BLOCK,
+            disk.sector_size,
+        );
+        let (mut encoded, _) = crate::host::sparse::encode_sparse(
+            Box::pin(std::io::Cursor::new(source)),
+            block,
+        );
+        let mut wire = Vec::new();
+        encoded
+            .read_to_end(&mut wire)
+            .await
+            .map_err(|e| crate::retry::OpError::Fatal(e.into()))?;
+        if fault == Some(DummyFault::CorruptImport)
+            && let Some(header_end) = wire.iter().position(|b| *b == b'\n')
+            && let Some(b) = wire.get_mut(header_end + 1)
+        {
+            *b ^= 0xff;
+        }
+        let (bytes, data_bytes) = crate::host::sparse::decode_sparse(&wire)
+            .map_err(|e| crate::retry::OpError::Fatal(anyhow::anyhow!(e)))?;
         let imported = ImportedDisk {
             bytes: bytes.len() as u64,
+            data_bytes,
             sha256: hex::encode(sha2::Sha256::digest(&bytes)),
         };
         Self::set_disk(self.host_id.unwrap_or_default(), cfg.vm.id, bytes).await;
@@ -460,6 +491,15 @@ impl VmHostClient for DummyVmHost {
             .await
             .insert((self.host_id.unwrap_or_default(), vm.id));
         Ok(())
+    }
+
+    async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        self.autostart.lock().await.insert(vm.id, enabled);
+        Ok(())
+    }
+
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        Ok(*self.boot_time.lock().await)
     }
 
     async fn delete_vm(&self, vm: &Vm) -> OpResult<()> {
@@ -478,6 +518,10 @@ impl VmHostClient for DummyVmHost {
     }
 
     async fn start_vm(&self, vm: &Vm) -> OpResult<()> {
+        self.start_calls.lock().await.push(vm.id);
+        if self.fail_starts.load(std::sync::atomic::Ordering::SeqCst) {
+            op_fatal!("start failed");
+        }
         if self.fault().await == Some(DummyFault::StartFails) {
             op_fatal!("start failed");
         }

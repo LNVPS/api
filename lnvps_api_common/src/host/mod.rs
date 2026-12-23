@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use lnvps_db::{
-    IpRange, LNVpsDb, UserSshKey, Vm, VmCustomTemplate, VmFirewallRule, VmHost, VmHostDisk,
-    VmHostKind, VmIpAssignment, VmOsImage, VmTemplate,
+    IpRange, LNVpsDb, UserSshKey, Vm, VmCustomTemplate, VmExtraAllowedIp, VmFirewallRule, VmHost,
+    VmHostDisk, VmHostKind, VmIpAssignment, VmOsImage, VmTemplate,
 };
 
 use crate::HostVmSpec;
@@ -28,6 +28,7 @@ mod proxmox;
 pub mod proxmox_config;
 
 pub mod dummy_host;
+pub mod sparse;
 
 /// A request to move a VM from the host this client talks to onto another host.
 ///
@@ -54,6 +55,7 @@ pub type DiskReader = std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>;
 pub struct DiskStream {
     pub size: u64,
     pub format: DiskFormat,
+    pub sector_size: Option<u64>,
     pub reader: DiskReader,
 }
 
@@ -175,9 +177,10 @@ impl tokio::io::AsyncRead for HashingReader {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportedDisk {
     pub bytes: u64,
+    pub data_bytes: u64,
     pub sha256: String,
 }
 
@@ -300,6 +303,21 @@ pub fn check_new_snapshot(
     Ok(())
 }
 
+pub async fn record_desired_running(
+    db: &Arc<dyn LNVpsDb>,
+    client: &dyn VmHostClient,
+    vm: &Vm,
+    desired: bool,
+) -> Result<()> {
+    db.set_vm_desired_running(vm.id, desired).await?;
+    let mut vm = vm.clone();
+    vm.desired_running = desired;
+    if let Err(e) = client.set_autostart(&vm, desired).await {
+        log::warn!("Failed to set autostart={} on VM {}: {}", desired, vm.id, e);
+    }
+    Ok(())
+}
+
 pub async fn clear_snapshots(client: &dyn VmHostClient, vm: &Vm) -> OpResult<usize> {
     let snapshots = client.list_snapshots(vm).await?;
     for snapshot in &snapshots {
@@ -331,18 +349,24 @@ pub fn extract_host_from_url(input: &str) -> String {
         .to_string()
 }
 
-/// Generic type for creating VM's
 #[derive(Debug)]
-pub struct UserDataUnsupported;
+pub enum UserDataUnsupported {
+    Host,
+    Image,
+}
 
 impl std::fmt::Display for UserDataUnsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This region's host cannot deliver user_data")
+        f.write_str(match self {
+            Self::Host => "This region's host cannot deliver user_data",
+            Self::Image => "This OS image does not support user_data. Select an image with multipart cloud-init support.",
+        })
     }
 }
 
 impl std::error::Error for UserDataUnsupported {}
 
+/// Generic type for creating VM's
 #[async_trait]
 pub trait VmHostClient: Send + Sync {
     async fn supports_user_data(&self) -> OpResult<bool> {
@@ -396,6 +420,14 @@ pub trait VmHostClient: Send + Sync {
 
     async fn retire_vm(&self, vm: &Vm) -> OpResult<()> {
         self.stop_vm(vm).await
+    }
+
+    async fn set_autostart(&self, _vm: &Vm, _enabled: bool) -> OpResult<()> {
+        Ok(())
+    }
+
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        Ok(None)
     }
 
     async fn create_snapshot(&self, vm: &Vm, name: &str, description: Option<&str>)
@@ -606,6 +638,7 @@ pub struct FullVmInfo {
     pub ips: Vec<VmIpAssignment>,
     /// Ranges associated with [ips]
     pub ranges: Vec<IpRange>,
+    pub extra_allowed_ips: Vec<VmExtraAllowedIp>,
     /// SSH key to access the VM
     pub ssh_key: UserSshKey,
     /// User-configured firewall rules for this VM (ordered by priority)
@@ -644,6 +677,7 @@ impl FullVmInfo {
             None
         };
         let firewall_rules = db.list_vm_firewall_rules(vm_id).await?;
+        let extra_allowed_ips = db.list_vm_extra_allowed_ips(vm_id).await?;
         let transfer_gb = match (&template, &custom_template) {
             (Some(t), _) => t.transfer_gb,
             (_, Some(t)) => t.transfer_gb,
@@ -662,6 +696,7 @@ impl FullVmInfo {
             ips,
             disk,
             ranges,
+            extra_allowed_ips,
             ssh_key,
             firewall_rules,
             transfer_throttled,
@@ -970,6 +1005,7 @@ mod tests {
                 fw_policy_in: None,
                 fw_policy_out: None,
                 admin_notes: None,
+                desired_running: false,
             },
             host: VmHost {
                 id: 1,
@@ -1093,6 +1129,7 @@ mod tests {
                 key_data: "ssh-ed25519 AAA=".into(),
             },
             firewall_rules: vec![],
+            extra_allowed_ips: vec![],
             transfer_throttled: false,
         }
     }
@@ -1153,6 +1190,7 @@ mod marketplace_client_tests {
                 pki_dir: dir.path().join("pki"),
                 control_key: None,
             }),
+            autostart: Default::default(),
         }
     }
 

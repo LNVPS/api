@@ -831,6 +831,17 @@ async fn firewall_rules_are_applied_to_the_interface() -> Result<()> {
     assert!(filter_xml.contains("no-mac-spoofing"), "got {filter_xml}");
     assert!(filter_xml.contains("drop"), "got {filter_xml}");
 
+    host.delete_vm(&info.vm)
+        .await
+        .map_err(|e| anyhow!("{:?}", e))?;
+    let name = nwfilter::filter_name(info.vm.id);
+    let still_defined = host
+        .conn
+        .run(move |c| Ok(c.lookup_nwfilter_by_name(&name).is_ok()))
+        .await
+        .map_err(|e| anyhow!("{:?}", e))?;
+    assert!(!still_defined, "nwfilter survived delete_vm");
+
     cleanup(&host, &info).await;
     Ok(())
 }

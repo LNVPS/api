@@ -1531,6 +1531,7 @@ pub struct Vm {
     pub fw_policy_out: Option<VmFirewallPolicy>,
     /// Free-form admin-only notes about this VM (not exposed to the customer)
     pub admin_notes: Option<String>,
+    pub desired_running: bool,
 }
 
 #[derive(FromRow, Clone, Debug, Default)]
@@ -1555,6 +1556,15 @@ pub struct VmIpAssignment {
     pub dns_reverse: Option<String>,
     /// External ID pointing to the reverse DNS entry for this IP
     pub dns_reverse_ref: Option<String>,
+}
+
+#[derive(FromRow, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VmExtraAllowedIp {
+    pub id: u64,
+    pub vm_id: u64,
+    pub ip: String,
+    pub comment: String,
+    pub created: DateTime<Utc>,
 }
 
 impl Display for VmIpAssignment {
@@ -2041,6 +2051,10 @@ pub fn onchain_address_hash(address: &str) -> Vec<u8> {
 }
 
 impl SubscriptionPayment {
+    pub fn is_collecting(&self) -> bool {
+        !self.is_paid && self.status == PaymentStatus::Collecting
+    }
+
     pub fn onchain_receive_address(&self) -> Option<String> {
         match self.payment_method {
             PaymentMethod::OnChain => Some(self.external_data.as_str().to_string()),
@@ -2159,6 +2173,143 @@ pub struct AbuseChallenge {
     pub response: Option<String>,
     pub decided_at: Option<DateTime<Utc>>,
     pub decided_by: Option<u64>,
+}
+
+#[derive(FromRow, Clone, Debug, Default)]
+pub struct SanctionsList {
+    pub id: u64,
+    pub source: String,
+    pub version: String,
+    pub sha256: String,
+    pub entry_count: u32,
+    pub entries: Vec<u8>,
+    pub fetched: DateTime<Utc>,
+    pub checked: DateTime<Utc>,
+}
+
+#[derive(FromRow, Clone, Debug, Default, Serialize)]
+pub struct SanctionsListInfo {
+    pub id: u64,
+    pub source: String,
+    pub version: String,
+    pub sha256: String,
+    pub entry_count: u32,
+    pub fetched: DateTime<Utc>,
+    pub checked: DateTime<Utc>,
+}
+
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u16)]
+#[serde(rename_all = "snake_case")]
+pub enum SanctionsSubject {
+    #[default]
+    User = 0,
+    Payment = 1,
+}
+
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u16)]
+#[serde(rename_all = "snake_case")]
+pub enum SanctionsField {
+    #[default]
+    Name = 0,
+    Email = 1,
+    Entity = 3,
+    Address = 4,
+}
+
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u16)]
+#[serde(rename_all = "snake_case")]
+pub enum SanctionsMatchStatus {
+    #[default]
+    Review = 0,
+    Held = 1,
+    Cleared = 2,
+    Confirmed = 3,
+}
+
+impl SanctionsMatchStatus {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Review | Self::Held)
+    }
+
+    pub fn blocks(self) -> bool {
+        matches!(self, Self::Held | Self::Confirmed)
+    }
+}
+
+#[derive(FromRow, Clone, Debug, Default)]
+pub struct SanctionsMatch {
+    pub id: u64,
+    pub created: DateTime<Utc>,
+    pub subject: SanctionsSubject,
+    pub user_id: Option<u64>,
+    pub payment_ref: Option<String>,
+    pub field: SanctionsField,
+    pub subject_value: EncryptedString,
+    pub subject_hash: Vec<u8>,
+    pub list_id: Option<u64>,
+    pub list_source: String,
+    pub list_version: String,
+    pub list_fetched: Option<DateTime<Utc>>,
+    pub entry_id: String,
+    pub entry_name: String,
+    pub score: f32,
+    pub status: SanctionsMatchStatus,
+    pub resolved_by: Option<u64>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolution_reason: Option<String>,
+}
+
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u16)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreeningMode {
+    #[default]
+    Screened = 0,
+    Delegated = 1,
+    Unscreened = 2,
+}
+
+#[derive(FromRow, Clone, Debug, Default)]
+pub struct PaymentScreening {
+    pub id: u64,
+    pub payment_ref: String,
+    pub payment_id: Option<Vec<u8>>,
+    pub user_id: Option<u64>,
+    pub payment_method: PaymentMethod,
+    pub mode: ScreeningMode,
+    pub provider: String,
+    pub result: Option<String>,
+    pub held: bool,
+    pub sources: Option<String>,
+    pub address: Option<EncryptedString>,
+    pub amount_msat: Option<u64>,
+    pub created: DateTime<Utc>,
+    pub released_at: Option<DateTime<Utc>>,
+}
+
+impl PaymentScreening {
+    pub fn is_held(&self) -> bool {
+        self.held && self.released_at.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SanctionsMatchFilter {
+    pub subject: Option<SanctionsSubject>,
+    pub status: Option<SanctionsMatchStatus>,
+    pub open: Option<bool>,
+    pub user_id: Option<u64>,
+    pub payment_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PaymentScreeningFilter {
+    pub payment_id: Option<Vec<u8>>,
+    pub user_id: Option<u64>,
+    pub held: Option<bool>,
 }
 
 /// How an outbound payout reaches its recipient. Stored as a small integer; new
@@ -2762,6 +2913,22 @@ pub enum PaymentMethod {
     Gateway,
 }
 
+impl PaymentMethod {
+    pub const ALL: [PaymentMethod; 7] = [
+        PaymentMethod::Lightning,
+        PaymentMethod::Revolut,
+        PaymentMethod::Paypal,
+        PaymentMethod::Stripe,
+        PaymentMethod::OnChain,
+        PaymentMethod::FixedFloat,
+        PaymentMethod::Gateway,
+    ];
+
+    pub fn api_name(&self) -> String {
+        self.to_string().to_lowercase()
+    }
+}
+
 #[derive(Type, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u16)]
 pub enum PaymentType {
@@ -3128,6 +3295,7 @@ pub enum AdminResource {
     Abuse = 35,
     VmAddonPrice = 36,
     IpOrder = 37,
+    Sanctions = 38,
 }
 
 /// Actions that can be performed on administrative resources
@@ -3185,6 +3353,7 @@ impl Display for AdminResource {
             AdminResource::Abuse => write!(f, "abuse"),
             AdminResource::VmAddonPrice => write!(f, "vm_addon_price"),
             AdminResource::IpOrder => write!(f, "ip_order"),
+            AdminResource::Sanctions => write!(f, "sanctions"),
         }
     }
 }
@@ -3234,6 +3403,7 @@ impl FromStr for AdminResource {
             "abuse" => Ok(AdminResource::Abuse),
             "vm_addon_price" | "vm_addon_prices" => Ok(AdminResource::VmAddonPrice),
             "ip_order" | "ip_orders" => Ok(AdminResource::IpOrder),
+            "sanctions" => Ok(AdminResource::Sanctions),
             _ => Err(anyhow!("unknown admin resource: {}", s)),
         }
     }
@@ -3282,6 +3452,7 @@ impl TryFrom<u16> for AdminResource {
             35 => Ok(AdminResource::Abuse),
             36 => Ok(AdminResource::VmAddonPrice),
             37 => Ok(AdminResource::IpOrder),
+            38 => Ok(AdminResource::Sanctions),
             _ => Err(anyhow!("unknown admin resource value: {}", value)),
         }
     }
@@ -3329,6 +3500,7 @@ impl AdminResource {
             AdminResource::Abuse,
             AdminResource::VmAddonPrice,
             AdminResource::IpOrder,
+            AdminResource::Sanctions,
         ]
     }
 }
@@ -3391,6 +3563,14 @@ impl AdminAction {
 // ============================================================================
 // Subscription Billing System - Recurring services (LIR, ASN, etc.)
 // ============================================================================
+
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PaymentStatus {
+    #[default]
+    Pending = 0,
+    Collecting = 1,
+}
 
 /// Subscription payment type (Purchase or Renewal)
 #[derive(Type, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -3706,6 +3886,8 @@ pub struct SubscriptionPayment {
     /// [`RenewalSource`].
     #[sqlx(default)]
     pub renewal_source: Option<RenewalSource>,
+    #[sqlx(default)]
+    pub status: PaymentStatus,
 }
 
 /// One subscription due to renew, with everything needed to say whether it
@@ -3920,6 +4102,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
         assert_eq!(
@@ -4628,6 +4811,25 @@ mod tests {
         }
         assert_eq!(PaymentMethod::OnChain.to_string(), "OnChain");
         assert!(PaymentMethod::from_str("bogus").is_err());
+    }
+
+    #[test]
+    fn test_payment_method_all_lists_every_variant_with_a_parsable_name() {
+        fn slot(m: PaymentMethod) -> usize {
+            match m {
+                PaymentMethod::Lightning => 0,
+                PaymentMethod::Revolut => 1,
+                PaymentMethod::Paypal => 2,
+                PaymentMethod::Stripe => 3,
+                PaymentMethod::OnChain => 4,
+                PaymentMethod::FixedFloat => 5,
+                PaymentMethod::Gateway => 6,
+            }
+        }
+        for (i, m) in PaymentMethod::ALL.iter().enumerate() {
+            assert_eq!(slot(*m), i);
+            assert_eq!(PaymentMethod::from_str(&m.api_name()).unwrap(), *m);
+        }
     }
 
     #[test]
@@ -6292,6 +6494,7 @@ pub struct VmMigration {
     pub source_was_running: bool,
     pub flipped: bool,
     pub bytes_copied: u64,
+    pub bytes_sent: Option<u64>,
     pub checksum: Option<String>,
     pub error: Option<String>,
     pub initiated_by: Option<u64>,

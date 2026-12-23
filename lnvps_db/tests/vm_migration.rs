@@ -67,3 +67,25 @@ async fn one_active_migration_per_vm_and_round_trip() {
     db.insert_vm_migration(&m).await.unwrap();
     assert_eq!(db.list_vm_migrations(7).await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn a_row_written_before_bytes_sent_reads_back_as_none_not_zero() {
+    let Some(db) = db().await else { return };
+    db.execute(
+        "INSERT INTO vm_migration (vm_id, source_host_id, source_disk_id, target_host_id, \
+         target_disk_id, state, phase, options, bytes_copied) VALUES (8, 1, 1, 2, 3, 1, 'x', '{}', 5)",
+    )
+    .await
+    .unwrap();
+    let rows = db.list_vm_migrations(8).await.unwrap();
+    assert_eq!(rows[0].bytes_copied, 5);
+    assert_eq!(rows[0].bytes_sent, None);
+
+    let mut row = rows[0].clone();
+    row.bytes_sent = Some(0);
+    db.update_vm_migration(&row).await.unwrap();
+    assert_eq!(
+        db.list_vm_migrations(8).await.unwrap()[0].bytes_sent,
+        Some(0)
+    );
+}

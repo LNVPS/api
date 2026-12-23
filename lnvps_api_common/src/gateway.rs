@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use payment_gateway_client::{CreateAttempt, CreatePayment, Gateway, RefundInput, verify_webhook};
+use payment_gateway_client::{
+    CreateAttempt, CreatePayment, Gateway, LineItemInput, RefundInput, verify_webhook,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -116,6 +118,44 @@ pub struct GatewayImportMethod {
     pub external_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayCardProvider {
+    Revolut,
+    Stripe,
+}
+
+impl GatewayCardProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GatewayCardProvider::Revolut => "revolut",
+            GatewayCardProvider::Stripe => "stripe",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayCardRequest {
+    pub payment_id: Vec<u8>,
+    pub provider: GatewayCardProvider,
+    pub amount: u64,
+    pub currency: String,
+    pub tax: u64,
+    pub description: String,
+    pub expires_in_secs: u32,
+    pub customer_ref: String,
+    pub customer_email: Option<String>,
+    pub save_card: bool,
+    pub success_url: Option<String>,
+    pub cancel_url: Option<String>,
+    pub metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayCardAttempt {
+    pub external_id: String,
+    pub external_data: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GatewayEvent {
     pub event_id: String,
@@ -125,7 +165,21 @@ pub struct GatewayEvent {
     pub refund_id: Option<u64>,
     pub amount: Option<u64>,
     pub reason: Option<String>,
+    pub deposit: Option<String>,
 }
+
+#[derive(Debug)]
+pub struct ChargeRejected(pub String);
+
+impl std::fmt::Display for ChargeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "charge rejected: {}", self.0)
+    }
+}
+
+impl std::error::Error for ChargeRejected {}
+
+pub const GATEWAY_DEPOSIT_KEY: &str = "gateway_deposit";
 
 #[async_trait]
 pub trait PaymentGateway: Send + Sync {
@@ -150,6 +204,10 @@ pub trait PaymentGateway: Send + Sync {
         bail!("refunds are not supported by this gateway")
     }
 
+    async fn create_card_attempt(&self, _req: GatewayCardRequest) -> Result<GatewayCardAttempt> {
+        bail!("card payments are not supported by this gateway")
+    }
+
     async fn charge_saved_method(&self, _req: GatewaySavedCharge) -> Result<GatewayCharge> {
         bail!("saved methods are not supported by this gateway")
     }
@@ -165,6 +223,8 @@ pub trait PaymentGateway: Send + Sync {
 
 pub struct GatewayClient {
     client: Gateway,
+    base_url: String,
+    api_key: String,
 }
 
 impl GatewayClient {
@@ -175,7 +235,24 @@ impl GatewayClient {
     pub fn from_parts(url: &str, api_key: &str) -> Self {
         Self {
             client: Gateway::new(url, api_key),
+            base_url: url.trim_end_matches('/').to_string(),
+            api_key: api_key.to_string(),
         }
+    }
+
+    pub async fn customer_receipts_enabled(&self) -> Result<bool> {
+        let project: serde_json::Value = reqwest::Client::new()
+            .get(format!("{}/v1/project", self.base_url))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(project
+            .get("customer_receipts")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true))
     }
 
     pub async fn check(&self) -> Result<usize> {
@@ -272,6 +349,48 @@ impl PaymentGateway for GatewayClient {
         Ok(())
     }
 
+    async fn create_card_attempt(&self, req: GatewayCardRequest) -> Result<GatewayCardAttempt> {
+        let reference = hex::encode(&req.payment_id);
+        let tax = req.tax.min(req.amount);
+        let mut input = CreatePayment::new(0, &req.currency).reference(&reference);
+        input.line_items = Some(vec![LineItemInput {
+            tax_amount: Some(tax),
+            ..LineItemInput::new(&req.description, req.amount - tax)
+        }]);
+        input.expires_in = Some(req.expires_in_secs as i64);
+        input.description = Some(req.description.clone());
+        input.customer_ref = Some(req.customer_ref.clone());
+        input.customer_email = req.customer_email.clone().filter(|_| req.save_card);
+        input.metadata = Some(req.metadata.clone());
+        input.methods = Some(vec![req.provider.as_str().to_string()]);
+        input.success_url = req.success_url.clone();
+        input.cancel_url = req.cancel_url.clone();
+        let payment = self
+            .client
+            .create_payment_with_key(&input, &reference)
+            .await
+            .context("gateway create_payment failed")?;
+        let mut attempt = CreateAttempt::new(req.provider.as_str());
+        attempt.save_method = req.save_card;
+        let payment = self
+            .client
+            .create_attempt(&payment.id, &attempt)
+            .await
+            .context("gateway create_attempt failed")?;
+        let details = payment
+            .attempts
+            .iter()
+            .find(|a| a.method == req.provider.as_str())
+            .map(|a| a.details.clone())
+            .unwrap_or_default();
+        let external_data = card_external_data(req.provider, &details)
+            .with_context(|| format!("gateway payment {} has no card details", payment.id))?;
+        Ok(GatewayCardAttempt {
+            external_id: format!("{GATEWAY_EXTERNAL_ID_PREFIX}{}", payment.id),
+            external_data,
+        })
+    }
+
     async fn charge_saved_method(&self, req: GatewaySavedCharge) -> Result<GatewayCharge> {
         let reference = hex::encode(&req.payment_id);
         let mut input = CreatePayment::new(req.amount, &req.currency).reference(&reference);
@@ -283,7 +402,14 @@ impl PaymentGateway for GatewayClient {
             .client
             .charge_saved_method_with_key(req.gateway_method_id, &input, &reference)
             .await
-            .context("gateway charge_saved_method failed")?;
+            .map_err(|e| match e {
+                payment_gateway_client::Error::Api {
+                    status, message, ..
+                } if (400..500).contains(&status) && status != 409 && status != 429 => {
+                    anyhow::Error::from(ChargeRejected(message))
+                }
+                e => anyhow::Error::from(e).context("gateway charge_saved_method failed"),
+            })?;
         Ok(GatewayCharge {
             external_id: format!("{GATEWAY_EXTERNAL_ID_PREFIX}{}", payment.id),
             paid: payment.status == "paid",
@@ -380,14 +506,42 @@ impl PaymentGateway for GatewayClient {
     }
 }
 
+pub fn card_external_data(
+    provider: GatewayCardProvider,
+    details: &serde_json::Value,
+) -> Option<String> {
+    let text = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(match provider {
+        GatewayCardProvider::Revolut => {
+            let token = text(details.pointer("/widget/token"))?;
+            serde_json::json!({ "token": token }).to_string()
+        }
+        GatewayCardProvider::Stripe => {
+            let session_id = text(details.get("session_id"))?;
+            serde_json::json!({ "session_id": session_id }).to_string()
+        }
+    })
+}
+
 pub fn is_gateway_payment(external_id: Option<&str>) -> bool {
     external_id.is_some_and(|e| e.starts_with(GATEWAY_EXTERNAL_ID_PREFIX))
 }
 
-pub fn deposit_outpoint(external_id: &Option<String>) -> Option<String> {
-    external_id
-        .clone()
-        .filter(|e| !is_gateway_payment(Some(e.as_str())))
+pub fn deposit_outpoint(
+    external_id: &Option<String>,
+    metadata: Option<&serde_json::Value>,
+) -> Option<String> {
+    match external_id {
+        Some(e) if is_gateway_payment(Some(e.as_str())) => metadata
+            .and_then(|m| m.get(GATEWAY_DEPOSIT_KEY))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        other => other.clone(),
+    }
 }
 
 pub fn parse_gateway_event(
@@ -410,7 +564,7 @@ pub fn parse_gateway_event_with(
     tolerance_seconds: i64,
 ) -> Result<GatewayEvent> {
     let value = verify_webhook(body, signature, secret, tolerance_seconds)
-    .map_err(|e| anyhow::anyhow!("invalid gateway webhook: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("invalid gateway webhook: {e}"))?;
     let text =
         |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let payment = value.pointer("/data/payment");
@@ -430,6 +584,11 @@ pub fn parse_gateway_event_with(
             .and_then(|d| d.get("reason"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        deposit: (value.get("type").and_then(|t| t.as_str()) == Some("attempt.received"))
+            .then(|| detail.and_then(|d| d.get("reference")))
+            .flatten()
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
     })
 }
 
@@ -447,6 +606,8 @@ pub struct FakeGateway {
     pub refunds: Mutex<Vec<(String, Option<u64>, Option<String>)>>,
     pub fail_refunds: Mutex<bool>,
     pub charge_leaves_pending: Mutex<bool>,
+    pub crash_after_charge: Mutex<bool>,
+    pub cards: Mutex<Vec<GatewayCardRequest>>,
     ids: Mutex<HashMap<Vec<u8>, String>>,
 }
 
@@ -490,9 +651,37 @@ impl PaymentGateway for FakeGateway {
         Ok(())
     }
 
+    async fn create_card_attempt(&self, req: GatewayCardRequest) -> Result<GatewayCardAttempt> {
+        if *self.fail.lock().unwrap() {
+            bail!("gateway unavailable");
+        }
+        let hexid = hex::encode(&req.payment_id[..4.min(req.payment_id.len())]);
+        let details = match req.provider {
+            GatewayCardProvider::Revolut => serde_json::json!({
+                "checkout_url": format!("https://gw.example/pay/{hexid}"),
+                "widget": {"provider": "revolut", "token": format!("fake-token-{hexid}"), "mode": "sandbox", "email": req.customer_email},
+            }),
+            GatewayCardProvider::Stripe => serde_json::json!({
+                "checkout_url": format!("https://gw.example/pay/{hexid}"),
+                "session_id": format!("cs_fake_{hexid}"),
+            }),
+        };
+        let external_data = card_external_data(req.provider, &details)
+            .context("fake gateway card details are incomplete")?;
+        self.ids
+            .lock()
+            .unwrap()
+            .insert(req.payment_id.clone(), format!("gw{hexid}"));
+        self.cards.lock().unwrap().push(req);
+        Ok(GatewayCardAttempt {
+            external_id: format!("{GATEWAY_EXTERNAL_ID_PREFIX}gw{hexid}"),
+            external_data,
+        })
+    }
+
     async fn charge_saved_method(&self, req: GatewaySavedCharge) -> Result<GatewayCharge> {
         if *self.fail_charges.lock().unwrap() {
-            bail!("card declined");
+            return Err(ChargeRejected("card declined".to_string()).into());
         }
         let gateway_id = format!(
             "gw{}",
@@ -503,6 +692,9 @@ impl PaymentGateway for FakeGateway {
             .unwrap()
             .insert(req.payment_id.clone(), gateway_id.clone());
         self.charges.lock().unwrap().push(req);
+        if *self.crash_after_charge.lock().unwrap() {
+            bail!("connection lost after the charge was accepted");
+        }
         Ok(GatewayCharge {
             external_id: format!("{GATEWAY_EXTERNAL_ID_PREFIX}{gateway_id}"),
             paid: !*self.charge_leaves_pending.lock().unwrap(),
@@ -632,6 +824,61 @@ mod tests {
         assert!(is_gateway_payment(Some("pgw:abc")));
         assert!(!is_gateway_payment(Some("abc")));
         assert!(!is_gateway_payment(None));
+    }
+
+    #[tokio::test]
+    async fn receipts_check_reads_the_project_switch() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (on, expected) in [(false, false), (true, true)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/project"))
+                .and(header("authorization", "Bearer k"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"id": 1, "name": "lnvps", "customer_receipts": on}),
+                ))
+                .mount(&server)
+                .await;
+            let client = GatewayClient::from_parts(&server.uri(), "k");
+            assert_eq!(client.customer_receipts_enabled().await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_card_attempt_sends_no_customer_email() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/payments"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let client = GatewayClient::from_parts(&server.uri(), "k");
+        let _ = client
+            .create_card_attempt(GatewayCardRequest {
+                payment_id: vec![1; 32],
+                provider: GatewayCardProvider::Stripe,
+                amount: 100,
+                currency: "EUR".into(),
+                tax: 0,
+                description: "d".into(),
+                expires_in_secs: 600,
+                customer_ref: "7".into(),
+                customer_email: Some("a@b.c".into()),
+                save_card: false,
+                success_url: None,
+                cancel_url: None,
+                metadata: serde_json::json!({}),
+            })
+            .await;
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for r in requests {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert!(body.get("customer_email").map_or(true, |v| v.is_null()));
+        }
     }
 
     #[tokio::test]

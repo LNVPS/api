@@ -240,6 +240,7 @@ fn provisioner(marketplace: MarketplaceLibvirtConfig) -> ProvisionerConfig {
             shutdown_timeout_secs: None,
         }),
         marketplace: Some(marketplace),
+        autostart: Default::default(),
     }
 }
 

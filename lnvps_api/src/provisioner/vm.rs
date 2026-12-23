@@ -1,6 +1,6 @@
 use crate::host::{
-    FullVmInfo, VmHostClient, VmResources, VmSnapshot, check_new_snapshot, check_restorable,
-    clear_snapshots, get_host_client, validate_snapshot_name,
+    FullVmInfo, UserDataUnsupported, VmHostClient, VmResources, VmSnapshot, check_new_snapshot,
+    check_restorable, clear_snapshots, get_host_client, validate_snapshot_name,
 };
 use crate::provisioner::VmNetworkProvisioner;
 use crate::router::{ArpEntry, Router, get_router};
@@ -18,9 +18,10 @@ use lnvps_api_common::{
 };
 use lnvps_api_common::{ExchangeRateService, SnapshotAction, VmHistoryLogger, op_fatal};
 use lnvps_db::{
-    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, PaymentMethod,
-    PaymentType, Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType,
-    Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType, VmIpAssignment, VmTemplate,
+    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, OsDistribution,
+    PaymentMethod, PaymentType, Subscription, SubscriptionLineItem, SubscriptionPayment,
+    SubscriptionPaymentType, Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType,
+    VmIpAssignment, VmOsImage, VmTemplate,
 };
 
 /// Ensure an OS image's CPU architecture is compatible with the target
@@ -57,6 +58,39 @@ use std::time::Duration;
 /// generated during spawn; on rollback the VM is reset back to this so we never
 /// leave a VM with a MAC but no IP.
 pub(crate) const UNASSIGNED_MAC: &str = "ff:ff:ff:ff:ff:ff";
+
+pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) -> Result<()> {
+    if user_data.is_none() {
+        return Ok(());
+    }
+    let supported = match image.distribution {
+        OsDistribution::Ubuntu
+        | OsDistribution::Debian
+        | OsDistribution::CentOS
+        | OsDistribution::Fedora
+        | OsDistribution::OpenSUSE
+        | OsDistribution::ArchLinux
+        | OsDistribution::RedHatEnterprise
+        | OsDistribution::AlmaLinux
+        | OsDistribution::RockyLinux => true,
+        OsDistribution::Alpine => image
+            .url_filename()
+            .is_ok_and(|name| name.contains("-cloudinit-")),
+        OsDistribution::NixOS => {
+            image.flavour.eq_ignore_ascii_case("cloudinit")
+                || image.flavour.eq_ignore_ascii_case("encrypted")
+        }
+        OsDistribution::FreeBSD
+        | OsDistribution::OpenBSD
+        | OsDistribution::NetBSD
+        | OsDistribution::Gentoo
+        | OsDistribution::VoidLinux => false,
+    };
+    if !supported {
+        return Err(UserDataUnsupported::Image.into());
+    }
+    Ok(())
+}
 
 /// Main provisioner class for LNVPS (VMs)
 #[derive(Clone)]
@@ -197,6 +231,7 @@ impl VmProvisioner {
         user_data: Option<String>,
     ) -> Result<Vm> {
         let user = self.db.get_user(user_id).await?;
+        lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
         let template = self.db.get_vm_template(template_id).await?;
         let image = self.db.get_os_image(image_id).await?;
         let ssh_key = self.db.get_user_ssh_key(ssh_key_id).await?;
@@ -216,6 +251,7 @@ impl VmProvisioner {
             bail!("Cant create VM from disabled os image");
         }
         ensure_image_arch_compatible(image.cpu_arch, template.cpu_arch)?;
+        check_user_data_image(&image, user_data.as_deref())?;
 
         // TODO: cache capacity somewhere
         let cap = HostCapacityService::new(self.db.clone());
@@ -226,7 +262,7 @@ impl VmProvisioner {
         if user_data.is_some() {
             let client = self.host_client(&host.host).await?;
             if !client.supports_user_data().await? {
-                return Err(lnvps_api_common::host::UserDataUnsupported.into());
+                return Err(UserDataUnsupported::Host.into());
             }
         }
 
@@ -297,6 +333,7 @@ impl VmProvisioner {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let new_id = self.db.insert_vm(&new_vm).await?;
@@ -332,6 +369,7 @@ impl VmProvisioner {
         user_data: Option<String>,
     ) -> Result<Vm> {
         let user = self.db.get_user(user_id).await?;
+        lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
         let pricing = self.db.get_custom_pricing(template.pricing_id).await?;
         let image = self.db.get_os_image(image_id).await?;
         let ssh_key = self.db.get_user_ssh_key(ssh_key_id).await?;
@@ -351,6 +389,7 @@ impl VmProvisioner {
             bail!("Cant create VM from disabled os image");
         }
         ensure_image_arch_compatible(image.cpu_arch, template.cpu_arch)?;
+        check_user_data_image(&image, user_data.as_deref())?;
 
         apply_custom_pricing_limits(&mut template, &pricing);
 
@@ -366,7 +405,7 @@ impl VmProvisioner {
         if user_data.is_some() {
             let client = self.host_client(&host.host).await?;
             if !client.supports_user_data().await? {
-                return Err(lnvps_api_common::host::UserDataUnsupported.into());
+                return Err(UserDataUnsupported::Host.into());
             }
         }
 
@@ -441,6 +480,7 @@ impl VmProvisioner {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let new_id = self.db.insert_vm(&new_vm).await?;
@@ -639,6 +679,7 @@ impl VmProvisioner {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         // Insert with the explicit (mapped) id so lifecycle ops target the right host VM
@@ -711,7 +752,17 @@ impl VmProvisioner {
             )
             .step_with_rollback(
                 "host_spawn",
-                |ctx| Box::pin(async move { ctx.host_client.create_vm(&ctx.info).await }),
+                |ctx| {
+                    Box::pin(async move {
+                        ctx.info.vm.desired_running = true;
+                        ctx.host_client.create_vm(&ctx.info).await?;
+                        ctx.db
+                            .set_vm_desired_running(ctx.info.vm.id, true)
+                            .await
+                            .map_err(|e| lnvps_api_common::retry::OpError::Fatal(e.into()))?;
+                        Ok(())
+                    })
+                },
                 |ctx| Box::pin(async move { ctx.host_client.delete_vm(&ctx.info.vm).await }),
             )
             .step_with_rollback(
@@ -1105,6 +1156,8 @@ impl VmProvisioner {
 
         let client = get_host_client(&self.db, &host, &self.provisioner_config).await?;
         client.start_vm(&vm).await?;
+        lnvps_api_common::host::record_desired_running(&self.db, client.as_ref(), &vm, true)
+            .await?;
         Ok(())
     }
 
@@ -1115,6 +1168,8 @@ impl VmProvisioner {
 
         let client = get_host_client(&self.db, &host, &self.provisioner_config).await?;
         client.stop_vm(&vm).await?;
+        lnvps_api_common::host::record_desired_running(&self.db, client.as_ref(), &vm, false)
+            .await?;
         Ok(())
     }
 
@@ -1477,16 +1532,51 @@ impl SpawnVmContext {
 mod tests {
     use super::*;
 
-    use lnvps_api_common::VmRunningState;
-    use lnvps_db::VmOsImage;
-
     use crate::mocks::UserDataHost;
+    use lnvps_api_common::VmRunningState;
 
     #[tokio::test]
     async fn user_data_is_checked_before_order_writes_and_stored_for_both_orders() -> Result<()> {
         for custom in [false, true] {
-            for capability in [0, 1, 2] {
+            for (distribution, filename, capability, expected_error) in [
+                (OsDistribution::Ubuntu, "ubuntu.img", 1, None),
+                (
+                    OsDistribution::Ubuntu,
+                    "ubuntu.img",
+                    0,
+                    Some("cannot deliver"),
+                ),
+                (
+                    OsDistribution::Ubuntu,
+                    "ubuntu.img",
+                    2,
+                    Some("capability lookup failed"),
+                ),
+                (
+                    OsDistribution::FreeBSD,
+                    "freebsd.qcow2",
+                    2,
+                    Some("OS image"),
+                ),
+                (
+                    OsDistribution::Alpine,
+                    "alpine-3.24.4-x86_64-tiny-r0.qcow2",
+                    2,
+                    Some("OS image"),
+                ),
+                (OsDistribution::Alpine, "alpine.qcow2", 2, Some("OS image")),
+                (
+                    OsDistribution::Alpine,
+                    "alpine-3.24.4-x86_64-cloudinit-r0.qcow2",
+                    1,
+                    None,
+                ),
+            ] {
                 let db = Arc::new(MockDb::default());
+                let mut image = db.get_os_image(1).await?;
+                image.distribution = distribution;
+                image.url = format!("https://example.com/{filename}");
+                db.os_images.lock().await.insert(image.id, image);
                 let (user, key) = add_user(&db).await?;
                 let prov = make_provisioner(db.clone())
                     .with_host_clients(move |_| Arc::new(UserDataHost::new(capability)));
@@ -1518,35 +1608,27 @@ mod tests {
                     prov.provision_on_host(user.id, 1, 1, key.id, None, None, Some(script.into()))
                         .await
                 };
-                if capability == 1 {
+                if let Some(expected_error) = expected_error {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains(expected_error), "{error}");
+                    if error.is::<UserDataUnsupported>() {
+                        assert_eq!(
+                            lnvps_api_common::ApiError::from(error).code,
+                            axum::http::StatusCode::BAD_REQUEST
+                        );
+                    } else {
+                        assert_eq!(expected_error, "capability lookup failed");
+                    }
+                    assert_eq!(db.vms.lock().await.len(), before_vms);
+                    assert_eq!(db.subscriptions.lock().await.len(), before_subs);
+                    assert_eq!(db.subscription_payments.lock().await.len(), before_payments);
+                } else {
                     let vm = result?;
                     assert_eq!(vm.user_data.as_ref().unwrap().as_str(), script);
                     assert_eq!(
                         db.get_vm(vm.id).await?.user_data.as_ref().unwrap().as_str(),
                         script
                     );
-                } else {
-                    let error = result.unwrap_err();
-                    let message = error.to_string();
-                    if capability == 0 {
-                        let api_error = lnvps_api_common::ApiError::from(error);
-                        assert_eq!(api_error.code, axum::http::StatusCode::BAD_REQUEST);
-                        assert_eq!(
-                            api_error.error,
-                            "This region's host cannot deliver user_data"
-                        );
-                    }
-                    assert!(
-                        message.contains(if capability == 0 {
-                            "cannot deliver user_data"
-                        } else {
-                            "capability lookup failed"
-                        }),
-                        "{message}"
-                    );
-                    assert_eq!(db.vms.lock().await.len(), before_vms);
-                    assert_eq!(db.subscriptions.lock().await.len(), before_subs);
-                    assert_eq!(db.subscription_payments.lock().await.len(), before_payments);
                 }
             }
         }

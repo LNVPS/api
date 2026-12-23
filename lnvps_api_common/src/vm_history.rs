@@ -76,9 +76,16 @@ impl VmHistoryLogger {
     async fn store(&self, history: &VmHistory) -> Result<u64> {
         let id = self.db.insert_vm_history(history).await?;
         let entry = lnvps_db::NewAuditEntry::new(
-            if history.initiated_by_user.is_some() { "user" } else { "system" },
+            if history.initiated_by_user.is_some() {
+                "user"
+            } else {
+                "system"
+            },
             history.initiated_by_user,
-            &format!("vm.history.{}", history.action_type.to_string().to_lowercase()),
+            &format!(
+                "vm.history.{}",
+                history.action_type.to_string().to_lowercase()
+            ),
         )
         .target("vm", history.vm_id);
         if let Err(e) = crate::record_audit(self.db.as_ref(), entry).await {
@@ -998,6 +1005,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let ip_assigned = logger
@@ -1158,6 +1166,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
         logger.log_vm_created(&vm, Some(1), None).await.unwrap();
         let history = logger.db.list_vm_history(42).await.unwrap();
@@ -1428,6 +1437,7 @@ mod tests {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
         let mut new_vm = old_vm.clone();
         new_vm.image_id = 2;

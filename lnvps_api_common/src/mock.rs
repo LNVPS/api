@@ -18,8 +18,8 @@ use lnvps_db::{
     Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentWithCompany,
     Tunnel, TunnelPool, TunnelRoute, User, UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind,
     VmAddonPrice, VmCostPlan, VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate,
-    VmFirewallPolicy, VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmHostKind, VmIpAssignment,
-    VmIpWait, VmMigration, VmMigrationState, VmOsImage, VmTemplate, VmTrafficDaily,
+    VmExtraAllowedIp, VmFirewallPolicy, VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmHostKind,
+    VmIpAssignment, VmIpWait, VmMigration, VmMigrationState, VmOsImage, VmTemplate, VmTrafficDaily,
     VmTrafficSample, VmTrafficTotal, VpnDevice, VpnPeerTemplate, VpnService, VpnSubscription,
     WebauthnCredential,
 };
@@ -47,6 +47,8 @@ fn paginate<T>(all: Vec<T>, limit: u64, offset: u64) -> (Vec<T>, u64) {
 
 pub const MOCK_SUPER_ADMIN_USER: u64 = 999;
 pub const MOCK_SUPER_ADMIN_ROLE: u64 = 999;
+pub const MOCK_ADMIN_ROLE: u64 = 1000;
+pub const MOCK_READ_ONLY_ROLE: u64 = 1001;
 
 #[derive(Debug, Clone)]
 pub struct MockDb {
@@ -128,6 +130,10 @@ pub struct MockDb {
     pub router_bgp_sessions: Arc<Mutex<HashMap<u64, RouterBgpSession>>>,
     pub router_bgp_routes: Arc<Mutex<HashMap<u64, RouterBgpRoute>>>,
     pub firewall_rules: Arc<Mutex<HashMap<u64, VmFirewallRule>>>,
+    pub extra_allowed_ips: Arc<Mutex<Vec<VmExtraAllowedIp>>>,
+    pub sanctions_lists: Arc<Mutex<Vec<lnvps_db::SanctionsList>>>,
+    pub sanctions_matches: Arc<Mutex<Vec<lnvps_db::SanctionsMatch>>>,
+    pub payment_screenings: Arc<Mutex<Vec<lnvps_db::PaymentScreening>>>,
     /// Daily traffic rows keyed by `(vm_id, day)` — the same composite primary
     /// key the table has.
     pub vm_traffic_daily: Arc<Mutex<HashMap<(u64, NaiveDate), VmTrafficDaily>>>,
@@ -387,6 +393,7 @@ impl MockDb {
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         }
     }
 }
@@ -648,6 +655,10 @@ impl Default for MockDb {
             router_bgp_sessions: Arc::new(Default::default()),
             router_bgp_routes: Arc::new(Default::default()),
             firewall_rules: Arc::new(Default::default()),
+            extra_allowed_ips: Arc::new(Default::default()),
+            sanctions_lists: Arc::new(Default::default()),
+            sanctions_matches: Arc::new(Default::default()),
+            payment_screenings: Arc::new(Default::default()),
             webauthn_credentials: Arc::new(Default::default()),
             api_tokens: Arc::new(Default::default()),
             apps: Arc::new(Default::default()),
@@ -1258,6 +1269,245 @@ impl LNVpsDbBase for MockDb {
             start >= now - chrono::Duration::days(days)
         });
         Ok((before - rows.len()) as u64)
+    }
+
+    async fn insert_sanctions_list(&self, list: &lnvps_db::SanctionsList) -> DbResult<u64> {
+        let mut rows = self.sanctions_lists.lock().await;
+        let id = rows.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        rows.push(lnvps_db::SanctionsList { id, ..list.clone() });
+        Ok(id)
+    }
+
+    async fn get_sanctions_list(&self, id: u64) -> DbResult<lnvps_db::SanctionsList> {
+        self.sanctions_lists
+            .lock()
+            .await
+            .iter()
+            .find(|l| l.id == id)
+            .cloned()
+            .ok_or_else(|| DbError::Other(anyhow!("no sanctions list")))
+    }
+
+    async fn list_sanctions_lists(&self) -> DbResult<Vec<lnvps_db::SanctionsListInfo>> {
+        let rows = self.sanctions_lists.lock().await;
+        let mut latest: HashMap<String, &lnvps_db::SanctionsList> = HashMap::new();
+        for l in rows.iter() {
+            if latest.get(&l.source).is_none_or(|c| c.id < l.id) {
+                latest.insert(l.source.clone(), l);
+            }
+        }
+        let mut out: Vec<_> = latest
+            .into_values()
+            .map(|l| lnvps_db::SanctionsListInfo {
+                id: l.id,
+                source: l.source.clone(),
+                version: l.version.clone(),
+                sha256: l.sha256.clone(),
+                entry_count: l.entry_count,
+                fetched: l.fetched,
+                checked: l.checked,
+            })
+            .collect();
+        out.sort_by(|a, b| a.source.cmp(&b.source));
+        Ok(out)
+    }
+
+    async fn touch_sanctions_list(&self, id: u64) -> DbResult<()> {
+        if let Some(l) = self
+            .sanctions_lists
+            .lock()
+            .await
+            .iter_mut()
+            .find(|l| l.id == id)
+        {
+            l.checked = Utc::now();
+        }
+        Ok(())
+    }
+
+    async fn prune_sanctions_lists(&self, source: &str, keep: u64) -> DbResult<u64> {
+        let mut rows = self.sanctions_lists.lock().await;
+        let mut ids: Vec<u64> = rows
+            .iter()
+            .filter(|l| l.source == source)
+            .map(|l| l.id)
+            .collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        let drop: HashSet<u64> = ids.into_iter().skip(keep as usize).collect();
+        let before = rows.len();
+        rows.retain(|l| !drop.contains(&l.id));
+        Ok((before - rows.len()) as u64)
+    }
+
+    async fn insert_sanctions_match(&self, m: &lnvps_db::SanctionsMatch) -> DbResult<Option<u64>> {
+        let mut rows = self.sanctions_matches.lock().await;
+        if rows.iter().any(|r| {
+            r.subject_hash == m.subject_hash
+                && r.list_source == m.list_source
+                && r.entry_id == m.entry_id
+        }) {
+            return Ok(None);
+        }
+        let id = rows.len() as u64 + 1;
+        rows.push(lnvps_db::SanctionsMatch {
+            id,
+            created: Utc::now(),
+            resolved_by: None,
+            resolved_at: None,
+            resolution_reason: None,
+            ..m.clone()
+        });
+        Ok(Some(id))
+    }
+
+    async fn get_sanctions_match(&self, id: u64) -> DbResult<lnvps_db::SanctionsMatch> {
+        self.sanctions_matches
+            .lock()
+            .await
+            .iter()
+            .find(|m| m.id == id)
+            .cloned()
+            .ok_or_else(|| DbError::Other(anyhow!("no sanctions match")))
+    }
+
+    async fn list_sanctions_matches(
+        &self,
+        filter: &lnvps_db::SanctionsMatchFilter,
+        limit: u64,
+        offset: u64,
+    ) -> DbResult<(Vec<lnvps_db::SanctionsMatch>, u64)> {
+        let rows = self.sanctions_matches.lock().await;
+        let mut matched: Vec<_> = rows
+            .iter()
+            .filter(|m| filter.subject.is_none_or(|s| m.subject == s))
+            .filter(|m| filter.status.is_none_or(|s| m.status == s))
+            .filter(|m| filter.open.is_none_or(|o| m.status.is_open() == o))
+            .filter(|m| filter.user_id.is_none_or(|u| m.user_id == Some(u)))
+            .filter(|m| {
+                filter
+                    .payment_ref
+                    .as_ref()
+                    .is_none_or(|p| m.payment_ref.as_ref() == Some(p))
+            })
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| b.id.cmp(&a.id));
+        let total = matched.len() as u64;
+        Ok((
+            matched
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect(),
+            total,
+        ))
+    }
+
+    async fn resolve_sanctions_match(
+        &self,
+        id: u64,
+        status: lnvps_db::SanctionsMatchStatus,
+        admin_id: u64,
+        reason: &str,
+    ) -> DbResult<bool> {
+        let mut rows = self.sanctions_matches.lock().await;
+        let Some(m) = rows.iter_mut().find(|m| m.id == id && m.status.is_open()) else {
+            return Ok(false);
+        };
+        m.status = status;
+        m.resolved_by = Some(admin_id);
+        m.resolved_at = Some(Utc::now());
+        m.resolution_reason = Some(reason.to_string());
+        Ok(true)
+    }
+
+    async fn insert_payment_screening(&self, s: &lnvps_db::PaymentScreening) -> DbResult<bool> {
+        let mut rows = self.payment_screenings.lock().await;
+        if rows.iter().any(|r| r.payment_ref == s.payment_ref) {
+            return Ok(false);
+        }
+        let id = rows.len() as u64 + 1;
+        rows.push(lnvps_db::PaymentScreening {
+            id,
+            created: Utc::now(),
+            released_at: None,
+            ..s.clone()
+        });
+        Ok(true)
+    }
+
+    async fn get_payment_screening(
+        &self,
+        payment_ref: &str,
+    ) -> DbResult<Option<lnvps_db::PaymentScreening>> {
+        Ok(self
+            .payment_screenings
+            .lock()
+            .await
+            .iter()
+            .find(|s| s.payment_ref == payment_ref)
+            .cloned())
+    }
+
+    async fn update_payment_screening(&self, s: &lnvps_db::PaymentScreening) -> DbResult<()> {
+        if let Some(row) = self
+            .payment_screenings
+            .lock()
+            .await
+            .iter_mut()
+            .find(|r| r.payment_ref == s.payment_ref)
+        {
+            *row = lnvps_db::PaymentScreening {
+                id: row.id,
+                created: row.created,
+                released_at: row.released_at,
+                ..s.clone()
+            };
+        }
+        Ok(())
+    }
+
+    async fn list_payment_screenings(
+        &self,
+        filter: &lnvps_db::PaymentScreeningFilter,
+        limit: u64,
+        offset: u64,
+    ) -> DbResult<(Vec<lnvps_db::PaymentScreening>, u64)> {
+        let rows = self.payment_screenings.lock().await;
+        let mut matched: Vec<_> = rows
+            .iter()
+            .filter(|s| {
+                filter
+                    .payment_id
+                    .as_ref()
+                    .is_none_or(|p| s.payment_id.as_ref() == Some(p))
+            })
+            .filter(|s| filter.user_id.is_none_or(|u| s.user_id == Some(u)))
+            .filter(|s| filter.held.is_none_or(|h| s.is_held() == h))
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| b.id.cmp(&a.id));
+        let total = matched.len() as u64;
+        Ok((
+            matched
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect(),
+            total,
+        ))
+    }
+
+    async fn release_payment_screening(&self, payment_ref: &str) -> DbResult<bool> {
+        let mut rows = self.payment_screenings.lock().await;
+        let Some(s) = rows
+            .iter_mut()
+            .find(|s| s.payment_ref == payment_ref && s.is_held())
+        else {
+            return Ok(false);
+        };
+        s.released_at = Some(Utc::now());
+        Ok(true)
     }
 
     async fn list_users(&self) -> DbResult<Vec<User>> {
@@ -2112,10 +2362,27 @@ impl LNVpsDbBase for MockDb {
         Ok(())
     }
 
+    async fn set_vm_desired_running(&self, vm_id: u64, desired: bool) -> DbResult<()> {
+        let mut vms = self.vms.lock().await;
+        if let Some(v) = vms.get_mut(&vm_id) {
+            v.desired_running = desired;
+        }
+        Ok(())
+    }
+
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm> {
         let vms = self.vms.lock().await;
         vms.values()
             .find(|v| v.subscription_line_item_id == line_item_id && !v.deleted)
+            .cloned()
+            .ok_or_else(|| anyhow!("VM not found for line item {}", line_item_id).into())
+    }
+
+    async fn get_vm_by_line_item_including_deleted(&self, line_item_id: u64) -> DbResult<Vm> {
+        let vms = self.vms.lock().await;
+        vms.values()
+            .filter(|v| v.subscription_line_item_id == line_item_id)
+            .min_by_key(|v| (v.deleted, std::cmp::Reverse(v.id)))
             .cloned()
             .ok_or_else(|| anyhow!("VM not found for line item {}", line_item_id).into())
     }
@@ -2299,6 +2566,44 @@ impl LNVpsDbBase for MockDb {
             if ip_assignment.id == assignment_id {
                 ip_assignment.deleted = true;
             }
+        }
+        Ok(())
+    }
+
+    async fn list_vm_extra_allowed_ips(&self, vm_id: u64) -> DbResult<Vec<VmExtraAllowedIp>> {
+        Ok(self
+            .extra_allowed_ips
+            .lock()
+            .await
+            .iter()
+            .filter(|e| e.vm_id == vm_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn insert_vm_extra_allowed_ip(&self, entry: &VmExtraAllowedIp) -> DbResult<u64> {
+        let mut rows = self.extra_allowed_ips.lock().await;
+        if rows
+            .iter()
+            .any(|e| e.vm_id == entry.vm_id && e.ip == entry.ip)
+        {
+            return Err(DbError::Other(anyhow!("Duplicate entry")));
+        }
+        let id = rows.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        rows.push(VmExtraAllowedIp {
+            id,
+            created: Utc::now(),
+            ..entry.clone()
+        });
+        Ok(id)
+    }
+
+    async fn delete_vm_extra_allowed_ip(&self, vm_id: u64, id: u64) -> DbResult<()> {
+        let mut rows = self.extra_allowed_ips.lock().await;
+        let before = rows.len();
+        rows.retain(|e| !(e.id == id && e.vm_id == vm_id));
+        if rows.len() == before {
+            return Err(DbError::row_not_found());
         }
         Ok(())
     }
@@ -2707,11 +3012,11 @@ impl LNVpsDbBase for MockDb {
 
     async fn get_vm_ip_assignment_by_ip(&self, ip: &str) -> DbResult<VmIpAssignment> {
         let assignments = self.ip_assignments.lock().await;
-        Ok(assignments
+        assignments
             .values()
-            .find(|a| a.ip == ip)
+            .find(|a| a.ip == ip && !a.deleted)
             .cloned()
-            .ok_or_else(|| anyhow!("IP assignment not found for {}", ip))?)
+            .ok_or_else(DbError::row_not_found)
     }
 
     async fn get_access_policy(&self, access_policy_id: u64) -> DbResult<AccessPolicy> {
@@ -3746,6 +4051,7 @@ impl LNVpsDbBase for MockDb {
             tax_evidence: payment.tax_evidence.clone(),
             tax_breakdown: payment.tax_breakdown.clone(),
             refunded_payment_id: payment.refunded_payment_id.clone(),
+
             company_id: 0,
             company_name: String::new(),
             company_base_currency: "EUR".to_string(),
@@ -3764,6 +4070,12 @@ impl LNVpsDbBase for MockDb {
     async fn insert_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()> {
         let mut payments = self.subscription_payments.lock().await;
         payments.push(payment.clone());
+        Ok(())
+    }
+
+    async fn delete_collecting_subscription_payment(&self, id: &Vec<u8>) -> DbResult<()> {
+        let mut payments = self.subscription_payments.lock().await;
+        payments.retain(|p| !(p.id == *id && p.is_collecting()));
         Ok(())
     }
 
@@ -3787,6 +4099,7 @@ impl LNVpsDbBase for MockDb {
             p.processing_fee = payment.processing_fee;
             p.time_value = payment.time_value;
             p.metadata = payment.metadata.clone();
+            p.status = payment.status;
             Ok(())
         } else {
             Err(anyhow!("Subscription payment not found").into())
@@ -8189,11 +8502,20 @@ impl lnvps_db::AdminDb for MockDb {
     }
 
     async fn get_user_roles(&self, user_id: u64) -> DbResult<Vec<u64>> {
-        Ok(if user_id == MOCK_SUPER_ADMIN_USER {
+        let mut roles = if user_id == MOCK_SUPER_ADMIN_USER {
             vec![MOCK_SUPER_ADMIN_ROLE]
         } else {
             vec![]
-        })
+        };
+        roles.extend(
+            self.role_assignments
+                .lock()
+                .await
+                .iter()
+                .filter(|(u, _)| *u == user_id)
+                .map(|(_, r)| *r),
+        );
+        Ok(roles)
     }
 
     async fn is_admin_user(&self, _user_id: u64) -> DbResult<bool> {
@@ -8225,10 +8547,11 @@ impl lnvps_db::AdminDb for MockDb {
     async fn get_role(&self, role_id: u64) -> DbResult<AdminRole> {
         Ok(AdminRole {
             id: role_id,
-            name: if role_id == MOCK_SUPER_ADMIN_ROLE {
-                "super_admin".to_string()
-            } else {
-                "operator".to_string()
+            name: match role_id {
+                MOCK_SUPER_ADMIN_ROLE => "super_admin".to_string(),
+                MOCK_ADMIN_ROLE => "admin".to_string(),
+                MOCK_READ_ONLY_ROLE => "read_only".to_string(),
+                _ => "operator".to_string(),
             },
             description: None,
             is_system_role: false,
@@ -8237,8 +8560,14 @@ impl lnvps_db::AdminDb for MockDb {
         })
     }
 
-    async fn get_role_by_name(&self, _name: &str) -> DbResult<AdminRole> {
-        todo!()
+    async fn get_role_by_name(&self, name: &str) -> DbResult<AdminRole> {
+        let id = match name {
+            "super_admin" => MOCK_SUPER_ADMIN_ROLE,
+            "admin" => MOCK_ADMIN_ROLE,
+            "read_only" => MOCK_READ_ONLY_ROLE,
+            _ => return Err(lnvps_db::DbError::Source("role not found".into())),
+        };
+        self.get_role(id).await
     }
 
     async fn list_roles(&self) -> DbResult<Vec<AdminRole>> {
@@ -8764,6 +9093,7 @@ impl lnvps_db::AdminDb for MockDb {
         end_date: chrono::DateTime<chrono::Utc>,
         company_id: u64,
         currency: Option<&str>,
+        payment_methods: &[lnvps_db::PaymentMethod],
     ) -> DbResult<Vec<SubscriptionPaymentWithCompany>> {
         let sub_payments = self.subscription_payments.lock().await;
         let vms = self.vms.lock().await;
@@ -8777,6 +9107,10 @@ impl lnvps_db::AdminDb for MockDb {
 
         for payment in sub_payments.iter() {
             if !payment.is_paid || payment.created < start_date || payment.created >= end_date {
+                continue;
+            }
+
+            if !payment_methods.is_empty() && !payment_methods.contains(&payment.payment_method) {
                 continue;
             }
 
@@ -8855,6 +9189,7 @@ impl lnvps_db::AdminDb for MockDb {
                     tax_evidence: payment.tax_evidence.clone(),
                     tax_breakdown: payment.tax_breakdown.clone(),
                     refunded_payment_id: payment.refunded_payment_id.clone(),
+
                     company_id: cid,
                     company_name: company.name.clone(),
                     company_base_currency: company.base_currency.clone(),
@@ -10194,6 +10529,8 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         }
     }
@@ -13126,6 +13463,8 @@ mod marketplace_tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
+
             renewal_source: None,
         };
         db.insert_subscription_payment(&payment).await.unwrap();

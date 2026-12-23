@@ -12,12 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Debug;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use hickory_resolver::TokioResolver;
-use hickory_resolver::proto::rr::RData;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams};
 use kube::{Client, Resource, ResourceExt};
 use log::{debug, error, info, warn};
@@ -52,7 +52,6 @@ use lnvps_api_common::k8s_names::{
     deployment_files_configmap, deployment_id_from_namespace,
     deployment_namespace as namespace_name, deployment_secret, deployment_volume,
 };
-use lnvps_api_common::{custom_domain_challenge_name, custom_domain_challenge_token};
 use lnvps_compose::{
     Compose, Expose, ROOT_ENTRYPOINT_CAPABILITIES, ResolvedFile, ResolvedInit,
     Service as ComposeService,
@@ -1096,14 +1095,108 @@ pub fn build_custom_domain_ingress(
     })
 }
 
-/// Whether `_lnvps-challenge.<domain>` carries this deployment's token.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IngressHosts(BTreeMap<String, BTreeSet<String>>);
+
+impl IngressHosts {
+    pub fn from_ingresses(items: impl IntoIterator<Item = Ingress>) -> Self {
+        let mut hosts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for ing in items {
+            let Some(namespace) = ing.metadata.namespace.clone() else {
+                continue;
+            };
+            let spec = ing.spec.unwrap_or_default();
+            let rule_hosts = spec.rules.into_iter().flatten().filter_map(|r| r.host);
+            let tls_hosts = spec
+                .tls
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.hosts)
+                .flatten();
+            for host in rule_hosts.chain(tls_hosts) {
+                hosts
+                    .entry(normalize_host(&host))
+                    .or_default()
+                    .insert(namespace.clone());
+            }
+        }
+        Self(hosts)
+    }
+
+    pub fn served_elsewhere(&self, host: &str, own: &str) -> Vec<String> {
+        self.0
+            .get(&normalize_host(host))
+            .map(|namespaces| {
+                namespaces
+                    .iter()
+                    .filter(|n| n.as_str() != own)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+async fn load_ingress_hosts(client: &Client) -> Option<IngressHosts> {
+    let api: Api<Ingress> = Api::all(client.clone());
+    match api.list(&ListParams::default()).await {
+        Ok(list) => Some(IngressHosts::from_ingresses(list.items)),
+        Err(e) => {
+            warn!("custom domain check: could not list ingresses: {e}");
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DomainHold {
+    WaitingForDns,
+    ServedElsewhere(Vec<String>),
+    ClusterUnreadable,
+}
+
+impl DomainHold {
+    fn message(&self, domain: &str, hostname: &str) -> String {
+        match self {
+            Self::WaitingForDns => format!("{domain} does not resolve to {hostname}"),
+            Self::ServedElsewhere(namespaces) => format!(
+                "{domain} is already served by an ingress in {}",
+                namespaces.join(", ")
+            ),
+            Self::ClusterUnreadable => {
+                format!("could not list ingresses to check whether {domain} is free")
+            }
+        }
+    }
+}
+
+fn domain_claimed_elsewhere(
+    deployment_id: u64,
+    domain: &str,
+    ingress_hosts: Option<&IngressHosts>,
+) -> Option<DomainHold> {
+    let hosts = ingress_hosts?;
+    let elsewhere = hosts.served_elsewhere(domain, &namespace_name(deployment_id));
+    (!elsewhere.is_empty()).then_some(DomainHold::ServedElsewhere(elsewhere))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DomainProbe {
+    Released,
+    Held(DomainHold),
+}
+
+/// Whether `domain` resolves to an address `hostname` also resolves to.
 ///
-/// Every deployment shares one load balancer, so a CNAME or A record toward us
-/// proves nothing about who owns the name. Only a TXT record carrying the token
-/// derived from the deployment id and the domain does. Any resolver failure
-/// reads as "not yet": holding a domain is recoverable on the next pass,
-/// serving one that is not ours is not.
-async fn challenge_published(deployment_id: u64, domain: &str) -> bool {
+/// Address overlap rather than a CNAME check: a customer may point an A record
+/// at us instead of a CNAME, and either way the question is whether traffic for
+/// the name arrives here. Any resolver failure reads as "not yet" — holding a
+/// domain is recoverable on the next pass, serving one that is not ours is not.
+async fn resolves_to_same_address(domain: &str, hostname: &str) -> bool {
     static RESOLVER: OnceLock<Option<TokioResolver>> = OnceLock::new();
     let resolver =
         RESOLVER.get_or_init(
@@ -1119,36 +1212,30 @@ async fn challenge_published(deployment_id: u64, domain: &str) -> bool {
         return false;
     };
 
-    let name = custom_domain_challenge_name(domain);
-    let records = lookup_txt(resolver, &name).await;
-    let matched = txt_proves_ownership(&records, deployment_id, domain);
+    let ours = lookup(resolver, hostname).await;
+    if ours.is_empty() {
+        warn!("custom domain probe: {hostname} resolves to nothing from here");
+        return false;
+    }
+    let theirs = lookup(resolver, domain).await;
+    let matched = shares_an_address(&ours, &theirs);
     if !matched {
-        debug!("custom domain probe: {name} TXT {records:?} lacks the token");
+        // Both sides logged: the usual cause of a domain that never releases is
+        // ours resolving to something the customer could never point at.
+        debug!("custom domain probe: {domain} {theirs:?} vs {hostname} {ours:?}");
     }
     matched
 }
 
-/// TXT strings for `name`, empty on any failure.
+/// Addresses for `name`, empty on any failure.
 ///
 /// Bounded rather than left to the resolver's own retries: this runs inline in
 /// a reconcile pass, once per held domain, and a pass that does not finish
 /// stops every deployment behind it.
-async fn lookup_txt(resolver: &TokioResolver, name: &str) -> Vec<String> {
+async fn lookup(resolver: &TokioResolver, name: &str) -> Vec<IpAddr> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-    match tokio::time::timeout(PROBE_TIMEOUT, resolver.txt_lookup(name)).await {
-        Ok(Ok(found)) => found
-            .answers()
-            .iter()
-            .filter_map(|r| match &r.data {
-                RData::TXT(txt) => Some(
-                    txt.txt_data
-                        .iter()
-                        .map(|part| String::from_utf8_lossy(part).into_owned())
-                        .collect::<String>(),
-                ),
-                _ => None,
-            })
-            .collect(),
+    match tokio::time::timeout(PROBE_TIMEOUT, resolver.lookup_ip(name)).await {
+        Ok(Ok(ips)) => ips.iter().collect(),
         Ok(Err(_)) => Vec::new(),
         Err(_) => {
             warn!("custom domain probe timed out resolving {name}");
@@ -1157,10 +1244,10 @@ async fn lookup_txt(resolver: &TokioResolver, name: &str) -> Vec<String> {
     }
 }
 
-/// Whether any TXT record is exactly this deployment's token for `domain`.
-fn txt_proves_ownership(records: &[String], deployment_id: u64, domain: &str) -> bool {
-    let token = custom_domain_challenge_token(deployment_id, domain);
-    records.iter().any(|r| r.trim().trim_matches('"') == token)
+/// Whether the two address sets intersect. Empty on either side is no match:
+/// a name that resolves to nothing is not pointed at us.
+fn shares_an_address(ours: &[IpAddr], theirs: &[IpAddr]) -> bool {
+    theirs.iter().any(|t| ours.contains(t))
 }
 
 /// Generate a random URL-safe secret value of `len` bytes (hex-encoded).
@@ -1183,6 +1270,7 @@ pub fn deployment_hostname(name: &str, ingress_domain: &str) -> String {
 /// annotation asking cert-manager for a certificate whose HTTP-01 challenge
 /// would fail on every pass and spend the account's failed validation budget.
 ///
+///
 /// The flag is returned on the struct — not merely written to the DB — because
 /// the status write-back at the end of the pass rewrites the whole row from the
 /// in-memory deployment. A flag that exists only in the DB is overwritten with
@@ -1193,15 +1281,21 @@ async fn resolve_custom_domain(
     db: &Arc<dyn LNVpsDb>,
     deployment: &AppDeployment,
     hostname: &str,
+    ingress_hosts: Option<&IngressHosts>,
 ) -> Result<AppDeployment> {
-    let probe_passed = match deployment.custom_domain.as_deref() {
+    let probe = match deployment.custom_domain.as_deref() {
         // Verified is sticky, so an already-verified domain is never re-probed.
         Some(cd) if !deployment.custom_domain_verified => {
-            challenge_published(deployment.id, cd).await
+            match domain_claimed_elsewhere(deployment.id, cd, ingress_hosts) {
+                Some(hold) => DomainProbe::Held(hold),
+                None if ingress_hosts.is_none() => DomainProbe::Held(DomainHold::ClusterUnreadable),
+                None if resolves_to_same_address(cd, hostname).await => DomainProbe::Released,
+                None => DomainProbe::Held(DomainHold::WaitingForDns),
+            }
         }
-        _ => false,
+        _ => DomainProbe::Held(DomainHold::WaitingForDns),
     };
-    apply_custom_domain_probe(db, deployment, probe_passed, hostname).await
+    apply_custom_domain_probe(db, deployment, &probe, hostname).await
 }
 
 /// Persist a passing probe and return the deployment as the rest of the pass
@@ -1210,7 +1304,7 @@ async fn resolve_custom_domain(
 async fn apply_custom_domain_probe(
     db: &Arc<dyn LNVpsDb>,
     deployment: &AppDeployment,
-    probe_passed: bool,
+    probe: &DomainProbe,
     hostname: &str,
 ) -> Result<AppDeployment> {
     let id = deployment.id;
@@ -1220,10 +1314,13 @@ async fn apply_custom_domain_probe(
     if deployment.custom_domain_verified {
         return Ok(deployment.clone());
     }
-    if !probe_passed {
-        info!(
-            "app deployment {id} custom domain held: {cd} has no matching TXT challenge (hostname {hostname})"
-        );
+    if let DomainProbe::Held(hold) = probe {
+        let message = hold.message(cd, hostname);
+        if matches!(hold, DomainHold::WaitingForDns) {
+            info!("app deployment {id} custom domain held: {message}");
+        } else {
+            warn!("app deployment {id} custom domain held: {message}");
+        }
         return Ok(deployment.clone());
     }
     db.set_app_deployment_custom_domain_verified(id).await?;
@@ -1605,6 +1702,7 @@ pub async fn reconcile_app_deployments(ctx: &Context) -> Result<BTreeSet<u64>> {
 
     let mut active: HashSet<u64> = HashSet::new();
     let mut transitioning: BTreeSet<u64> = BTreeSet::new();
+    let ingress_hosts = load_ingress_hosts(&ctx.client).await;
     let (deployments, l4_failures) = reconcile_l4(ctx, deployments).await;
     if let Err(e) = reconcile_srv_dns(ctx, &cluster, &deployments, &l4_failures).await {
         warn!("SRV DNS sync failed: {e}");
@@ -1619,7 +1717,7 @@ pub async fn reconcile_app_deployments(ctx: &Context) -> Result<BTreeSet<u64>> {
             let _ = ctx.db.update_app_deployment(&errd).await;
             continue;
         }
-        match reconcile_one(ctx, d, &cluster.ingress_domain).await {
+        match reconcile_one(ctx, d, &cluster.ingress_domain, ingress_hosts.as_ref()).await {
             Ok(status) => {
                 if is_transitioning(status) {
                     transitioning.insert(d.id);
@@ -1885,6 +1983,7 @@ async fn reconcile_one(
     ctx: &Context,
     deployment: &AppDeployment,
     ingress_domain: &str,
+    ingress_hosts: Option<&IngressHosts>,
 ) -> Result<AppDeploymentStatus> {
     let client = &ctx.client;
     let id = deployment.id;
@@ -1980,7 +2079,7 @@ async fn reconcile_one(
     // host customers actually connect on, and an app that derives identity from
     // it (a relay's `RELAY_URL`, a public base URL) must be told the custom
     // domain, not the cluster hostname it is merely reachable at.
-    let deployment = &resolve_custom_domain(&ctx.db, deployment, &hostname).await?;
+    let deployment = &resolve_custom_domain(&ctx.db, deployment, &hostname, ingress_hosts).await?;
     let custom_domain = servable_custom_domain(deployment);
     let public_hostname = public_hostname(&hostname, deployment);
     let config = parse_config(&deployment.config);
@@ -4122,30 +4221,15 @@ config:
         );
     }
 
-    /// Ownership is the token for this deployment and domain, not where the
-    /// name points: another deployment's token, or none, never releases it.
+    /// A domain is pointed at us when its addresses overlap ours, whether the
+    /// customer used a CNAME or an A record. Nothing resolving is not a match.
     #[test]
-    fn only_this_deployments_txt_token_proves_ownership() {
-        let mine = custom_domain_challenge_token(7, "blog.example.com");
-        let theirs = custom_domain_challenge_token(8, "blog.example.com");
-        assert!(txt_proves_ownership(&[mine.clone()], 7, "blog.example.com"));
-        assert!(txt_proves_ownership(
-            &["v=spf1".to_string(), format!("\"{mine}\"")],
-            7,
-            "Blog.Example.com"
-        ));
-        assert!(!txt_proves_ownership(&[theirs], 7, "blog.example.com"));
-        assert!(!txt_proves_ownership(
-            &[mine.clone()],
-            7,
-            "other.example.com"
-        ));
-        assert!(!txt_proves_ownership(
-            &[format!("x{mine}")],
-            7,
-            "blog.example.com"
-        ));
-        assert!(!txt_proves_ownership(&[], 7, "blog.example.com"));
+    fn address_overlap_is_what_counts_as_pointed_at_us() {
+        let ours: Vec<IpAddr> = vec!["185.18.221.87".parse().unwrap(), "2a01::1".parse().unwrap()];
+        assert!(shares_an_address(&ours, &["2a01::1".parse().unwrap()]));
+        assert!(!shares_an_address(&ours, &["1.2.3.4".parse().unwrap()]));
+        assert!(!shares_an_address(&ours, &[]));
+        assert!(!shares_an_address(&[], &["185.18.221.87".parse().unwrap()]));
     }
 
     /// The compose is what resolves a claim name: `"{service}-{volume}"` cannot
@@ -4431,9 +4515,14 @@ config:
         // must see the flag: the write-back rebuilds the whole row from the
         // struct it is handed, so it is the struct — not the DB — that carries
         // the result of the probe forward.
-        let verified = apply_custom_domain_probe(&db, &stale, true, "app-1.apps.example.com")
-            .await
-            .unwrap();
+        let verified = apply_custom_domain_probe(
+            &db,
+            &stale,
+            &DomainProbe::Released,
+            "app-1.apps.example.com",
+        )
+        .await
+        .unwrap();
         assert!(
             verified.custom_domain_verified,
             "a passing probe must be returned on the struct, not left in the DB"
@@ -4532,5 +4621,102 @@ config:
             created: chrono::Utc::now(),
             deleted: false,
         }
+    }
+
+    fn ingress_in(namespace: &str, host: &str) -> Ingress {
+        Ingress {
+            metadata: ObjectMeta {
+                namespace: Some(namespace.to_string()),
+                ..Default::default()
+            },
+            spec: Some(IngressSpec {
+                rules: Some(vec![IngressRule {
+                    host: Some(host.to_string()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_host_another_ingress_serves_is_not_free() {
+        let hosts = IngressHosts::from_ingresses([
+            ingress_in("nostr-domains", "relay.example.org"),
+            ingress_in("app-1", "relay.example.org"),
+        ]);
+        assert_eq!(
+            hosts.served_elsewhere("relay.example.org", "app-1"),
+            vec!["nostr-domains".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_host_only_the_deployments_own_ingress_serves_is_free() {
+        let hosts = IngressHosts::from_ingresses([ingress_in("app-1", "relay.example.org")]);
+        assert!(
+            hosts
+                .served_elsewhere("relay.example.org", "app-1")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn host_comparison_ignores_case_and_a_trailing_dot() {
+        let hosts =
+            IngressHosts::from_ingresses([ingress_in("nostr-domains", "Relay.Example.ORG.")]);
+        assert_eq!(
+            hosts.served_elsewhere("relay.example.org", "app-1"),
+            vec!["nostr-domains".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_tls_only_host_is_a_claim() {
+        let hosts = IngressHosts::from_ingresses([Ingress {
+            metadata: ObjectMeta {
+                namespace: Some("nostr-domains".to_string()),
+                ..Default::default()
+            },
+            spec: Some(IngressSpec {
+                tls: Some(vec![IngressTLS {
+                    hosts: Some(vec!["relay.example.org".to_string()]),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            hosts.served_elsewhere("relay.example.org", "app-1"),
+            vec!["nostr-domains".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_hold_reason_names_the_problem() {
+        assert_eq!(
+            DomainHold::WaitingForDns.message("relay.example.org", "app-1.apps.example.com"),
+            "relay.example.org does not resolve to app-1.apps.example.com"
+        );
+        assert_eq!(
+            DomainHold::ServedElsewhere(vec!["nostr-domains".to_string()])
+                .message("relay.example.org", "app-1.apps.example.com"),
+            "relay.example.org is already served by an ingress in nostr-domains"
+        );
+    }
+
+    #[test]
+    fn a_claimed_host_holds_the_domain_before_the_probe_runs() {
+        let hosts =
+            IngressHosts::from_ingresses([ingress_in("nostr-domains", "relay.example.org")]);
+        assert_eq!(
+            domain_claimed_elsewhere(1, "relay.example.org", Some(&hosts)),
+            Some(DomainHold::ServedElsewhere(vec![
+                "nostr-domains".to_string()
+            ]))
+        );
+        assert_eq!(domain_claimed_elsewhere(1, "relay.example.org", None), None);
     }
 }

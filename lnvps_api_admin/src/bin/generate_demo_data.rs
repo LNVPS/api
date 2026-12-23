@@ -1237,6 +1237,7 @@ async fn create_vms(
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let id = db.insert_vm(&vm).await?;
@@ -1286,6 +1287,7 @@ async fn create_vms(
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let id = db.insert_vm(&vm).await?;
@@ -1390,6 +1392,7 @@ async fn create_payments(db: &LNVpsDbMysql, vms: &[Vm]) -> Result<()> {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
 

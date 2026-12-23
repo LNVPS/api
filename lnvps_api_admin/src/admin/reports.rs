@@ -15,7 +15,7 @@ use lnvps_db::{
 };
 use payments_rs::currency::{Currency, CurrencyAmount};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
 pub fn router() -> Router<RouterState> {
@@ -23,6 +23,10 @@ pub fn router() -> Router<RouterState> {
         .route(
             "/api/admin/v1/reports/time-series",
             get(admin_time_series_report),
+        )
+        .route(
+            "/api/admin/v1/reports/payment-methods/time-series",
+            get(admin_payment_methods_time_series_report),
         )
         .route(
             "/api/admin/v1/reports/referral-usage/time-series",
@@ -96,6 +100,222 @@ struct TimeSeriesQuery {
     #[serde(deserialize_with = "lnvps_api_common::deserialize_from_str")]
     company_id: u64,
     currency: Option<String>,
+    payment_method: Option<String>,
+}
+
+fn parse_payment_methods(raw: Option<&str>) -> Result<Vec<lnvps_db::PaymentMethod>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut methods = Vec::new();
+    for name in raw.split(',').map(|s| s.trim().to_lowercase()) {
+        let method = lnvps_db::PaymentMethod::from_str(&name).map_err(|_| {
+            let accepted: Vec<String> = lnvps_db::PaymentMethod::ALL
+                .iter()
+                .map(|m| m.api_name())
+                .collect();
+            ApiError::bad_request(format!(
+                "Invalid payment_method '{}'. Accepted values: {}",
+                name,
+                accepted.join(", ")
+            ))
+        })?;
+        if !methods.contains(&method) {
+            methods.push(method);
+        }
+    }
+    Ok(methods)
+}
+
+fn payment_method_names(methods: &[lnvps_db::PaymentMethod]) -> Vec<String> {
+    methods.iter().map(|m| m.api_name()).collect()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PaymentMethodsQuery {
+    start_date: String,
+    end_date: String,
+    #[serde(deserialize_with = "lnvps_api_common::deserialize_from_str")]
+    company_id: u64,
+    interval: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReportInterval {
+    Day,
+    Week,
+    Month,
+}
+
+impl ReportInterval {
+    fn parse(s: Option<&str>) -> Result<Self, ApiError> {
+        match s.map(|s| s.to_lowercase()).as_deref() {
+            None | Some("day") => Ok(Self::Day),
+            Some("week") => Ok(Self::Week),
+            Some("month") => Ok(Self::Month),
+            _ => Err(ApiError::bad_request(
+                "interval must be 'day', 'week' or 'month'",
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+
+    fn bucket_start(self, at: DateTime<Utc>) -> DateTime<Utc> {
+        let date = at.date_naive();
+        let first = match self {
+            Self::Day => date,
+            Self::Week => {
+                date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64)
+            }
+            Self::Month => date.with_day(1).unwrap(),
+        };
+        first.and_hms_opt(0, 0, 0).unwrap().and_utc()
+    }
+
+    fn next(self, bucket_start: DateTime<Utc>) -> DateTime<Utc> {
+        let date = bucket_start.date_naive();
+        let next = match self {
+            Self::Day => date + chrono::Duration::days(1),
+            Self::Week => date + chrono::Duration::days(7),
+            Self::Month => {
+                if date.month() == 12 {
+                    NaiveDate::from_ymd_opt(date.year() + 1, 1, 1).unwrap()
+                } else {
+                    NaiveDate::from_ymd_opt(date.year(), date.month() + 1, 1).unwrap()
+                }
+            }
+        };
+        next.and_hms_opt(0, 0, 0).unwrap().and_utc()
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct PaymentMethodAmounts {
+    payment_method: String,
+    payment_count: u32,
+    net_base: i64,
+    tax_base: i64,
+    gross_base: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct PaymentMethodPeriod {
+    period_start: String,
+    period_end: String,
+    methods: Vec<PaymentMethodAmounts>,
+    total_net_base: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct PaymentMethodsReport {
+    company_id: u64,
+    base_currency: String,
+    interval: String,
+    periods: Vec<PaymentMethodPeriod>,
+}
+
+fn payment_method_periods(
+    payments: &[SubscriptionPaymentWithCompany],
+    base: Currency,
+    interval: ReportInterval,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<PaymentMethodPeriod>, ApiError> {
+    let mut cells: BTreeMap<(DateTime<Utc>, String), (u32, i64, i64)> = BTreeMap::new();
+    let mut methods: BTreeSet<String> = BTreeSet::new();
+    for p in payments.iter().filter(|p| p.is_paid) {
+        let pay_cur = Currency::from_str(&p.currency)
+            .map_err(|_| anyhow::anyhow!("Invalid payment currency: {}", p.currency))?;
+        let convert = |v: u64| {
+            payment_base_amount(v, pay_cur, base, p.rate)
+                .ok_or_else(|| anyhow::anyhow!("No conversion from {} to {}", p.currency, base))
+        };
+        let net = convert(p.amount)?;
+        let tax = convert(p.tax)?;
+        let sign = p.payment_type.signum();
+        let method = p.payment_method.to_string().to_lowercase();
+        methods.insert(method.clone());
+        let cell = cells
+            .entry((interval.bucket_start(p.created), method))
+            .or_default();
+        if !p.payment_type.is_refund() {
+            cell.0 += 1;
+        }
+        cell.1 += sign * net as i64;
+        cell.2 += sign * tax as i64;
+    }
+
+    let mut periods = Vec::new();
+    let mut cursor = interval.bucket_start(start);
+    while cursor <= end {
+        let next = interval.next(cursor);
+        let rows: Vec<PaymentMethodAmounts> = methods
+            .iter()
+            .map(|m| {
+                let (count, net, tax) =
+                    cells.get(&(cursor, m.clone())).copied().unwrap_or_default();
+                PaymentMethodAmounts {
+                    payment_method: m.clone(),
+                    payment_count: count,
+                    net_base: net,
+                    tax_base: tax,
+                    gross_base: net + tax,
+                }
+            })
+            .collect();
+        let total_net_base = rows.iter().map(|r| r.net_base).sum();
+        periods.push(PaymentMethodPeriod {
+            period_start: cursor.to_rfc3339(),
+            period_end: next.to_rfc3339(),
+            methods: rows,
+            total_net_base,
+        });
+        cursor = next;
+    }
+    Ok(periods)
+}
+
+async fn admin_payment_methods_time_series_report(
+    auth: AdminAuth,
+    State(this): State<RouterState>,
+    Query(params): Query<PaymentMethodsQuery>,
+) -> ApiResult<PaymentMethodsReport> {
+    auth.require_permission(AdminResource::Analytics, AdminAction::View)?;
+
+    let interval = ReportInterval::parse(params.interval.as_deref())?;
+    let start_date = NaiveDate::parse_from_str(&params.start_date, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("Invalid start_date format. Use YYYY-MM-DD"))?;
+    let end_date = NaiveDate::parse_from_str(&params.end_date, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("Invalid end_date format. Use YYYY-MM-DD"))?;
+    if start_date >= end_date {
+        return Err(ApiError::bad_request("start_date must be before end_date"));
+    }
+    let start_dt = start_date.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let end_dt = end_date.and_hms_opt(23, 59, 59).unwrap().and_utc();
+
+    let company = this.db.admin_get_company(params.company_id).await?;
+    let base = Currency::from_str(&company.base_currency)
+        .map_err(|_| anyhow::anyhow!("Invalid base currency: {}", company.base_currency))?;
+
+    let payments = this
+        .db
+        .admin_get_payments_with_company_info(start_dt, end_dt, params.company_id, None, &[])
+        .await?;
+
+    ApiData::ok(PaymentMethodsReport {
+        company_id: params.company_id,
+        base_currency: company.base_currency,
+        interval: interval.name().to_string(),
+        periods: payment_method_periods(&payments, base, interval, start_dt, end_dt)?,
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -186,6 +406,8 @@ struct TimeSeriesReport {
     start_date: String,               // Start date of the report period
     end_date: String,                 // End date of the report period
     payments: Vec<TimeSeriesPayment>, // Raw payment data
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    payment_methods: Vec<String>,
 }
 
 async fn admin_time_series_report(
@@ -216,6 +438,7 @@ async fn admin_time_series_report(
     // Convert dates to UTC datetime for database query
     let start_datetime = start_date_parsed.and_hms_opt(0, 0, 0).unwrap().and_utc();
     let end_datetime = end_date_parsed.and_hms_opt(23, 59, 59).unwrap().and_utc();
+    let payment_methods = parse_payment_methods(params.payment_method.as_deref())?;
 
     // Use the new optimized database query
     let payments = this
@@ -225,6 +448,7 @@ async fn admin_time_series_report(
             end_datetime,
             params.company_id,
             params.currency.as_deref(),
+            &payment_methods,
         )
         .await?;
 
@@ -269,6 +493,7 @@ async fn admin_time_series_report(
         start_date: params.start_date,
         end_date: params.end_date,
         payments: time_series_payments,
+        payment_methods: payment_method_names(&payment_methods),
     };
 
     ApiData::ok(report)
@@ -633,7 +858,7 @@ async fn admin_profit_loss_report(
     for cid in company_ids {
         let payments = this
             .db
-            .admin_get_payments_with_company_info(start_dt, end_dt, cid, None)
+            .admin_get_payments_with_company_info(start_dt, end_dt, cid, None, &[])
             .await?;
         for p in payments {
             if params.region_id != 0 && p.region_id != Some(params.region_id) {
@@ -801,6 +1026,7 @@ struct TaxReportQuery {
     /// Filing period grouping: "quarter" (default, the OSS standard) or
     /// "bimonthly" (two-month buckets).
     period: Option<String>,
+    payment_method: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -836,6 +1062,8 @@ struct OssReport {
     period: String,
     /// Aggregated OSS B2C rows, sorted by period, company, country then rate.
     rows: Vec<OssReportRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    payment_methods: Vec<String>,
 }
 
 /// Build the OSS period key for a date. Quarters are calendar Q1-Q4; bimonthly
@@ -870,6 +1098,8 @@ struct VatReport {
     end_date: String,
     period: String,
     rows: Vec<VatReportRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    payment_methods: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1044,6 +1274,7 @@ struct TaxReportInput {
     bimonthly: bool,
     payments: Vec<SubscriptionPaymentWithCompany>,
     sellers: HashMap<u64, Option<String>>,
+    payment_methods: Vec<lnvps_db::PaymentMethod>,
 }
 
 async fn load_tax_report(
@@ -1082,11 +1313,18 @@ async fn load_tax_report(
     };
 
     let mut payments = Vec::new();
+    let payment_methods = parse_payment_methods(params.payment_method.as_deref())?;
     let mut sellers = HashMap::new();
     for company in companies {
         payments.extend(
             this.db
-                .admin_get_payments_with_company_info(start_dt, end_dt, company.id, None)
+                .admin_get_payments_with_company_info(
+                    start_dt,
+                    end_dt,
+                    company.id,
+                    None,
+                    &payment_methods,
+                )
                 .await?,
         );
         sellers.insert(company.id, seller_country(&company));
@@ -1097,6 +1335,7 @@ async fn load_tax_report(
         bimonthly,
         payments,
         sellers,
+        payment_methods,
     })
 }
 
@@ -1119,6 +1358,7 @@ async fn admin_oss_report(
         end_date: params.end_date,
         rows: build_oss_rows(&input.payments, input.bimonthly),
         period: input.period,
+        payment_methods: payment_method_names(&input.payment_methods),
     })
 }
 
@@ -1134,6 +1374,7 @@ async fn admin_vat_report(
         end_date: params.end_date,
         rows: build_vat_rows(&input.payments, &input.sellers, input.bimonthly),
         period: input.period,
+        payment_methods: payment_method_names(&input.payment_methods),
     })
 }
 
@@ -1454,7 +1695,7 @@ async fn admin_renewals_report(
 
     let renewals: Vec<(u64, DateTime<Utc>, Option<RenewalSource>)> = this
         .db
-        .admin_get_payments_with_company_info(start_dt, end_dt, params.company_id, None)
+        .admin_get_payments_with_company_info(start_dt, end_dt, params.company_id, None, &[])
         .await?
         .into_iter()
         .filter(|p| p.payment_type == SubscriptionPaymentType::Renewal)
@@ -2005,6 +2246,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         })
         .await
@@ -2043,6 +2285,7 @@ mod tests {
             end_date: "2026-03-31".to_string(),
             company_id: 1,
             period: period.map(str::to_string),
+            payment_method: None,
         })
     }
 
@@ -2069,6 +2312,562 @@ mod tests {
         let state = untaxed_german_sale().await;
         let got = admin_vat_report(analytics_auth(), State(state), q1_2026(Some("month"))).await;
         assert!(got.is_err());
+    }
+
+    fn ts_query(payment_method: Option<&str>) -> Query<TimeSeriesQuery> {
+        Query(TimeSeriesQuery {
+            start_date: "2026-01-01".to_string(),
+            end_date: "2026-03-31".to_string(),
+            company_id: 1,
+            currency: None,
+            payment_method: payment_method.map(str::to_string),
+        })
+    }
+
+    async fn state_with_sales_and_refunds_per_method() -> RouterState {
+        use lnvps_db::SubscriptionPayment;
+        let state = untaxed_german_sale().await;
+        for (i, method) in lnvps_db::PaymentMethod::ALL.iter().enumerate() {
+            for (kind, n) in [
+                (SubscriptionPaymentType::Renewal, 0usize),
+                (SubscriptionPaymentType::Renewal, 1),
+                (SubscriptionPaymentType::Refund, 2),
+            ] {
+                let created = dt(2026, 2, 11 + (i as u32 * 2) + (n as u32 % 2));
+                state
+                    .db
+                    .insert_subscription_payment(&SubscriptionPayment {
+                        id: vec![(10 + i * 3 + n) as u8; 16],
+                        subscription_id: 1,
+                        user_id: 1,
+                        created,
+                        expires: created,
+                        amount: 1_000 * (i as u64 + 1) + n as u64,
+                        currency: "EUR".to_string(),
+                        payment_method: *method,
+                        payment_type: kind,
+                        external_data: "".to_string().into(),
+                        external_id: None,
+                        is_paid: true,
+                        rate: 1.0,
+                        time_value: None,
+                        metadata: None,
+                        tax: 0,
+                        processing_fee: 0,
+                        paid_at: Some(created),
+                        tax_rate: None,
+                        tax_country_code: None,
+                        tax_treatment: None,
+                        tax_evidence: None,
+                        tax_breakdown: None,
+                        refunded_payment_id: None,
+                        status: Default::default(),
+                        renewal_source: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        state
+    }
+
+    fn signed_net(report: &TimeSeriesReport) -> i64 {
+        report
+            .payments
+            .iter()
+            .map(|p| {
+                if p.payment_type == "refund" {
+                    -(p.amount as i64)
+                } else {
+                    p.amount as i64
+                }
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn test_time_series_filter_by_method_splits_net_exactly() {
+        let state = state_with_sales_and_refunds_per_method().await;
+        let all = admin_time_series_report(analytics_auth(), State(state.clone()), ts_query(None))
+            .await
+            .unwrap();
+        assert!(all.0.data.payment_methods.is_empty());
+        let mut sum = 0;
+        let mut rows = 0;
+        for method in lnvps_db::PaymentMethod::ALL {
+            let name = method.api_name();
+            let got = admin_time_series_report(
+                analytics_auth(),
+                State(state.clone()),
+                ts_query(Some(&name)),
+            )
+            .await
+            .unwrap();
+            let report = &got.0.data;
+            assert_eq!(report.payment_methods, vec![name.clone()]);
+            let revolut_extra = usize::from(method == lnvps_db::PaymentMethod::Revolut);
+            assert_eq!(report.payments.len(), 3 + revolut_extra);
+            assert!(report.payments.iter().all(|p| p.payment_method == name));
+            assert!(report.payments.iter().any(|p| p.payment_type == "refund"));
+            rows += report.payments.len();
+            sum += signed_net(report);
+        }
+        assert_eq!(rows, all.0.data.payments.len());
+        assert_eq!(sum, signed_net(&all.0.data));
+    }
+
+    #[tokio::test]
+    async fn test_time_series_accepts_several_methods() {
+        let state = state_with_sales_and_refunds_per_method().await;
+        let got = admin_time_series_report(
+            analytics_auth(),
+            State(state),
+            ts_query(Some("lightning, OnChain,lightning")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.0.data.payment_methods, vec!["lightning", "onchain"]);
+        assert_eq!(got.0.data.payments.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn test_time_series_unknown_method_names_every_accepted_value() {
+        let state = untaxed_german_sale().await;
+        let err = admin_time_series_report(analytics_auth(), State(state), ts_query(Some("bogus")))
+            .await
+            .err()
+            .expect("unknown method is rejected");
+        let msg = format!("{:?}", err);
+        for method in lnvps_db::PaymentMethod::ALL {
+            assert!(msg.contains(&method.api_name()), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tax_reports_filter_by_method() {
+        let state = state_with_sales_and_refunds_per_method().await;
+        let query = |m: &str| {
+            Query(TaxReportQuery {
+                payment_method: Some(m.to_string()),
+                ..q1_2026(None).0
+            })
+        };
+        let vat = admin_vat_report(analytics_auth(), State(state.clone()), query("revolut"))
+            .await
+            .unwrap();
+        assert_eq!(vat.0.data.payment_methods, vec!["revolut"]);
+        let count: u32 = vat.0.data.rows.iter().map(|r| r.transaction_count).sum();
+        assert_eq!(count, 4);
+        let bad = admin_oss_report(analytics_auth(), State(state), query("nope")).await;
+        assert!(bad.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_reports_without_payment_method_keep_the_old_json_shape() {
+        let state = untaxed_german_sale().await;
+
+        let sales =
+            admin_time_series_report(analytics_auth(), State(state.clone()), ts_query(None))
+                .await
+                .unwrap();
+        let sales = serde_json::to_value(&sales.0.data).unwrap();
+        assert!(sales.get("payment_methods").is_none());
+        assert_eq!(
+            sales,
+            serde_json::json!({
+                "start_date": "2026-01-01",
+                "end_date": "2026-03-31",
+                "payments": [{
+                    "id": "01010101010101010101010101010101",
+                    "vm_id": 1,
+                    "created": "2026-02-10T12:00:00+00:00",
+                    "expires": "2026-03-10T12:00:00+00:00",
+                    "amount": 10000,
+                    "currency": "EUR",
+                    "payment_method": "revolut",
+                    "payment_type": "renewal",
+                    "refunded_payment_id": null,
+                    "external_id": null,
+                    "is_paid": true,
+                    "rate": 1.0,
+                    "time_value": 0,
+                    "tax": 0,
+                    "tax_rate": null,
+                    "tax_country_code": null,
+                    "tax_treatment": null,
+                    "tax_breakdown": null,
+                    "company_id": 1,
+                    "company_name": "Default Company",
+                    "company_base_currency": "EUR",
+                    "user_id": 1,
+                    "host_id": 1,
+                    "host_name": "mock-host",
+                    "region_id": 1,
+                    "region_name": "Mock",
+                }],
+            })
+        );
+
+        let oss = admin_oss_report(analytics_auth(), State(state.clone()), q1_2026(None))
+            .await
+            .unwrap();
+        let oss = serde_json::to_value(&oss.0.data).unwrap();
+        assert!(oss.get("payment_methods").is_none());
+        assert_eq!(
+            oss,
+            serde_json::json!({
+                "start_date": "2026-01-01",
+                "end_date": "2026-03-31",
+                "period": "quarter",
+                "rows": [],
+            })
+        );
+
+        let vat = admin_vat_report(analytics_auth(), State(state), q1_2026(None))
+            .await
+            .unwrap();
+        let vat = serde_json::to_value(&vat.0.data).unwrap();
+        assert!(vat.get("payment_methods").is_none());
+        assert_eq!(
+            vat,
+            serde_json::json!({
+                "start_date": "2026-01-01",
+                "end_date": "2026-03-31",
+                "period": "quarter",
+                "rows": [{
+                    "period": "2026-Q1",
+                    "company_id": 1,
+                    "company_name": "Default Company",
+                    "currency": "EUR",
+                    "treatment": "oss_b2c",
+                    "country_code": "DEU",
+                    "vat_rate": 0.0,
+                    "net_total": 10000,
+                    "tax_total": 0,
+                    "transaction_count": 1,
+                    "inferred": true,
+                }],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_db_filter_returns_only_requested_method_rows() {
+        let state = state_with_sales_and_refunds_per_method().await;
+        let (start, end) = (dt(2026, 1, 1), dt(2026, 3, 31));
+        let all = state
+            .db
+            .admin_get_payments_with_company_info(start, end, 1, None, &[])
+            .await
+            .unwrap();
+        let some = state
+            .db
+            .admin_get_payments_with_company_info(
+                start,
+                end,
+                1,
+                None,
+                &[lnvps_db::PaymentMethod::Stripe],
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 22);
+        assert_eq!(some.len(), 3);
+    }
+
+    fn pay(
+        method: lnvps_db::PaymentMethod,
+        kind: SubscriptionPaymentType,
+        currency: &str,
+        amount: u64,
+        tax: u64,
+        rate: f32,
+        created: DateTime<Utc>,
+    ) -> SubscriptionPaymentWithCompany {
+        SubscriptionPaymentWithCompany {
+            payment_method: method,
+            payment_type: kind,
+            currency: currency.to_string(),
+            amount,
+            tax,
+            rate,
+            created,
+            is_paid: true,
+            company_base_currency: "EUR".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn at(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, mi, s).unwrap()
+    }
+
+    fn cell<'a>(p: &'a PaymentMethodPeriod, m: &str) -> &'a PaymentMethodAmounts {
+        p.methods.iter().find(|x| x.payment_method == m).unwrap()
+    }
+
+    #[test]
+    fn test_payment_methods_report_totals_refund_zero_rows_and_day_cuts() {
+        use SubscriptionPaymentType::{Refund, Renewal};
+        use lnvps_db::PaymentMethod::{Lightning, Revolut};
+        let payments = vec![
+            pay(
+                Lightning,
+                Renewal,
+                "BTC",
+                1_000_000_000,
+                100_000_000,
+                100_000.0,
+                at(2026, 1, 1, 0, 0, 0),
+            ),
+            pay(
+                Lightning,
+                Renewal,
+                "BTC",
+                500_000_000,
+                0,
+                100_000.0,
+                at(2026, 1, 1, 23, 59, 59),
+            ),
+            pay(
+                Lightning,
+                Refund,
+                "BTC",
+                100_000_000,
+                0,
+                100_000.0,
+                at(2026, 1, 1, 12, 0, 0),
+            ),
+            pay(
+                Revolut,
+                Renewal,
+                "EUR",
+                2_500,
+                500,
+                1.0,
+                at(2026, 1, 1, 8, 0, 0),
+            ),
+            pay(
+                Revolut,
+                Renewal,
+                "EUR",
+                4_000,
+                0,
+                1.0,
+                at(2026, 1, 3, 0, 0, 0),
+            ),
+        ];
+        let periods = payment_method_periods(
+            &payments,
+            Currency::EUR,
+            ReportInterval::Day,
+            at(2026, 1, 1, 0, 0, 0),
+            at(2026, 1, 3, 23, 59, 59),
+        )
+        .unwrap();
+        assert_eq!(periods.len(), 3);
+        assert_eq!(periods[0].period_start, "2026-01-01T00:00:00+00:00");
+        assert_eq!(periods[0].period_end, "2026-01-02T00:00:00+00:00");
+
+        let ln = cell(&periods[0], "lightning");
+        assert_eq!(ln.payment_count, 2);
+        assert_eq!(ln.net_base, 100_000 + 50_000 - 10_000);
+        assert_eq!(ln.tax_base, 10_000);
+        assert_eq!(ln.gross_base, 150_000);
+        let rv = cell(&periods[0], "revolut");
+        assert_eq!(
+            (rv.net_base, rv.tax_base, rv.gross_base),
+            (2_500, 500, 3_000)
+        );
+        assert_eq!(periods[0].total_net_base, 142_500);
+
+        let empty = cell(&periods[1], "lightning");
+        assert_eq!(
+            (empty.payment_count, empty.net_base, empty.gross_base),
+            (0, 0, 0)
+        );
+        assert_eq!(periods[1].methods.len(), 2);
+        assert_eq!(periods[1].total_net_base, 0);
+
+        assert_eq!(cell(&periods[2], "revolut").net_base, 4_000);
+        assert_eq!(cell(&periods[2], "lightning").net_base, 0);
+    }
+
+    #[test]
+    fn test_payment_methods_report_refund_only_period_goes_negative() {
+        use SubscriptionPaymentType::Refund;
+        let payments = vec![pay(
+            lnvps_db::PaymentMethod::Revolut,
+            Refund,
+            "EUR",
+            1_200,
+            200,
+            1.0,
+            at(2026, 1, 5, 10, 0, 0),
+        )];
+        let periods = payment_method_periods(
+            &payments,
+            Currency::EUR,
+            ReportInterval::Day,
+            at(2026, 1, 5, 0, 0, 0),
+            at(2026, 1, 5, 23, 59, 59),
+        )
+        .unwrap();
+        let r = cell(&periods[0], "revolut");
+        assert_eq!(
+            (r.net_base, r.tax_base, r.gross_base),
+            (-1_200, -200, -1_400)
+        );
+        assert_eq!(periods[0].total_net_base, -1_200);
+    }
+
+    #[test]
+    fn test_payment_methods_report_ignores_unpaid() {
+        let mut p = pay(
+            lnvps_db::PaymentMethod::Revolut,
+            SubscriptionPaymentType::Renewal,
+            "EUR",
+            900,
+            0,
+            1.0,
+            at(2026, 1, 5, 10, 0, 0),
+        );
+        p.is_paid = false;
+        let periods = payment_method_periods(
+            &[p],
+            Currency::EUR,
+            ReportInterval::Day,
+            at(2026, 1, 5, 0, 0, 0),
+            at(2026, 1, 5, 23, 59, 59),
+        )
+        .unwrap();
+        assert!(periods[0].methods.is_empty());
+    }
+
+    #[test]
+    fn test_payment_methods_report_week_cuts_on_monday_utc() {
+        use lnvps_db::PaymentMethod::Revolut;
+        let payments = vec![
+            pay(
+                Revolut,
+                SubscriptionPaymentType::Renewal,
+                "EUR",
+                100,
+                0,
+                1.0,
+                at(2026, 1, 4, 23, 59, 59),
+            ),
+            pay(
+                Revolut,
+                SubscriptionPaymentType::Renewal,
+                "EUR",
+                200,
+                0,
+                1.0,
+                at(2026, 1, 5, 0, 0, 0),
+            ),
+        ];
+        let periods = payment_method_periods(
+            &payments,
+            Currency::EUR,
+            ReportInterval::Week,
+            at(2026, 1, 1, 0, 0, 0),
+            at(2026, 1, 10, 23, 59, 59),
+        )
+        .unwrap();
+        assert_eq!(periods.len(), 2);
+        assert_eq!(periods[0].period_start, "2025-12-29T00:00:00+00:00");
+        assert_eq!(periods[0].total_net_base, 100);
+        assert_eq!(periods[1].period_start, "2026-01-05T00:00:00+00:00");
+        assert_eq!(periods[1].total_net_base, 200);
+    }
+
+    #[test]
+    fn test_payment_methods_report_month_cuts_at_month_start_utc() {
+        use lnvps_db::PaymentMethod::Revolut;
+        let payments = vec![
+            pay(
+                Revolut,
+                SubscriptionPaymentType::Renewal,
+                "EUR",
+                100,
+                0,
+                1.0,
+                at(2025, 12, 31, 23, 59, 59),
+            ),
+            pay(
+                Revolut,
+                SubscriptionPaymentType::Renewal,
+                "EUR",
+                200,
+                0,
+                1.0,
+                at(2026, 1, 1, 0, 0, 0),
+            ),
+        ];
+        let periods = payment_method_periods(
+            &payments,
+            Currency::EUR,
+            ReportInterval::Month,
+            at(2025, 12, 1, 0, 0, 0),
+            at(2026, 1, 31, 23, 59, 59),
+        )
+        .unwrap();
+        assert_eq!(periods.len(), 2);
+        assert_eq!(periods[0].period_end, "2026-01-01T00:00:00+00:00");
+        assert_eq!(periods[0].total_net_base, 100);
+        assert_eq!(periods[1].total_net_base, 200);
+    }
+
+    #[test]
+    fn test_payment_methods_interval_rejects_unknown() {
+        assert!(ReportInterval::parse(Some("year")).is_err());
+        assert_eq!(ReportInterval::parse(None).unwrap(), ReportInterval::Day);
+        assert_eq!(ReportInterval::parse(Some("Week")).unwrap().name(), "week");
+    }
+
+    fn pm_query(company_id: u64, interval: &str) -> Query<PaymentMethodsQuery> {
+        Query(PaymentMethodsQuery {
+            start_date: "2026-02-01".to_string(),
+            end_date: "2026-02-28".to_string(),
+            company_id,
+            interval: Some(interval.to_string()),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_payment_methods_endpoint_scopes_to_company_and_validates() {
+        let state = untaxed_german_sale().await;
+        let got = admin_payment_methods_time_series_report(
+            analytics_auth(),
+            State(state.clone()),
+            pm_query(1, "month"),
+        )
+        .await
+        .unwrap();
+        let report = &got.0.data;
+        assert_eq!(report.base_currency, "EUR");
+        assert_eq!(report.interval, "month");
+        assert_eq!(report.periods.len(), 1);
+        assert_eq!(cell(&report.periods[0], "revolut").net_base, 10_000);
+
+        let other = admin_payment_methods_time_series_report(
+            analytics_auth(),
+            State(state.clone()),
+            pm_query(2, "month"),
+        )
+        .await;
+        if let Ok(o) = other {
+            assert!(o.0.data.periods.iter().all(|p| p.total_net_base == 0));
+        }
+
+        let bad = admin_payment_methods_time_series_report(
+            analytics_auth(),
+            State(state),
+            pm_query(1, "year"),
+        )
+        .await;
+        assert!(bad.is_err());
     }
 
     #[test]

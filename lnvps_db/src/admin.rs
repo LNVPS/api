@@ -256,6 +256,7 @@ pub trait AdminDb: Send + Sync {
         end_date: chrono::DateTime<chrono::Utc>,
         company_id: u64,
         currency: Option<&str>,
+        payment_methods: &[crate::PaymentMethod],
     ) -> DbResult<Vec<crate::SubscriptionPaymentWithCompany>>;
 
     /// Subscriptions whose expiry falls in `[start, end)`, for renewal/churn

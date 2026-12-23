@@ -104,6 +104,46 @@ impl VmLineItemHandler {
         }
     }
 
+    async fn restore_after_expiry(&self, vm: &Vm, expires_after: chrono::DateTime<chrono::Utc>) {
+        if vm.deleted || vm.disabled || expires_after <= Utc::now() {
+            return;
+        }
+        let Ok(history) = self.db.list_vm_history(vm.id).await else {
+            return;
+        };
+        let last = history
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.action_type,
+                    VmHistoryActionType::Started
+                        | VmHistoryActionType::Stopped
+                        | VmHistoryActionType::Restarted
+                        | VmHistoryActionType::Expired
+                )
+            })
+            .max_by_key(|h| (h.timestamp, h.id));
+        if !matches!(last.map(|h| &h.action_type), Some(VmHistoryActionType::Expired)) {
+            return;
+        }
+        info!("Renewed VM {} was stopped by expiry, starting it", vm.id);
+        if let Err(e) = self.provisioner.start_vm(vm.id).await {
+            warn!("Failed to start renewed VM {}: {}", vm.id, e);
+            return;
+        }
+        if let Err(e) = self
+            .vm_history_logger
+            .log_vm_started(
+                vm.id,
+                None,
+                Some(serde_json::json!({ "renewal": true })),
+            )
+            .await
+        {
+            warn!("Failed to log renewal start of VM {}: {}", vm.id, e);
+        }
+    }
+
     async fn queue_admin_notification(&self, message: String, title: Option<String>) {
         if let Err(e) = self
             .tx
@@ -222,6 +262,7 @@ impl SubscriptionLineItemHandler for VmLineItemHandler {
             // immediately set the cache state to Creating so the UI can show a
             // meaningful "creating" status while the provisioner runs.
             let vm = self.db.get_vm(vm_id).await?;
+            self.restore_after_expiry(&vm, vm_expires_after).await;
             if vm.mac_address == "ff:ff:ff:ff:ff:ff" {
                 if let Err(e) = self
                     .vm_state_cache

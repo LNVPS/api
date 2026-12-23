@@ -40,8 +40,23 @@ pub struct Settings {
     #[serde(default)]
     pub require_step_up: bool,
 
+    #[serde(default = "default_nip98_allowed_hosts")]
+    pub nip98_allowed_hosts: Vec<String>,
+
     #[serde(default = "default_chain_explorer_url")]
     pub chain_explorer_url: Option<String>,
+}
+
+pub fn default_nip98_allowed_hosts() -> Vec<String> {
+    [
+        "https://admin-api.lnvps.net",
+        "https://api.lnvps.net",
+        "https://api-uat-admin.lnvps.net",
+        "localhost",
+        "127.0.0.1",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 fn default_chain_explorer_url() -> Option<String> {

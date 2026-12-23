@@ -21,7 +21,7 @@ const SUPER_ADMIN_ROLE: &str = "super_admin";
 /// Role assignment is an escalation primitive: without these checks any admin
 /// holding the assignment permission could grant themselves `super_admin`,
 /// which collapses the whole RBAC model into a single permission.
-fn check_role_assignment(
+pub(crate) fn check_role_assignment(
     caller_user_id: u64,
     target_user_id: u64,
     caller_is_super_admin: bool,
@@ -109,7 +109,7 @@ fn parse_permissions(raw: &[String]) -> Result<HashSet<Permission>, ApiError> {
 ///
 /// Self-revocation of `super_admin` is only blocked when the caller is the last
 /// super admin, otherwise an unwanted grant could never be handed back.
-fn check_role_revocation(
+pub(crate) fn check_role_revocation(
     caller_user_id: u64,
     target_user_id: u64,
     caller_is_super_admin: bool,
