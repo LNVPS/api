@@ -662,9 +662,10 @@ cleared when the VM is deleted. A VM revived after deletion by a late payment
 builds without its erased script once an SSH key is assigned again; deletion also
 clears the SSH key, as before. An order with a script returns HTTP 400 if the
 image cannot process multipart cloud-init or the region's chosen host cannot
-deliver it. FreeBSD uses nuageinit. Debian requires version 12 or later, and
-Ubuntu releases with a numeric version must be 22.04 or later. Alpine and
-Gentoo are eligible when the image filename identifies the cloud-init build.
+deliver it. FreeBSD uses nuageinit. Debian requires version 12 or later and
+Ubuntu requires 22.04 or later. Both also accept the release label `latest`
+regardless of case. Alpine and Gentoo are eligible when the image filename
+identifies the cloud-init build.
 If the VM retains a script, reinstall also returns HTTP 400 when the selected
 image cannot run it, including when the image was replaced in the catalog.
 Proxmox operators must configure LNVPS's SSH access and a storage with the

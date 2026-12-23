@@ -196,7 +196,10 @@ impl From<lnvps_db::DbError> for ApiError {
 
 impl From<crate::retry::OpError<anyhow::Error>> for ApiError {
     fn from(value: crate::retry::OpError<anyhow::Error>) -> Self {
-        use crate::host::SnapshotRejection;
+        use crate::host::{SnapshotRejection, UserDataUnsupported};
+        if let Some(error) = value.inner().downcast_ref::<UserDataUnsupported>() {
+            return Self::bad_request(error);
+        }
         if let Some(rejection) = value.inner().downcast_ref::<SnapshotRejection>() {
             return match rejection {
                 SnapshotRejection::Invalid(m) => Self::bad_request(m),

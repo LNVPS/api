@@ -59,24 +59,33 @@ use std::time::Duration;
 /// leave a VM with a MAC but no IP.
 pub(crate) const UNASSIGNED_MAC: &str = "ff:ff:ff:ff:ff:ff";
 
+fn leading_version_number(version: &str) -> Option<u16> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) -> Result<()> {
     if user_data.is_none() {
         return Ok(());
     }
+    let version = image.version.trim();
+    let latest = version.eq_ignore_ascii_case("latest");
     let supported = match image.distribution {
         OsDistribution::Ubuntu => {
-            let mut release = image.version.trim().split(['.', ' ', '-']);
-            let major = release.next().and_then(|part| part.parse::<u16>().ok());
-            let minor = release.next().and_then(|part| part.parse::<u16>().ok());
-            major.zip(minor).is_none_or(|version| version >= (22, 4))
+            latest
+                || version
+                    .split_once('.')
+                    .and_then(|(major, minor)| {
+                        major.parse::<u16>().ok().zip(leading_version_number(minor))
+                    })
+                    .is_some_and(|release| release >= (22, 4))
         }
-        OsDistribution::Debian => image
-            .version
-            .trim()
-            .split(['.', ' ', '-'])
-            .next()
-            .and_then(|major| major.parse::<u16>().ok())
-            .is_some_and(|major| major >= 12),
+        OsDistribution::Debian => {
+            latest || leading_version_number(version).is_some_and(|major| major >= 12)
+        }
         OsDistribution::CentOS
         | OsDistribution::Fedora
         | OsDistribution::OpenSUSE
@@ -1556,9 +1565,15 @@ mod tests {
         for (distribution, version, artifact, supported) in [
             (Debian, "11", "debian-11-genericcloud-amd64.raw", false),
             (Debian, "12", "debian-12-genericcloud-amd64.raw", true),
+            (Debian, "bullseye", "debian.img", false),
+            (Debian, "LaTeSt", "debian.img", true),
+            (Ubuntu, "20", "ubuntu.img", false),
             (Ubuntu, "20.04", "focal-server-cloudimg-amd64.img", false),
+            (Ubuntu, "20.04LTS", "ubuntu.img", false),
+            (Ubuntu, "focal", "ubuntu.img", false),
             (Ubuntu, "22.04.1", "jammy-server-cloudimg-amd64.img", true),
-            (Ubuntu, "Latest", "ubuntu-server-cloudimg-amd64.img", true),
+            (Ubuntu, "22.04LTS", "ubuntu.img", true),
+            (Ubuntu, "latest", "ubuntu-server-cloudimg-amd64.img", true),
             (FreeBSD, "14.2", "freebsd.qcow2", false),
             (Alpine, "3.24", "alpine-x86_64-cloudinit-r0.qcow2", true),
             (Alpine, "3.24", "alpine-x86_64-tiny-r0.qcow2", false),
@@ -1609,10 +1624,11 @@ mod tests {
             .expect("spawn should refuse the incompatible image");
         assert!(error.is::<UserDataUnsupported>());
         let error = provisioner.reinstall_vm(vm.id).await.unwrap_err();
-        assert!(matches!(
-            error,
-            lnvps_api_common::retry::OpError::Fatal(error) if error.is::<UserDataUnsupported>()
-        ));
+        assert!(error.is_fatal());
+        assert!(error.inner().is::<UserDataUnsupported>());
+        let error = lnvps_api_common::ApiError::from(error);
+        assert_eq!(error.code, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.error, UserDataUnsupported::Image.to_string());
         Ok(())
     }
 
@@ -1620,16 +1636,16 @@ mod tests {
     async fn user_data_is_checked_before_order_writes_and_stored_for_both_orders() -> Result<()> {
         for custom in [false, true] {
             for (distribution, filename, capability, expected_error) in [
-                (OsDistribution::Ubuntu, "ubuntu.img", 1, None),
+                (OsDistribution::Debian, "debian-12.img", 1, None),
                 (
-                    OsDistribution::Ubuntu,
-                    "ubuntu.img",
+                    OsDistribution::Debian,
+                    "debian-12.img",
                     0,
                     Some("cannot deliver"),
                 ),
                 (
-                    OsDistribution::Ubuntu,
-                    "ubuntu.img",
+                    OsDistribution::Debian,
+                    "debian-12.img",
                     2,
                     Some("capability lookup failed"),
                 ),
