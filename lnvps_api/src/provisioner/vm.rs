@@ -75,7 +75,11 @@ fn parse_release_version(version: &str) -> Option<(u16, Option<u16>)> {
     let mut parts = release.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().map(str::parse).transpose().ok()?;
-    parts.all(|part| !part.is_empty()).then_some((major, minor))
+    let patch = parts.next();
+    if patch.is_some_and(str::is_empty) || parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
 }
 
 pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) -> Result<()> {
@@ -88,7 +92,8 @@ pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) 
         OsDistribution::Ubuntu => {
             latest
                 || parse_release_version(version).is_some_and(|(major, minor)| {
-                    minor.is_some_and(|minor| (major, minor) >= (22, 4))
+                    minor
+                        .is_some_and(|minor| (1..=12).contains(&minor) && (major, minor) >= (22, 4))
                 })
         }
         OsDistribution::Debian => {
@@ -1011,12 +1016,14 @@ impl VmProvisioner {
         let host_client = self.host_client(&info.host).await?;
 
         struct ReinstallContext {
+            db: Arc<dyn LNVpsDb>,
             vm_id: u64,
             client: Arc<dyn VmHostClient>,
             info: FullVmInfo,
         }
 
         let ctx = ReinstallContext {
+            db: self.db.clone(),
             vm_id,
             client: host_client,
             info,
@@ -1031,7 +1038,27 @@ impl VmProvisioner {
                 })
             })
             .step("refresh_cloud_init", |ctx| {
-                Box::pin(async move { ctx.client.refresh_cloud_init(&ctx.info).await })
+                Box::pin(async move {
+                    let fresh = FullVmInfo::load(ctx.vm_id, ctx.db.clone()).await?;
+                    if fresh.vm.deleted
+                        || fresh.vm.user_id != ctx.info.vm.user_id
+                        || fresh.vm.ssh_key_id != ctx.info.vm.ssh_key_id
+                        || fresh.vm.image_id != ctx.info.vm.image_id
+                        || fresh.vm.host_id != ctx.info.vm.host_id
+                        || fresh.vm.disk_id != ctx.info.vm.disk_id
+                    {
+                        op_fatal!(
+                            "The VM changed during reinstall. Start a new reinstall request."
+                        );
+                    }
+                    check_user_data_image(
+                        &fresh.image,
+                        fresh.vm.user_data.as_ref().map(|script| script.as_str()),
+                    )?;
+                    ctx.client.refresh_cloud_init(&fresh).await?;
+                    ctx.info = fresh;
+                    Ok(())
+                })
             })
             .step("clear_snapshots", |ctx| {
                 Box::pin(async move {
@@ -1588,6 +1615,12 @@ mod tests {
             (Ubuntu, "22.04.1", "jammy-server-cloudimg-amd64.img", true),
             (Ubuntu, "22.04", "ubuntu.img", true),
             (Ubuntu, "22.04.4", "ubuntu.img", true),
+            (Ubuntu, "22.10", "ubuntu.img", true),
+            (Ubuntu, "24.04 LTS", "ubuntu.img", true),
+            (Ubuntu, "24.10", "ubuntu.img", true),
+            (Ubuntu, "24.04.1.2.3", "ubuntu.img", false),
+            (Ubuntu, "24.00", "ubuntu.img", false),
+            (Ubuntu, "22.13 LTS", "ubuntu.img", false),
             (Ubuntu, "22.04LTS", "ubuntu.img", true),
             (Ubuntu, "22.04 LTS", "ubuntu.img", true),
             (Ubuntu, "22.04_LTS", "ubuntu.img", true),
