@@ -1216,6 +1216,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn seed_image_names_the_nic_as_proxmox_does() -> Result<()> {
+        let info = vm_info();
+        let seed = LibVirtHost::build_seed_image(&info).map_err(|e| anyhow!("{e:?}"))?;
+        let text = String::from_utf8_lossy(&seed);
+
+        let expected = format!(
+            "macaddress: \"{}\"\n    set-name: eth0\n",
+            info.vm.mac_address.to_lowercase()
+        );
+        assert!(text.contains(&expected), "got {text}");
+        Ok(())
+    }
+
     /// The seed carries the customer's SSH key and IP configuration into the
     /// guest, so it must be rendered from the *current* config every time.
     #[test]

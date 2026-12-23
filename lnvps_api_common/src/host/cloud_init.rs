@@ -105,7 +105,7 @@ pub fn network_config(value: &FullVmInfo) -> Result<NetworkConfig> {
     // rest are fine.
     let mut cfg = String::from("version: 2\nethernets:\n  nic0:\n    match:\n      macaddress: \"");
     cfg.push_str(&value.vm.mac_address.to_lowercase());
-    cfg.push_str("\"\n    dhcp4: false\n    dhcp6: false\n");
+    cfg.push_str("\"\n    set-name: eth0\n    dhcp4: false\n    dhcp6: false\n");
     if accept_ra {
         cfg.push_str("    accept-ra: true\n");
     }
