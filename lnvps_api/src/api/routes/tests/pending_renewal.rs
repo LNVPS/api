@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use axum::http::StatusCode;
 use chrono::Utc;
 use futures::Stream;
 use payments_rs::lightning::{
@@ -16,11 +17,12 @@ use payments_rs::lightning::{
 use sqlx::MySqlPool;
 use sqlx::migrate::Migrator;
 use tokio::sync::Notify;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 use lnvps_api_common::{
-    ChannelWorkCommander, ExchangeRateService, MockExchangeRate, Ticker, VatClient, VmStateCache,
+    ApiError, ChannelWorkCommander, ExchangeRateService, FakeGateway, GatewayInvoice,
+    GatewayInvoiceRequest, MockExchangeRate, PaymentGateway, Ticker, VatClient, VmStateCache,
 };
 use lnvps_db::{
     DbError, IntervalType, LNVpsDbBase, LNVpsDbMysql, LineItemType, PaymentMethod, Subscription,
@@ -30,21 +32,35 @@ use lnvps_db::{
 use crate::mocks::{MockNode, MockOnChainProvider};
 use crate::subscription::{RenewMode, SubscriptionHandler};
 
-/// The project's Lightning double, holding its first invoice open until told.
+/// The project's Lightning double, holding the first calls open until released.
 #[derive(Default)]
 struct HeldInvoice {
     node: MockNode,
     calls: AtomicUsize,
-    first_entered: Notify,
-    release_first: Notify,
+    active: AtomicUsize,
+    first_started: OnceLock<Instant>,
+    held_calls: usize,
+    entered: Notify,
+    release: Notify,
+}
+
+struct ActiveInvoice<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveInvoice<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl LightningNode for HeldInvoice {
     async fn add_invoice(&self, request: AddInvoiceRequest) -> Result<AddInvoiceResponse> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.first_entered.notify_one();
-            self.release_first.notified().await;
+        if self.calls.fetch_add(1, Ordering::SeqCst) < self.held_calls {
+            self.first_started.get_or_init(Instant::now);
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let _active = ActiveInvoice(&self.active);
+            self.entered.notify_one();
+            self.release.notified().await;
         }
         self.node.add_invoice(request).await
     }
@@ -62,6 +78,30 @@ impl LightningNode for HeldInvoice {
         _: Option<Vec<u8>>,
     ) -> Result<Pin<Box<dyn Stream<Item = InvoiceUpdate> + Send>>> {
         anyhow::bail!("Unexpected invoice subscription")
+    }
+}
+
+#[derive(Default)]
+struct HeldGateway {
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl PaymentGateway for HeldGateway {
+    async fn create_lightning_invoice(
+        &self,
+        request: GatewayInvoiceRequest,
+    ) -> Result<GatewayInvoice> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        FakeGateway::default()
+            .create_lightning_invoice(request)
+            .await
+    }
+
+    async fn cancel(&self, _: Option<&str>, _: &[u8]) -> Result<()> {
+        anyhow::bail!("Unexpected gateway cancellation")
     }
 }
 
@@ -250,26 +290,13 @@ async fn overlap_checks(url: String) -> Result<()> {
     let first_db = Arc::new(LNVpsDbMysql::new(&url).await?);
     let second_db = Arc::new(LNVpsDbMysql::new(&url).await?);
     seed_catalogue(&first_db).await?;
-    let lightning = Arc::new(HeldInvoice::default());
+    let lightning = Arc::new(HeldInvoice {
+        held_calls: 1,
+        ..Default::default()
+    });
     let first_handler = handler(first_db.clone(), lightning.clone()).await?;
     let second_handler = handler(second_db.clone(), lightning.clone()).await?;
-    let user_id = first_db.upsert_user(&rand::random()).await?;
-    let ssh_key_id = first_db
-        .insert_user_ssh_key(&lnvps_db::UserSshKey {
-            user_id,
-            name: "fixture".into(),
-            key_data: "fixture".into(),
-            ..Default::default()
-        })
-        .await?;
-    let vm = first_handler
-        .vm_provisioner()
-        .provision(user_id, 101, 101, ssh_key_id, None)
-        .await?;
-    let subscription_id = first_db
-        .get_subscription_line_item(vm.subscription_line_item_id)
-        .await?
-        .subscription_id;
+    let subscription_id = provision_test_subscription(&first_db, &first_handler).await?;
     let interactive = RenewMode::default();
 
     // Overlap: the first arrival is inside the gateway call when the second
@@ -280,7 +307,7 @@ async fn overlap_checks(url: String) -> Result<()> {
         PaymentMethod::Lightning,
         interactive.clone(),
     ));
-    timeout(Duration::from_secs(10), lightning.first_entered.notified()).await?;
+    timeout(Duration::from_secs(10), lightning.entered.notified()).await?;
     let mut second = tokio::spawn(request(
         second_handler.clone(),
         subscription_id,
@@ -291,7 +318,7 @@ async fn overlap_checks(url: String) -> Result<()> {
         result = &mut second => Some(result??),
         result = wait_for_lock(&second_db) => { result?; None },
     };
-    lightning.release_first.notify_one();
+    lightning.release.notify_one();
     let first = timeout(Duration::from_secs(10), first).await???;
     let second = match finished_second {
         Some(payment) => payment,
@@ -383,6 +410,148 @@ async fn overlap_checks(url: String) -> Result<()> {
         .await?;
     assert_eq!(released, 1);
     Ok(())
+}
+
+async fn provision_test_subscription(
+    db: &LNVpsDbMysql,
+    handler: &SubscriptionHandler,
+) -> Result<u64> {
+    let user_id = db.upsert_user(&rand::random()).await?;
+    let ssh_key_id = db
+        .insert_user_ssh_key(&lnvps_db::UserSshKey {
+            user_id,
+            name: "fixture".into(),
+            key_data: "fixture".into(),
+            ..Default::default()
+        })
+        .await?;
+    let vm = handler
+        .vm_provisioner()
+        .provision(user_id, 101, 101, ssh_key_id, None)
+        .await?;
+    Ok(db
+        .get_subscription_line_item(vm.subscription_line_item_id)
+        .await?
+        .subscription_id)
+}
+
+#[tokio::test]
+async fn stalled_invoice_requests_time_out_and_free_the_lock_pool() -> Result<()> {
+    with_renewal_database(|url| async move {
+        const LOCK_CONNECTIONS: usize = 4;
+        let db = Arc::new(LNVpsDbMysql::new(&url).await?);
+        seed_catalogue(&db).await?;
+        let lightning = Arc::new(HeldInvoice {
+            held_calls: LOCK_CONNECTIONS,
+            ..Default::default()
+        });
+        let handler = handler(db.clone(), lightning.clone()).await?;
+        let mut subscriptions = Vec::new();
+        for _ in 0..LOCK_CONNECTIONS {
+            subscriptions.push(provision_test_subscription(&db, &handler).await?);
+        }
+        let stalled: Vec<_> = subscriptions
+            .iter()
+            .map(|&id| {
+                tokio::spawn(request(
+                    handler.clone(),
+                    id,
+                    PaymentMethod::Lightning,
+                    RenewMode::default(),
+                ))
+            })
+            .collect();
+        timeout(Duration::from_secs(10), async {
+            while lightning.calls.load(Ordering::SeqCst) < LOCK_CONNECTIONS {
+                lightning.entered.notified().await;
+            }
+        })
+        .await
+        .context("The stalled requests did not fill the lock pool")?;
+
+        // Check the first call just before its deadline, then cross the last deadline.
+        let first = *lightning
+            .first_started
+            .get()
+            .context("Missing invoice start time")?;
+        let last = Instant::now();
+        tokio::time::pause();
+        sleep_until(first + Duration::from_millis(9_900)).await;
+        let still_waiting = lightning.active.load(Ordering::SeqCst);
+        sleep_until(last + Duration::from_millis(10_020)).await;
+        let still_waiting_after_deadline = lightning.active.load(Ordering::SeqCst);
+        tokio::time::resume();
+        assert_eq!(
+            still_waiting, LOCK_CONNECTIONS,
+            "An invoice timed out too early"
+        );
+        assert_eq!(
+            still_waiting_after_deadline, 0,
+            "Stalled invoices kept holding the lock pool after the deadline"
+        );
+        let results = timeout(Duration::from_secs(10), futures::future::join_all(stalled))
+            .await
+            .context("Timed-out requests did not finish releasing their locks")?;
+        for (result, &id) in results.into_iter().zip(&subscriptions) {
+            let error = ApiError::from(result?.expect_err("A stalled provider issued a payment"));
+            assert_eq!(error.code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error.error, "Payment provider timed out, please retry");
+            assert!(db.list_subscription_payments(id).await?.is_empty());
+        }
+
+        // Verify that separate connections can take every named lock, then check the original pool's capacity.
+        let observer = LNVpsDbMysql::new(&url).await?;
+        for pool in [&observer, db.as_ref()] {
+            let mut locks = Vec::new();
+            for &id in &subscriptions {
+                locks.push(pool.lock_subscription_payments(id).await?);
+            }
+            for lock in locks {
+                lock.release().await;
+            }
+        }
+        let id = subscriptions[0];
+        let payment = request(handler, id, PaymentMethod::Lightning, RenewMode::default()).await?;
+        assert_eq!(payment.subscription_id, id);
+        assert_eq!(pending_count(&db, id).await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn slow_gateway_invoice_still_stores_the_payment() -> Result<()> {
+    with_renewal_database(|url| async move {
+        let db = Arc::new(LNVpsDbMysql::new(&url).await?);
+        seed_catalogue(&db).await?;
+        let gateway = Arc::new(HeldGateway::default());
+        let handler = handler(db.clone(), Arc::new(MockNode::default()))
+            .await?
+            .with_lightning_gateway(gateway.clone());
+        let id = provision_test_subscription(&db, &handler).await?;
+        let request = tokio::spawn(request(
+            handler,
+            id,
+            PaymentMethod::Lightning,
+            RenewMode::default(),
+        ));
+        timeout(Duration::from_secs(10), gateway.entered.notified()).await?;
+
+        tokio::time::pause();
+        sleep(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        gateway.release.notify_one();
+
+        let payment = timeout(Duration::from_secs(10), request)
+            .await
+            .context("The gateway invoice request did not finish")???;
+        let stored = db.get_subscription_payment(&payment.id).await?;
+        assert_eq!(stored.subscription_id, id);
+        assert_eq!(stored.external_data, payment.external_data);
+        assert_eq!(pending_count(&db, id).await?, 1);
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

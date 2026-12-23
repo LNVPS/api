@@ -17,8 +17,8 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use chrono::{Datelike, Utc};
 use lnvps_api_common::{
-    CostResult, ExchangeRateService, NewPaymentInfo, PricingEngine, UpgradeConfig, VatClient,
-    WorkCommander, round_msat_to_sat,
+    CostResult, ExchangeRateService, NewPaymentInfo, PaymentProviderTimedOut, PricingEngine,
+    UpgradeConfig, VatClient, WorkCommander, round_msat_to_sat,
 };
 use lnvps_api_common::{
     GatewayCryptoRequest, GatewayInvoice, GatewayInvoiceRequest, OffSessionRenewals, PaymentGateway,
@@ -304,6 +304,8 @@ const SAVED_PAYMENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Default maximum time to wait for an off-session payment to settle before
 /// returning it as still-pending.
 const SAVED_PAYMENT_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+// The direct LND client has no request deadline of its own.
+const LOCKED_LND_ISSUE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct LightningInvoiceSpec {
     subscription_id: u64,
@@ -332,6 +334,8 @@ pub struct SubscriptionHandler {
     vm_state_cache: VmStateCache,
     /// How long [`Self::collect_saved_payment`] polls for settlement.
     saved_payment_settle_timeout: Duration,
+    /// Set on the handler clone used for a locked interactive renewal.
+    lnd_issue_timeout: Option<Duration>,
     /// Global default cap (days) on how far in advance a subscription may be
     /// prepaid/renewed. Used when a company's own `max_prepay_days` is 0.
     max_prepay_days: u16,
@@ -371,6 +375,7 @@ impl SubscriptionHandler {
             onchain,
             vm_state_cache,
             saved_payment_settle_timeout: SAVED_PAYMENT_SETTLE_TIMEOUT,
+            lnd_issue_timeout: None,
             max_prepay_days,
             public_url,
         })
@@ -402,6 +407,15 @@ impl SubscriptionHandler {
         self.node.clone()
     }
 
+    async fn await_lnd_issuance<T>(&self, issue: impl Future<Output = Result<T>>) -> Result<T> {
+        match self.lnd_issue_timeout {
+            Some(limit) => tokio::time::timeout(limit, issue)
+                .await
+                .map_err(|_| PaymentProviderTimedOut)?,
+            None => issue.await,
+        }
+    }
+
     /// Derive a fresh on-chain receive address for a new payment.
     ///
     /// Returns the address string to store in `external_data`.
@@ -426,12 +440,11 @@ impl SubscriptionHandler {
             });
         }
         let resp = self
-            .onchain
-            .new_address(NewAddressRequest {
+            .await_lnd_issuance(self.onchain.new_address(NewAddressRequest {
                 amount: CurrencyAmount::millisats(amount_msat),
                 memo: Some(memo),
                 label: Some(label),
-            })
+            }))
             .await?;
         Ok(OnChainAddress {
             address: resp.address,
@@ -686,21 +699,27 @@ impl SubscriptionHandler {
         spec: LightningInvoiceSpec,
     ) -> Result<GatewayInvoice> {
         let payment_id: [u8; 32] = rand::random();
-        self.gateways
-            .lightning_for(company_id)
+        let request = GatewayInvoiceRequest {
+            payment_id: payment_id.to_vec(),
+            amount_msat: spec.amount_msat,
+            tax_msat: spec.tax_msat,
+            description: spec.description,
+            expires_in_secs: spec.expires_in_secs,
+            customer_ref: spec.user_id.to_string(),
+            metadata: serde_json::json!({
+                "subscription_id": spec.subscription_id,
+                "payment_type": format!("{:?}", spec.payment_type),
+            }),
+        };
+        if let Some(gateway) = self
+            .gateways
+            .gateway_for(company_id, PaymentMethod::Lightning)
             .await?
-            .create_lightning_invoice(GatewayInvoiceRequest {
-                payment_id: payment_id.to_vec(),
-                amount_msat: spec.amount_msat,
-                tax_msat: spec.tax_msat,
-                description: spec.description,
-                expires_in_secs: spec.expires_in_secs,
-                customer_ref: spec.user_id.to_string(),
-                metadata: serde_json::json!({
-                    "subscription_id": spec.subscription_id,
-                    "payment_type": format!("{:?}", spec.payment_type),
-                }),
-            })
+        {
+            return gateway.create_lightning_invoice(request).await;
+        }
+        let lnd = self.gateways.in_process_lightning();
+        self.await_lnd_issuance(lnd.create_lightning_invoice(request))
             .await
     }
 
@@ -1154,7 +1173,8 @@ impl SubscriptionHandler {
         }
         // Keep the connection checked out through the lock query and payment write,
         // even if the caller disconnects.
-        let this = self.clone();
+        let mut this = self.clone();
+        this.lnd_issue_timeout = Some(LOCKED_LND_ISSUE_TIMEOUT);
         tokio::spawn(async move {
             let lock = this.db.lock_subscription_payments(subscription_id).await?;
             let result = async {
