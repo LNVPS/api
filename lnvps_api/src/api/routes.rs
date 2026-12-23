@@ -251,7 +251,7 @@ async fn capture_client_geo(this: &RouterState, uid: u64, client_ip: ClientIp) {
 async fn flag_suspicious_order(
     this: &RouterState,
     user: &lnvps_db::User,
-    vm_id: u64,
+    vm_id: Option<u64>,
     cpu: u16,
     memory: u64,
 ) {
@@ -1538,8 +1538,12 @@ async fn submit_vm_order(
             (order, cpu, memory)
         }
     };
-    if check_credit {
-        ensure_hourly_order_funded(this, &order).await?;
+    if check_credit && let Err(error) = ensure_hourly_order_funded(this, &order).await {
+        drop(claim);
+        if error.code == StatusCode::BAD_REQUEST {
+            flag_suspicious_order(this, &user, None, cpu, memory).await;
+        }
+        return Err(error);
     }
 
     let (vm, subscription_id) = match claim {
@@ -1549,7 +1553,7 @@ async fn submit_vm_order(
         }
         None => (provisioner.save_vm_order(order).await?, None),
     };
-    flag_suspicious_order(this, &user, vm.id, cpu, memory).await;
+    flag_suspicious_order(this, &user, Some(vm.id), cpu, memory).await;
     this.history.log_vm_created(&vm, Some(uid), None).await.ok();
 
     match subscription_id {
@@ -4282,6 +4286,48 @@ mod tests {
         .await
         .unwrap_or_else(|e| panic!("order refused: {}", e.error));
         assert_eq!(db.get_vm(rsp.0.data.id).await.unwrap().user_id, uid);
+    }
+
+    #[tokio::test]
+    async fn a_refused_hourly_order_still_sends_a_suspicious_order_alert() {
+        let (db, state, uid, key) = smtp_state_with_user(37, "test@mail.tm", false).await;
+        db.cost_plans
+            .lock()
+            .await
+            .get_mut(&1)
+            .unwrap()
+            .interval_type = IntervalType::Hour;
+        db.templates.lock().await.get_mut(&1).unwrap().memory = 16 * lnvps_api_common::GB;
+        db.hosts.lock().await.get_mut(&1).unwrap().memory = 64 * lnvps_api_common::GB;
+        let work_sender = state.work_sender.clone();
+        let error = v1_submit_vm_order(
+            nostr_auth(37),
+            ClientIp(None),
+            State(state),
+            Json(VmOrderRequest {
+                order_id: None,
+                order: CreateVmRequest {
+                    template_id: 1,
+                    image_id: 1,
+                    ssh_key_id: key,
+                    ref_code: None,
+                },
+            }),
+        )
+        .await
+        .err()
+        .expect("an unfunded hourly order should be refused");
+        assert_eq!(error.code, StatusCode::BAD_REQUEST);
+        assert!(db.list_user_vms(uid).await.unwrap().is_empty());
+        let jobs = tokio::time::timeout(Duration::from_secs(1), work_sender.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &jobs[0].job,
+            WorkJob::SendAdminNotification { message, .. }
+                if message.starts_with(&format!("Suspicious order: hourly VM order from user {uid} refused"))
+        ));
     }
 
     async fn order_custom_vm(seed: u8, email: &str, verified: bool) {

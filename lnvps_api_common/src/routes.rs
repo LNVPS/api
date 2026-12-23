@@ -183,6 +183,9 @@ impl From<anyhow::Error> for ApiError {
 
 impl From<lnvps_db::DbError> for ApiError {
     fn from(value: lnvps_db::DbError) -> Self {
+        if matches!(value, lnvps_db::DbError::VmOrderClaimBusy) {
+            return Self::with_status(StatusCode::SERVICE_UNAVAILABLE, value);
+        }
         // A missing row is a client-side "not found", not an internal error.
         if value.is_row_not_found() {
             return Self::not_found("Resource not found");
@@ -327,6 +330,12 @@ mod tests {
         // Any other DB error stays a 500.
         let err: ApiError = lnvps_db::DbError::Unknown.into();
         assert_eq!(err.code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn test_vm_order_claim_busy_maps_to_503() {
+        let err: ApiError = lnvps_db::DbError::VmOrderClaimBusy.into();
+        assert_eq!(err.code, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// Both verbosity behaviours, and the default, in one test.

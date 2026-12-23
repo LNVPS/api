@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::mysql::{MySqlDatabaseError, MySqlPoolOptions};
 use sqlx::{Executor, MySql, MySqlPool, QueryBuilder, Row, Transaction};
+use std::time::Duration;
 
 /// Conversation row plus its message counters, shared by the by-id read and the
 /// listing so the two can never drift in what they report.
@@ -608,7 +609,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         order_id: [u8; 16],
         request_digest: [u8; 32],
     ) -> DbResult<VmOrderClaim> {
-        const MAX_DEADLOCK_RETRIES: usize = 3;
+        const MAX_DEADLOCK_RETRIES: u64 = 3;
         let mut retries = 0;
         loop {
             let mut tx = self.order_pool.begin().await?;
@@ -638,11 +639,14 @@ impl LNVpsDbBase for LNVpsDbMysql {
                 }
                 // Rolling back a conflicting insert can deadlock its waiters.
                 Err(sqlx::Error::Database(e))
-                    if retries < MAX_DEADLOCK_RETRIES
-                        && e.downcast_ref::<MySqlDatabaseError>().number() == 1213 =>
+                    if e.downcast_ref::<MySqlDatabaseError>().number() == 1213 =>
                 {
                     tx.rollback().await?;
+                    if retries == MAX_DEADLOCK_RETRIES {
+                        return Err(DbError::VmOrderClaimBusy);
+                    }
                     retries += 1;
+                    tokio::time::sleep(Duration::from_millis(10 * retries)).await;
                 }
                 Err(e) => return Err(e.into()),
             }

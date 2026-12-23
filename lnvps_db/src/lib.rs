@@ -101,6 +101,9 @@ pub enum DbError {
     #[error("{0}")]
     Other(#[source] anyhow::Error),
 
+    #[error("VM order is busy. Try again shortly.")]
+    VmOrderClaimBusy,
+
     #[error("Unknown database error")]
     Unknown,
 }

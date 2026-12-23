@@ -1107,9 +1107,10 @@ with that ID returns HTTP 409. If the original VM is missing, deleted, transferr
 or no longer linked to its original subscription, an exact retry returns HTTP 404.
 The ID remains bound to that order. An expired VM that still exists on the account
 can be returned with its current status. IDs are independent between accounts.
-An account with too many concurrent keyed requests receives HTTP 429 and can
-retry shortly with the same ID and order. Omit the field to create an
-independent order.
+An account with too many concurrent keyed requests receives HTTP 429. If
+database contention persists after the server retries the claim, it returns
+HTTP 503. In either case, retry shortly with the same ID and order. Omit the
+field to create an independent order.
 
 #### Get VM Upgrade Options
 - **GET** `/api/v1/vm/{id}/upgrade/options`
