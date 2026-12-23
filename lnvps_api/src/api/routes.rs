@@ -1508,7 +1508,6 @@ async fn submit_vm_order(
     };
 
     let provisioner = this.sub_handler.vm_provisioner();
-    let check_credit = claim.is_some() || matches!(payload, VmOrderPayload::Standard(_));
     let (order, cpu, memory) = match payload {
         VmOrderPayload::Standard(req) => {
             let template = this.db.get_vm_template(req.template_id).await?;
@@ -1538,7 +1537,7 @@ async fn submit_vm_order(
             (order, cpu, memory)
         }
     };
-    if check_credit && let Err(error) = ensure_hourly_order_funded(this, &order).await {
+    if let Err(error) = ensure_hourly_order_funded(this, &order).await {
         drop(claim);
         if error.code == StatusCode::BAD_REQUEST {
             flag_suspicious_order(this, &user, None, cpu, memory).await;
@@ -1721,7 +1720,7 @@ async fn ensure_hourly_order_funded(
     {
         return Err(ApiError::new(
             "Hourly plans are paid from account credit. Top up your credit and turn on \
-             'apply credit automatically' so it covers at least the first hour.",
+             'apply credit automatically' so it covers the first billing interval, including tax.",
         ));
     }
     Ok(())
@@ -3448,8 +3447,8 @@ mod tests {
         }
     }
 
-    /// An order on an hourly plan is refused unless opted-in credit covers the
-    /// first hour; a monthly order is never held up by credit.
+    /// An hourly order requires opted-in credit for the first billing interval,
+    /// including tax. A monthly order can proceed without credit.
     #[tokio::test]
     async fn an_hourly_order_needs_credit_up_front() {
         use lnvps_api_common::MockDb;
@@ -3488,7 +3487,11 @@ mod tests {
         let err = ensure_hourly_order_funded(&state, &order)
             .await
             .unwrap_err();
-        assert!(err.error.contains("account credit"), "{}", err.error);
+        assert_eq!(
+            err.error,
+            "Hourly plans are paid from account credit. Top up your credit and turn on \
+             'apply credit automatically' so it covers the first billing interval, including tax."
+        );
 
         db.adjust_account_credit(uid, "BTC", 10_000_000_000, "topup", None)
             .await

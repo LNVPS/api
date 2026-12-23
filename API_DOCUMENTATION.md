@@ -1088,6 +1088,11 @@ historical range is needed; a usage bar can be rendered from this object alone.
 - **Body**: `CustomVmOrder`
 - **Response**: `VmStatus`
 
+Both create routes return HTTP 400 for a new hourly order unless automatic
+credit application is enabled and available account credit covers the first
+billing interval, including tax. This also applies to custom orders without an
+`order_id`.
+
 Both create routes accept an optional `order_id`, a canonical lowercase UUIDv4
 in the JSON body. For NIP-98, sign the exact body bytes including the ID and use
 a fresh auth event on retry. Other existing authentication schemes remain supported.

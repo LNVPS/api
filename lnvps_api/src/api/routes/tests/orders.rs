@@ -686,20 +686,24 @@ async fn keyed_create_replays_after_discard_and_separates_accounts_and_routes() 
 }
 
 #[tokio::test]
-async fn hourly_keyed_quote_rolls_back_both_routes_and_allows_funded_retry() {
+async fn hourly_orders_require_credit_up_front() {
     let Some(fixture) = Fixture::new().await else {
         eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
         return;
     };
     let router = fixture.client().await;
-    for (path, is_custom) in [(STANDARD, false), (CUSTOM, true)] {
+    for (path, order_id) in [
+        (CUSTOM, None),
+        (STANDARD, Some(Uuid::new_v4())),
+        (CUSTOM, Some(Uuid::new_v4())),
+    ] {
         let (owner, user, key) = fixture.account().await;
+        let is_custom = path == CUSTOM;
         let payload = if is_custom {
             custom(key, 2)
         } else {
             standard(key, 3)
         };
-        let order_id = Uuid::new_v4();
         let before = fixture.rows().await;
         fixture
             .db
@@ -712,7 +716,7 @@ async fn hourly_keyed_quote_rolls_back_both_routes_and_allows_funded_retry() {
             .await
             .unwrap();
         let refusal = expect(
-            submit(&router, &owner, path, payload.clone(), Some(order_id)).await,
+            submit(&router, &owner, path, payload.clone(), order_id).await,
             StatusCode::BAD_REQUEST,
         )
         .await;
@@ -730,26 +734,24 @@ async fn hourly_keyed_quote_rolls_back_both_routes_and_allows_funded_retry() {
             .await
             .unwrap()
             .balance;
-        let created =
-            pair(submit(&router, &owner, path, payload.clone(), Some(order_id)).await).await;
-        assert_eq!(fixture.committed_pair(user, order_id).await, created);
+        let created = pair(submit(&router, &owner, path, payload.clone(), order_id).await).await;
+        if let Some(id) = order_id {
+            assert_eq!(fixture.committed_pair(user, id).await, created);
+        }
         fixture.assert_linked(created, user, is_custom).await;
         let sub = fixture.db.get_subscription(created.1).await.unwrap();
         assert_eq!(sub.interval_type, IntervalType::Hour);
         assert!(!sub.is_active && !sub.is_setup);
-        let expected = with_orders(before, 1, 1, is_custom);
+        let expected = with_orders(before, 1, i64::from(order_id.is_some()), is_custom);
         assert_eq!(fixture.rows().await, expected);
 
-        if is_custom {
-            let mut equivalent = payload.clone();
-            equivalent["cpu_arch"] = json!("amd64");
+        if order_id.is_some() {
+            let mut equivalent = payload;
+            if is_custom {
+                equivalent["cpu_arch"] = json!("amd64");
+            }
             assert_eq!(
-                pair(submit(&router, &owner, path, equivalent, Some(order_id)).await).await,
-                created
-            );
-        } else {
-            assert_eq!(
-                pair(submit(&router, &owner, path, payload, Some(order_id)).await).await,
+                pair(submit(&router, &owner, path, equivalent, order_id).await).await,
                 created
             );
         }
