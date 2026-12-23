@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,7 +11,8 @@ use axum::response::Response;
 use base64::Engine;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag};
 use serde_json::{Value, json};
-use sqlx::{MySql, MySqlPool, Transaction};
+use sqlx::pool::PoolConnection;
+use sqlx::{Executor, MySql, MySqlPool, Transaction};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
@@ -19,11 +21,14 @@ use uuid::Uuid;
 use lnvps_api_common::{
     MockDb, WorkCommander, WorkJob, WorkJobMessage, nip98_payload_middleware, payload_hash,
 };
-use lnvps_db::{IntervalType, LNVpsDbBase, LNVpsDbMysql, UserSshKey, VmHistoryActionType};
+use lnvps_db::{
+    IntervalType, LNVpsDbBase, LNVpsDbMysql, UserSshKey, VmHistoryActionType, VmOrderClaim,
+};
 
 use super::{MAX_KEYED_VM_ORDERS_PER_ACCOUNT, mock_router_state};
 
 const CATALOGUE_BASE: u64 = 70_000;
+static NEXT_ORDER_TEST_USER_ID: AtomicU64 = AtomicU64::new(100_000);
 const STANDARD: &str = "/api/v1/vm";
 const CUSTOM: &str = "/api/v1/vm/custom-template";
 type OrderRows = (i64, i64, i64, i64, i64, i64);
@@ -48,6 +53,11 @@ impl Fixture {
         let url = format!("{base}/{name}");
         let db = Arc::new(LNVpsDbMysql::new(&url).await.unwrap());
         db.migrate().await.unwrap();
+        // Account limits are shared across fixtures even when their databases differ.
+        let user_id = NEXT_ORDER_TEST_USER_ID.fetch_add(100, Ordering::Relaxed);
+        db.execute(&format!("ALTER TABLE users AUTO_INCREMENT = {user_id}"))
+            .await
+            .unwrap();
         let pool = MySqlPool::connect(&url).await.unwrap();
         let key_columns: Vec<String> = sqlx::query_scalar(
             "SELECT column_name FROM information_schema.statistics
@@ -106,10 +116,75 @@ impl Fixture {
     }
 
     async fn client(&self) -> Router {
-        let db = Arc::new(LNVpsDbMysql::new(&self.url).await.unwrap());
+        Self::router(Arc::new(LNVpsDbMysql::new(&self.url).await.unwrap())).await
+    }
+
+    async fn router(db: Arc<LNVpsDbMysql>) -> Router {
         super::super::routes()
             .with_state(mock_router_state(db).await)
             .layer(middleware::from_fn(nip98_payload_middleware))
+    }
+
+    async fn hold_main_connections(&self, available: u32) -> Vec<PoolConnection<MySql>> {
+        let pool = self.db.pool();
+        let mut held = Vec::new();
+        for _ in available..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        held
+    }
+
+    async fn wait_for_status_read(&self, pattern: &str) {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let rendering: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.PROCESSLIST
+                     WHERE DB = DATABASE() AND ID <> CONNECTION_ID() AND INFO LIKE ?",
+                )
+                .bind(pattern)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+                if rendering > 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("replay never reached the blocked status read");
+    }
+
+    async fn transfer_vm(&self, vm_id: u64, subscription_id: u64, user: u64) {
+        let mut tx = self.db.pool().begin().await.unwrap();
+        sqlx::query("UPDATE vm SET user_id = ?, ssh_key_id = NULL WHERE id = ?")
+            .bind(user)
+            .bind(vm_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscription SET user_id = ? WHERE id = ?")
+            .bind(user)
+            .bind(subscription_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn set_vm_preferences(&self, vm_id: u64, subscription_id: u64, renew: bool, dns: &str) {
+        sqlx::query("UPDATE subscription SET auto_renewal_enabled = ? WHERE id = ?")
+            .bind(renew)
+            .bind(subscription_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE vm_ip_assignment SET dns_reverse = ? WHERE vm_id = ?")
+            .bind(dns)
+            .bind(vm_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
     }
 
     async fn account(&self) -> (Keys, u64, u64) {
@@ -566,6 +641,230 @@ async fn one_account_at_its_claim_cap_leaves_room_for_another_account() {
         );
     }
     assert_eq!(fixture.rows().await, with_orders(before, 2, 2, false));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn multiple_accounts_place_keyed_orders_with_one_main_connection() {
+    let Some(fixture) = Fixture::new().await else {
+        eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
+        return;
+    };
+    let router = Fixture::router(fixture.db.clone()).await;
+    let (other, other_user, other_key) = fixture.account().await;
+    let held = fixture.hold_main_connections(1).await;
+    let mut waiters = Vec::new();
+    for _ in 0..2 {
+        let (keys, user, key) = fixture.account().await;
+        let id = Uuid::new_v4();
+        let (blocker, connection) = fixture.hold_order(user, id).await;
+        let router = router.clone();
+        let waiter = tokio::spawn(async move {
+            submit(&router, &keys, STANDARD, standard(key, 1), Some(id)).await
+        });
+        fixture.wait_for_claims(connection, 1).await;
+        waiters.push((blocker, waiter, user, id));
+    }
+
+    let id = Uuid::new_v4();
+    let response = timeout(
+        Duration::from_secs(10),
+        submit(&router, &other, STANDARD, standard(other_key, 1), Some(id)),
+    )
+    .await
+    .expect("an unrelated order must complete while claims are waiting");
+    assert_eq!(
+        pair(response).await,
+        fixture.committed_pair(other_user, id).await
+    );
+    for (blocker, waiter, user, id) in waiters {
+        blocker.rollback().await.unwrap();
+        let response = timeout(Duration::from_secs(10), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pair(response).await, fixture.committed_pair(user, id).await);
+    }
+    drop(held);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn paused_replay_leaves_room_for_transfer_and_an_unrelated_read() {
+    let Some(fixture) = Fixture::new().await else {
+        eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
+        return;
+    };
+    let router = Fixture::router(fixture.db.clone()).await;
+    let (keys, _, key) = fixture.account().await;
+    let (_, new_owner, _) = fixture.account().await;
+    let id = Uuid::new_v4();
+    let (vm_id, subscription_id) =
+        pair(submit(&router, &keys, STANDARD, standard(key, 1), Some(id)).await).await;
+    let held = fixture.hold_main_connections(2).await;
+    let mut render_gate = fixture.pool.acquire().await.unwrap();
+    render_gate
+        .execute("LOCK TABLES vm_cost_plan WRITE")
+        .await
+        .unwrap();
+    let replay =
+        tokio::spawn(
+            async move { submit(&router, &keys, STANDARD, standard(key, 1), Some(id)).await },
+        );
+    fixture
+        .wait_for_status_read("select * from vm_cost_plan where%")
+        .await;
+
+    let progress = timeout(Duration::from_secs(10), async {
+        fixture.transfer_vm(vm_id, subscription_id, new_owner).await;
+        assert_eq!(fixture.db.get_user(new_owner).await.unwrap().id, new_owner);
+    })
+    .await;
+    render_gate.execute("UNLOCK TABLES").await.unwrap();
+    progress.expect("the paused replay blocked the transfer and used up the main pool");
+    let response = timeout(Duration::from_secs(10), replay)
+        .await
+        .unwrap()
+        .unwrap();
+    expect(response, StatusCode::NOT_FOUND).await;
+    drop(held);
+    drop(render_gate);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn replay_keeps_authorized_preferences_across_two_transfers() {
+    let Some(fixture) = Fixture::new().await else {
+        eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
+        return;
+    };
+    let router = Fixture::router(fixture.db.clone()).await;
+    let (keys, owner, key) = fixture.account().await;
+    let (_, interim_owner, _) = fixture.account().await;
+    let id = Uuid::new_v4();
+    let (vm_id, subscription_id) =
+        pair(submit(&router, &keys, STANDARD, standard(key, 1), Some(id)).await).await;
+    sqlx::query(
+        "INSERT INTO vm_ip_assignment (vm_id, ip_range_id, ip)
+         SELECT ?, id, '192.0.2.42' FROM ip_range WHERE cidr = '192.0.2.0/26'",
+    )
+    .bind(vm_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    fixture
+        .set_vm_preferences(vm_id, subscription_id, false, "before.example.invalid")
+        .await;
+
+    // Let these table locks pause rendering without also locking the transfer writes.
+    fixture
+        .db
+        .execute("ALTER TABLE vm DROP FOREIGN KEY fk_vm_image")
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute("ALTER TABLE vm_traffic_daily DROP FOREIGN KEY fk_vm_traffic_daily_vm")
+        .await
+        .unwrap();
+    let mut before_reads = fixture.pool.acquire().await.unwrap();
+    let mut after_reads = fixture.pool.acquire().await.unwrap();
+    before_reads
+        .execute("LOCK TABLES vm_os_image WRITE")
+        .await
+        .unwrap();
+    after_reads
+        .execute("LOCK TABLES vm_traffic_daily WRITE")
+        .await
+        .unwrap();
+    let replay =
+        tokio::spawn(
+            async move { submit(&router, &keys, STANDARD, standard(key, 1), Some(id)).await },
+        );
+    fixture
+        .wait_for_status_read("select * from vm_os_image where%")
+        .await;
+    timeout(
+        Duration::from_secs(10),
+        fixture.transfer_vm(vm_id, subscription_id, interim_owner),
+    )
+    .await
+    .expect("replay prevented the first transfer");
+    fixture
+        .set_vm_preferences(vm_id, subscription_id, true, "during.example.invalid")
+        .await;
+    before_reads.execute("UNLOCK TABLES").await.unwrap();
+
+    fixture
+        .wait_for_status_read("%from vm_traffic_daily where%")
+        .await;
+    fixture
+        .set_vm_preferences(vm_id, subscription_id, false, "before.example.invalid")
+        .await;
+    timeout(
+        Duration::from_secs(10),
+        fixture.transfer_vm(vm_id, subscription_id, owner),
+    )
+    .await
+    .expect("replay prevented the second transfer");
+    after_reads.execute("UNLOCK TABLES").await.unwrap();
+
+    let response = timeout(Duration::from_secs(10), replay)
+        .await
+        .unwrap()
+        .unwrap();
+    let data = expect(response, StatusCode::OK).await;
+    assert_eq!(data["data"]["auto_renewal_enabled"], json!(false));
+    let assignments = data["data"]["ip_assignments"].as_array().unwrap();
+    assert!(!assignments.is_empty());
+    assert!(
+        assignments
+            .iter()
+            .all(|assignment| assignment["reverse_dns"] == "before.example.invalid"),
+        "{assignments:?}"
+    );
+    drop((before_reads, after_reads));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn full_order_pool_returns_retryable_service_unavailable() {
+    let Some(fixture) = Fixture::new().await else {
+        eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
+        return;
+    };
+    let router = Fixture::router(fixture.db.clone()).await;
+    let (_, blocker, _) = fixture.account().await;
+    let (keys, user, key) = fixture.account().await;
+    let before = fixture.rows().await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let VmOrderClaim::New(claim) = fixture
+            .db
+            .claim_vm_order(blocker, *Uuid::new_v4().as_bytes(), [0; 32])
+            .await
+            .unwrap()
+        else {
+            panic!("a new order must hold a claim connection");
+        };
+        held.push(claim);
+    }
+
+    let id = Uuid::new_v4();
+    let response = timeout(
+        Duration::from_secs(10),
+        submit(&router, &keys, STANDARD, standard(key, 1), Some(id)),
+    )
+    .await
+    .expect("the order pool did not time out within the five-second limit and scheduling margin");
+    assert_eq!(
+        expect(response, StatusCode::SERVICE_UNAVAILABLE).await,
+        json!({"error": "VM order is busy. Try again shortly."})
+    );
+    assert_eq!(fixture.rows().await, before);
+    drop(held);
+    let retry = submit(&router, &keys, STANDARD, standard(key, 1), Some(id)).await;
+    assert_eq!(pair(retry).await, fixture.committed_pair(user, id).await);
     fixture.cleanup().await;
 }
 

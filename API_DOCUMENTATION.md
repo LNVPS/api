@@ -1108,14 +1108,19 @@ When the capability is `true`, the provider creates at most one order per
 account and ID across both create routes. Sending the same
 order again under the same account and ID returns the original VM and subscription
 in the current `VmStatus`. Changing the order or using the other create route
-with that ID returns HTTP 409. If the original VM is missing, deleted, transferred
-or no longer linked to its original subscription, an exact retry returns HTTP 404.
-The ID remains bound to that order. An expired VM that still exists on the account
-can be returned with its current status. IDs are independent between accounts.
-An account with too many concurrent keyed requests receives HTTP 429. If
-database contention persists after the server retries the claim, it returns
-HTTP 503. In either case, retry shortly with the same ID and order. Omit the
-field to create an independent order.
+with that ID returns HTTP 409.
+
+For both the initial keyed reply and an exact repeat, the server returns 404 if
+either authorization check finds the VM missing, deleted, owned by another
+account, or no longer linked to the ordered subscription on that account. The
+committed order ID stays bound. The server returns 503 if acquiring an
+order-pool connection times out after five seconds or if the claim insert
+exhausts its deadlock retries.
+
+An expired VM that still exists on the account can be returned with its current
+status. IDs are independent between accounts. An account with too many
+concurrent keyed requests receives HTTP 429. After a 429 or 503, retry shortly
+with the same ID and order. Omit the field to create an independent order.
 
 #### Get VM Upgrade Options
 - **GET** `/api/v1/vm/{id}/upgrade/options`

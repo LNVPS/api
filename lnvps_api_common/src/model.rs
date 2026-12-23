@@ -9,7 +9,7 @@ use ipnetwork::IpNetwork;
 use lnvps_db::{
     CpuArch, CpuFeature, CpuMfg, IpRange, LNVpsDb, LNVpsDbBase, LineItemType, Region, Subscription,
     SubscriptionLineItem, Vm, VmCostPlan, VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate,
-    VmHost, VmTemplate,
+    VmHost, VmOrderStatusData, VmTemplate,
 };
 use payments_rs::currency::{Currency, CurrencyAmount};
 use serde::{Deserialize, Serialize};
@@ -418,6 +418,27 @@ pub async fn vm_to_status(
     delete_after: u16,
     max_prepay_days_default: u16,
 ) -> Result<ApiVmStatus> {
+    vm_to_status_with_order(
+        db,
+        vm,
+        host,
+        state,
+        delete_after,
+        max_prepay_days_default,
+        None,
+    )
+    .await
+}
+
+pub async fn vm_to_status_with_order(
+    db: &Arc<dyn LNVpsDb>,
+    vm: Vm,
+    host: Option<VmHost>,
+    state: Option<VmRunningState>,
+    delete_after: u16,
+    max_prepay_days_default: u16,
+    order: Option<&VmOrderStatusData>,
+) -> Result<ApiVmStatus> {
     let image = db.get_os_image(vm.image_id).await?;
     let ssh_key: ApiUserSshKey = match vm.ssh_key_id {
         Some(k) => db.get_user_ssh_key(k).await?.into(),
@@ -454,18 +475,25 @@ pub async fn vm_to_status(
 
     let template = ApiVmTemplate::from_vm(db, &vm).await?;
     let template_transfer_gb = template.transfer_gb;
-    // Load subscription for created + expiry + auto_renewal + dynamic deletion date
+    let loaded;
+    let subscription = match order {
+        Some(order) => Some(&order.subscription),
+        None => {
+            loaded = db
+                .get_subscription_by_line_item_id(vm.subscription_line_item_id)
+                .await
+                .ok();
+            loaded.as_ref()
+        }
+    };
     let (sub_id, sub_created, sub_expires, sub_auto_renewal, deleting_on, max_prepay_days) =
-        match db
-            .get_subscription_by_line_item_id(vm.subscription_line_item_id)
-            .await
-        {
-            Ok(sub) => {
+        match subscription {
+            Some(sub) => {
                 // Deletion happens once `expires + grace_period` has passed; the grace
                 // period is dynamic (subscription-age based), so surface the resulting
                 // date rather than a fixed offset.
                 let deleting_on = sub.expires.and_then(|expires| {
-                    let grace = grace_period_for_sub(&sub, Utc::now(), delete_after);
+                    let grace = grace_period_for_sub(sub, Utc::now(), delete_after);
                     expires.checked_add_signed(grace)
                 });
                 // Effective prepay window: the company override when set, else the
@@ -484,7 +512,7 @@ pub async fn vm_to_status(
                     max_prepay_days,
                 )
             }
-            Err(_) => (None, Utc::now(), None, false, None, max_prepay_days_default),
+            None => (None, Utc::now(), None, false, None, max_prepay_days_default),
         };
 
     let host_ssh_keys = vm
@@ -517,7 +545,15 @@ pub async fn vm_to_status(
                 let range = ip_ranges
                     .get(&i.ip_range_id)
                     .ok_or_else(|| anyhow::anyhow!("ip range {} not found", i.ip_range_id))?;
-                Ok(ApiVmIpAssignment::from(&i, range))
+                let mut assignment = ApiVmIpAssignment::from(&i, range);
+                if let Some(order) = order {
+                    assignment.reverse_dns = order
+                        .reverse_dns_by_assignment
+                        .get(&i.id)
+                        .cloned()
+                        .flatten();
+                }
+                Ok(assignment)
             })
             .collect::<Result<Vec<_>>>()?,
         auto_renewal_enabled: sub_auto_renewal,

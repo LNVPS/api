@@ -28,11 +28,12 @@ use lnvps_api_common::{
     AccountAction, ApiCurrency, ApiData, ApiError, ApiResult, ApiUserSshKey, ApiVmOsImage,
     ApiVmTemplate, ClientInfo, ClientIp, JobFeedback, JobFeedbackStatus, Nip98Auth, PageQuery,
     SnapshotAction, TraderDetails, UpgradeConfig, UserRateLimiter, VatClient, WorkJob,
-    apply_custom_pricing_limits, enforce_account_limit,
+    apply_custom_pricing_limits, enforce_account_limit, vm_to_status_with_order,
 };
 use lnvps_db::{
     CpuArch, IntervalType, LNVpsDb, NewVmOrder, PaymentMethod, Region, Vm, VmCustomPricing,
     VmCustomPricingDisk, VmCustomTemplate, VmHost, VmOrderClaim, VmOrderIdentity,
+    VmOrderStatusData,
 };
 
 use crate::api::model::{
@@ -1569,7 +1570,7 @@ async fn submit_vm_order(
 
     match subscription_id {
         Some(id) => keyed_vm_order_status(this, uid, vm.id, id).await,
-        None => ApiData::ok(ordered_vm_status(this, vm).await?),
+        None => ApiData::ok(ordered_vm_status(this, vm, None).await?),
     }
 }
 
@@ -1591,28 +1592,31 @@ async fn keyed_vm_order_status(
     vm_id: u64,
     subscription_id: u64,
 ) -> ApiResult<ApiVmStatus> {
-    let result = this
+    let order = this
         .db
-        .lock_vm_order_result(user_id, vm_id, subscription_id)
+        .get_vm_order_result(user_id, vm_id, subscription_id)
         .await?;
-    let status = ordered_vm_status(this, result.vm).await?;
-    if status.subscription_id != Some(subscription_id) {
-        return Err(ApiError::internal(
-            "VM order subscription status unavailable",
-        ));
-    }
-    ApiData::ok(status)
+    let status = ordered_vm_status(this, order.vm, Some(&order.status)).await;
+    this.db
+        .get_vm_order_result(user_id, vm_id, subscription_id)
+        .await?;
+    ApiData::ok(status?)
 }
 
-async fn ordered_vm_status(this: &RouterState, vm: Vm) -> Result<ApiVmStatus, ApiError> {
+async fn ordered_vm_status(
+    this: &RouterState,
+    vm: Vm,
+    order: Option<&VmOrderStatusData>,
+) -> Result<ApiVmStatus, ApiError> {
     let host = this.db.get_host(vm.host_id).await.ok();
-    Ok(vm_to_status(
+    Ok(vm_to_status_with_order(
         &this.db,
         vm,
         host,
         None,
         this.settings.delete_after,
         this.settings.max_prepay_days,
+        order,
     )
     .await?)
 }

@@ -7,18 +7,19 @@ use crate::{
     AuditFilter, AvailableIpSpace, BulkMessageTarget, Company, DbError, DbResult, Discount,
     DiscountRedemption, DiscountRedemptionWithCode, DnsServer, EncryptedString, IntervalType,
     IpOrder, IpOrderAudit, IpOrderRange, IpOrderState, IpProvider, IpProviderRegion, IpRange,
-    IpRangeSubscription, IpSpacePricing, LNVpsDbBase, LineItemType, LockedVmOrderResult,
-    MarketplaceNode, MarketplaceNodeHealth, MarketplaceNodeStatus, MarketplaceOperator,
-    NewAgentMessage, NewAuditEntry, NewVmOrder, OnchainAddressOwner, OnchainAddressOwnerStatus,
-    PaymentMethod, PaymentMethodConfig, Referral, ReferralCostUsage, ReferralPayout, Region,
-    Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind, RouterTunnelTraffic,
+    IpRangeSubscription, IpSpacePricing, LNVpsDbBase, LineItemType, MarketplaceNode,
+    MarketplaceNodeHealth, MarketplaceNodeStatus, MarketplaceOperator, NewAgentMessage,
+    NewAuditEntry, NewVmOrder, OnchainAddressOwner, OnchainAddressOwnerStatus, PaymentMethod,
+    PaymentMethodConfig, Referral, ReferralCostUsage, ReferralPayout, Region, Router,
+    RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind, RouterTunnelTraffic,
     Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentWithCompany,
     SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User, UserPaymentMethod, UserSshKey, Vm,
     VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan, VmCustomPricing, VmCustomPricingDisk,
     VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy, VmFirewallRule, VmHistory, VmHost,
     VmHostDisk, VmIpAssignment, VmIpWait, VmMigration, VmOrderClaim, VmOrderIdentity,
-    VmOrderTransaction, VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal,
-    VpnDevice, VpnPeerTemplate, VpnService, VpnSubscription, WebauthnCredential,
+    VmOrderResult, VmOrderStatusData, VmOrderTransaction, VmOsImage, VmTemplate, VmTrafficDaily,
+    VmTrafficSample, VmTrafficTotal, VpnDevice, VpnPeerTemplate, VpnService, VpnSubscription,
+    WebauthnCredential,
 };
 #[cfg(feature = "admin")]
 use crate::{AdminDb, AdminRole, AdminRoleAssignment, AdminVmHost, RegionStats};
@@ -28,7 +29,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::mysql::{MySqlDatabaseError, MySqlPoolOptions};
-use sqlx::{Executor, MySql, MySqlPool, QueryBuilder, Row, Transaction};
+use sqlx::{Executor, FromRow, MySql, MySqlPool, QueryBuilder, Row, Transaction};
 use std::time::Duration;
 
 /// Conversation row plus its message counters, shared by the by-id read and the
@@ -385,6 +386,7 @@ impl LNVpsDbMysql {
         let db = MySqlPool::connect(conn).await?;
         let order_pool = MySqlPoolOptions::new()
             .max_connections(8)
+            .acquire_timeout(Duration::from_secs(5))
             .connect_lazy_with((*db.connect_options()).clone());
         Ok(Self { db, order_pool })
     }
@@ -612,7 +614,10 @@ impl LNVpsDbBase for LNVpsDbMysql {
         const MAX_DEADLOCK_RETRIES: u64 = 3;
         let mut retries = 0;
         loop {
-            let mut tx = self.order_pool.begin().await?;
+            let mut tx = self.order_pool.begin().await.map_err(|error| match error {
+                sqlx::Error::PoolTimedOut => DbError::VmOrderClaimBusy,
+                error => error.into(),
+            })?;
             match sqlx::query(
                 "INSERT INTO vm_order_identity (user_id, order_id, request_digest) VALUES (?, ?, ?)",
             )
@@ -653,32 +658,66 @@ impl LNVpsDbBase for LNVpsDbMysql {
         }
     }
 
-    async fn lock_vm_order_result(
+    async fn get_vm_order_result(
         &self,
         user_id: u64,
         vm_id: u64,
         subscription_id: u64,
-    ) -> DbResult<LockedVmOrderResult> {
-        // The separate pool leaves the normal pool free for the response's
-        // catalogue, IP and subscription reads while the ownership locks are held.
-        let mut tx = self.order_pool.begin().await?;
-        let vm = sqlx::query_as(
-            "SELECT v.* FROM vm v
+    ) -> DbResult<VmOrderResult> {
+        let rows = sqlx::query(
+            "SELECT v.*, s.id AS order_subscription_id,
+                    s.company_id AS order_company_id, s.name AS order_name,
+                    s.description AS order_description, s.created AS order_created,
+                    s.expires AS order_expires, s.is_active AS order_is_active,
+                    s.is_setup AS order_is_setup, s.currency AS order_currency,
+                    s.interval_amount AS order_interval_amount, s.interval_type AS order_interval_type,
+                    s.setup_fee AS order_setup_fee, s.auto_renewal_enabled AS order_auto_renewal_enabled,
+                    s.external_id AS order_external_id,
+                    a.id AS order_assignment_id, a.dns_reverse
+             FROM vm v
              JOIN subscription_line_item li ON li.id = v.subscription_line_item_id
              JOIN subscription s ON s.id = li.subscription_id
+             LEFT JOIN vm_ip_assignment a ON a.vm_id = v.id AND a.deleted = 0
              WHERE v.id = ? AND v.user_id = ? AND v.deleted = 0
-               AND s.id = ? AND s.user_id = ?
-             LOCK IN SHARE MODE",
+               AND s.id = ? AND s.user_id = ?",
         )
         .bind(vm_id)
         .bind(user_id)
         .bind(subscription_id)
         .bind(user_id)
-        .fetch_one(&mut *tx)
+        .fetch_all(&self.db)
         .await?;
-        Ok(LockedVmOrderResult {
+        let row = rows.first().ok_or(sqlx::Error::RowNotFound)?;
+        let vm = Vm::from_row(row)?;
+        let subscription = Subscription {
+            id: row.try_get("order_subscription_id")?,
+            user_id: vm.user_id,
+            company_id: row.try_get("order_company_id")?,
+            name: row.try_get("order_name")?,
+            description: row.try_get("order_description")?,
+            created: row.try_get("order_created")?,
+            expires: row.try_get("order_expires")?,
+            is_active: row.try_get("order_is_active")?,
+            is_setup: row.try_get("order_is_setup")?,
+            currency: row.try_get("order_currency")?,
+            interval_amount: row.try_get("order_interval_amount")?,
+            interval_type: row.try_get("order_interval_type")?,
+            setup_fee: row.try_get("order_setup_fee")?,
+            auto_renewal_enabled: row.try_get("order_auto_renewal_enabled")?,
+            external_id: row.try_get("order_external_id")?,
+        };
+        let mut reverse_dns_by_assignment = std::collections::HashMap::new();
+        for row in &rows {
+            if let Some(id) = row.try_get::<Option<u64>, _>("order_assignment_id")? {
+                reverse_dns_by_assignment.insert(id, row.try_get("dns_reverse")?);
+            }
+        }
+        Ok(VmOrderResult {
             vm,
-            _lock: Box::new(tx),
+            status: VmOrderStatusData {
+                subscription,
+                reverse_dns_by_assignment,
+            },
         })
     }
 

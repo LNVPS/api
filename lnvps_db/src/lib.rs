@@ -170,11 +170,14 @@ pub struct VmOrderIdentity {
     pub subscription_id: u64,
 }
 
-/// The original VM with shared locks on its ownership and subscription
-/// relationship. Dropping the value releases the locks.
-pub struct LockedVmOrderResult {
+pub struct VmOrderResult {
     pub vm: Vm,
-    pub(crate) _lock: Box<dyn Send>,
+    pub status: VmOrderStatusData,
+}
+
+pub struct VmOrderStatusData {
+    pub subscription: Subscription,
+    pub reverse_dns_by_assignment: std::collections::HashMap<u64, Option<String>>,
 }
 
 pub enum VmOrderClaim {
@@ -257,13 +260,13 @@ pub trait LNVpsDbBase: Send + Sync {
         Err(anyhow!("VM order identity is unavailable").into())
     }
 
-    /// Keep ownership and linkage stable while the keyed response is assembled.
-    async fn lock_vm_order_result(
+    /// Fetch the original VM and reply data in the same read that checks ownership and linkage.
+    async fn get_vm_order_result(
         &self,
         _user_id: u64,
         _vm_id: u64,
         _subscription_id: u64,
-    ) -> DbResult<LockedVmOrderResult> {
+    ) -> DbResult<VmOrderResult> {
         Err(anyhow!("VM order identity is unavailable").into())
     }
 
