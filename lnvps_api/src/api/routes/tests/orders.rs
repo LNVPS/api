@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -8,14 +9,15 @@ use axum::response::Response;
 use base64::Engine;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag};
 use serde_json::{Value, json};
-use sqlx::MySqlPool;
+use sqlx::{MySql, MySqlPool, Transaction};
+use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use lnvps_api_common::{nip98_payload_middleware, payload_hash};
-use lnvps_db::{IntervalType, LNVpsDb, LNVpsDbBase, LNVpsDbMysql, UserSshKey};
+use lnvps_api_common::{MockDb, nip98_payload_middleware, payload_hash};
+use lnvps_db::{IntervalType, LNVpsDbBase, LNVpsDbMysql, UserSshKey};
 
-use super::mock_router_state;
+use super::{MAX_KEYED_VM_ORDERS_PER_ACCOUNT, mock_router_state};
 
 const CATALOGUE_BASE: u64 = 70_000;
 const STANDARD: &str = "/api/v1/vm";
@@ -127,6 +129,58 @@ impl Fixture {
         (keys, user_id, key_id)
     }
 
+    async fn hold_order(&self, user: u64, id: Uuid) -> (Transaction<'static, MySql>, u64) {
+        let mut tx = self.pool.begin().await.unwrap();
+        let connection = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_order_identity (user_id, order_id, request_digest)
+             VALUES (?, ?, ?)",
+        )
+        .bind(user)
+        .bind(id.as_bytes().as_slice())
+        .bind([0u8; 32].as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        (tx, connection)
+    }
+
+    async fn wait_for_claims(&self, connection: u64, count: i64) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(DISTINCT w.requesting_trx_id)
+                     FROM information_schema.INNODB_LOCK_WAITS w
+                     JOIN information_schema.INNODB_TRX t ON t.trx_id = w.blocking_trx_id
+                     WHERE t.trx_mysql_thread_id = ?",
+                )
+                .bind(connection)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+                if waiting == count {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("claims never reached the locked order");
+    }
+
+    async fn deadlocks(&self) -> u64 {
+        sqlx::query_scalar(
+            "SELECT CAST(VARIABLE_VALUE AS UNSIGNED) FROM information_schema.GLOBAL_STATUS
+             WHERE VARIABLE_NAME = 'INNODB_DEADLOCKS'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
     async fn rows(&self) -> OrderRows {
         sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM vm),
@@ -191,29 +245,45 @@ async fn submit(
     router: &Router,
     keys: &Keys,
     path: &str,
-    mut payload: Value,
+    payload: Value,
     order_id: Option<Uuid>,
 ) -> Response {
+    router
+        .clone()
+        .oneshot(order_request(keys, path, payload, order_id, true))
+        .await
+        .unwrap()
+}
+
+fn order_request(
+    keys: &Keys,
+    path: &str,
+    mut payload: Value,
+    order_id: Option<Uuid>,
+    sign_payload: bool,
+) -> Request<Body> {
     if let Some(id) = order_id {
         payload["order_id"] = json!(id.to_string());
     }
     let body = serde_json::to_vec(&payload).unwrap();
+    let mut tags = vec![
+        Tag::parse(["u", &format!("http://localhost{path}")]).unwrap(),
+        Tag::parse(["method", "POST"]).unwrap(),
+        Tag::parse(["nonce", &Uuid::new_v4().to_string()]).unwrap(),
+    ];
+    if sign_payload {
+        tags.push(Tag::parse(["payload", &payload_hash(&body)]).unwrap());
+    }
     let event = EventBuilder::new(Kind::HttpAuth, "")
-        .tags([
-            Tag::parse(["u", &format!("http://localhost{path}")]).unwrap(),
-            Tag::parse(["method", "POST"]).unwrap(),
-            Tag::parse(["payload", &payload_hash(&body)]).unwrap(),
-            Tag::parse(["nonce", &Uuid::new_v4().to_string()]).unwrap(),
-        ])
+        .tags(tags)
         .sign_with_keys(keys)
         .unwrap();
     let auth = base64::engine::general_purpose::STANDARD.encode(event.as_json());
-    let request = Request::post(path)
+    Request::post(path)
         .header(header::AUTHORIZATION, format!("Nostr {auth}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
-        .unwrap();
-    router.clone().oneshot(request).await.unwrap()
+        .unwrap()
 }
 
 async fn expect(response: Response, status: StatusCode) -> Value {
@@ -242,6 +312,143 @@ fn with_orders(before: OrderRows, orders: i64, keyed: i64, custom: bool) -> Orde
         identities + keyed,
         payments,
     )
+}
+
+#[tokio::test]
+async fn keyed_nip98_order_requires_signed_payload_before_creating_rows() {
+    let db = Arc::new(MockDb::default());
+    let router = super::super::routes()
+        .with_state(mock_router_state(db.clone()).await)
+        .layer(middleware::from_fn(nip98_payload_middleware));
+    let before = (
+        db.users.lock().await.len(),
+        db.vms.lock().await.len(),
+        db.subscriptions.lock().await.len(),
+        db.subscription_line_items.lock().await.len(),
+        db.custom_template.lock().await.len(),
+    );
+    let keys = Keys::generate();
+    for (path, body) in [(STANDARD, standard(1, 1)), (CUSTOM, custom(1, 1))] {
+        let request = order_request(&keys, path, body, Some(Uuid::new_v4()), false);
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            expect(response, StatusCode::UNAUTHORIZED).await,
+            json!({"error": "A signed payload is required for order_id"})
+        );
+    }
+    assert_eq!(
+        before,
+        (
+            db.users.lock().await.len(),
+            db.vms.lock().await.len(),
+            db.subscriptions.lock().await.len(),
+            db.subscription_line_items.lock().await.len(),
+            db.custom_template.lock().await.len(),
+        )
+    );
+}
+
+#[tokio::test]
+async fn concurrent_claims_retry_after_the_initial_claim_rolls_back() {
+    let Some(fixture) = Fixture::new().await else {
+        eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
+        return;
+    };
+    let (keys, user, key) = fixture.account().await;
+    let order_id = Uuid::new_v4();
+    let before = fixture.rows().await;
+    let deadlocks = fixture.deadlocks().await;
+    let (initial, connection) = fixture.hold_order(user, order_id).await;
+    let mut waiters = Vec::new();
+    for router in [fixture.client().await, fixture.client().await] {
+        let keys = keys.clone();
+        waiters.push(tokio::spawn(async move {
+            submit(&router, &keys, STANDARD, standard(key, 1), Some(order_id)).await
+        }));
+    }
+
+    fixture.wait_for_claims(connection, 2).await;
+    initial.rollback().await.unwrap();
+    for waiter in waiters {
+        let response = timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pair(response).await,
+            fixture.committed_pair(user, order_id).await
+        );
+    }
+    assert!(fixture.deadlocks().await > deadlocks);
+    assert_eq!(fixture.rows().await, with_orders(before, 1, 1, false));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn one_account_at_its_claim_cap_leaves_room_for_another_account() {
+    let Some(fixture) = Fixture::new().await else {
+        eprintln!("LNVPS_TEST_DATABASE_URL not set, skipping");
+        return;
+    };
+    let (keys, user, key) = fixture.account().await;
+    let (other, other_user, other_key) = fixture.account().await;
+    let order_id = Uuid::new_v4();
+    let before = fixture.rows().await;
+    let (initial, connection) = fixture.hold_order(user, order_id).await;
+    let router = fixture.client().await;
+    let mut waiters = Vec::new();
+    for _ in 0..MAX_KEYED_VM_ORDERS_PER_ACCOUNT {
+        let router = router.clone();
+        let keys = keys.clone();
+        waiters.push(tokio::spawn(async move {
+            submit(&router, &keys, STANDARD, standard(key, 1), Some(order_id)).await
+        }));
+    }
+
+    fixture
+        .wait_for_claims(connection, MAX_KEYED_VM_ORDERS_PER_ACCOUNT as i64)
+        .await;
+    let response = timeout(
+        Duration::from_secs(5),
+        submit(&router, &keys, STANDARD, standard(key, 1), Some(order_id)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        expect(response, StatusCode::TOO_MANY_REQUESTS).await,
+        json!({"error": "Too many concurrent VM orders for this account. Try again shortly."})
+    );
+    let other_order = timeout(
+        Duration::from_secs(5),
+        submit(
+            &router,
+            &other,
+            STANDARD,
+            standard(other_key, 1),
+            Some(order_id),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pair(other_order).await,
+        fixture.committed_pair(other_user, order_id).await
+    );
+    assert_eq!(fixture.rows().await, with_orders(before, 1, 1, false));
+
+    initial.rollback().await.unwrap();
+    for waiter in waiters {
+        let response = timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pair(response).await,
+            fixture.committed_pair(user, order_id).await
+        );
+    }
+    assert_eq!(fixture.rows().await, with_orders(before, 2, 2, false));
+    fixture.cleanup().await;
 }
 
 #[tokio::test]
@@ -335,7 +542,9 @@ async fn keyed_create_replays_after_discard_and_separates_accounts_and_routes() 
             second_pair
         );
         assert_eq!(fixture.committed_pair(user, order_id).await, created);
-        fixture.assert_linked(second_pair, other_user, is_custom).await;
+        fixture
+            .assert_linked(second_pair, other_user, is_custom)
+            .await;
         assert_eq!(
             fixture.rows().await,
             with_orders(starting_rows, 2, 2, is_custom)

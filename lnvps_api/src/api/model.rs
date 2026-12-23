@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use humantime::format_duration;
 use lnvps_api_common::{ApiDiskInterface, ApiDiskType};
-use lnvps_db::{PaymentMethod, VmCustomTemplate};
+use lnvps_db::{CpuArch, CpuMfg, PaymentMethod, VmCustomTemplate};
 
 use payments_rs::currency::{Currency, CurrencyAmount};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -39,6 +39,7 @@ fn deserialize_order_id<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Uuid>
 }
 
 /// A versioned digest distinguishes the two routes and their typed fields.
+/// Default-valued fields must be omitted to keep existing request digests stable.
 #[derive(Serialize)]
 pub enum VmOrderPayload {
     Standard(CreateVmRequest),
@@ -54,8 +55,10 @@ impl VmOrderPayload {
                 // Use the same CPU selector interpretation as placement. A
                 // feature list describes a set of requirements on the host.
                 let spec = VmCustomTemplate::from(order.spec.clone());
-                order.spec.cpu_mfg = Some(spec.cpu_mfg.to_string());
-                order.spec.cpu_arch = Some(spec.cpu_arch.to_string());
+                order.spec.cpu_mfg =
+                    (spec.cpu_mfg != CpuMfg::Unknown).then(|| spec.cpu_mfg.to_string());
+                order.spec.cpu_arch =
+                    (spec.cpu_arch != CpuArch::Unknown).then(|| spec.cpu_arch.to_string());
                 order.spec.cpu_feature =
                     spec.cpu_features.iter().map(ToString::to_string).collect();
                 order.spec.cpu_feature.sort_unstable();
@@ -76,6 +79,7 @@ pub struct ApiCustomVmOrder {
     pub spec: ApiCustomVmRequest,
     pub image_id: u64,
     pub ssh_key_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_code: Option<String>,
 }
 
@@ -464,6 +468,7 @@ pub struct CreateVmRequest {
     pub template_id: u64,
     pub image_id: u64,
     pub ssh_key_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_code: Option<String>,
 }
 
@@ -1004,27 +1009,39 @@ pub struct ApiCustomVmRequest {
     pub disk_type: ApiDiskType,
     pub disk_interface: ApiDiskInterface,
     /// CPU manufacturer as string (e.g. "intel", "amd", "apple")
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_mfg: Option<String>,
     /// CPU architecture as string (e.g. "x86_64", "arm64")
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_arch: Option<String>,
     /// CPU features as strings (e.g. "AVX2", "AES", "VMX")
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cpu_feature: Vec<String>,
     /// IPv4 addresses to assign; defaults to 1, the count every order implied
     /// before this was selectable.
-    #[serde(default = "default_ip_count")]
+    #[serde(
+        default = "default_ip_count",
+        skip_serializing_if = "is_default_ip_count"
+    )]
     pub ip4_count: u16,
     /// IPv6 addresses to assign; defaults to 1.
-    #[serde(default = "default_ip_count")]
+    #[serde(
+        default = "default_ip_count",
+        skip_serializing_if = "is_default_ip_count"
+    )]
     pub ip6_count: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_gb: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_mbps: Option<u32>,
 }
 
 fn default_ip_count() -> u16 {
     1
+}
+
+fn is_default_ip_count(count: &u16) -> bool {
+    *count == default_ip_count()
 }
 
 impl From<ApiCustomVmRequest> for VmCustomTemplate {
@@ -1863,6 +1880,71 @@ pub struct VmTrafficQuery {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn vm_order_id_must_be_a_canonical_uuid_v4_when_supplied() {
+        let request = json!({"template_id": 12, "image_id": 34, "ssh_key_id": 56});
+        let parse = serde_json::from_value::<VmOrderRequest<CreateVmRequest>>;
+        assert_eq!(parse(request.clone()).unwrap().order_id, None);
+
+        let mut supplied = request;
+        let canonical = "de305d54-75b4-431b-adb2-eb6b9e546014";
+        supplied["order_id"] = json!(canonical);
+        assert_eq!(
+            parse(supplied.clone())
+                .unwrap()
+                .order_id
+                .unwrap()
+                .to_string(),
+            canonical
+        );
+
+        for invalid in [
+            json!("DE305D54-75B4-431B-ADB2-EB6B9E546014"),
+            json!("de305d5475b4431badb2eb6b9e546014"),
+            json!("de305d54-75b4-131b-adb2-eb6b9e546014"),
+            serde_json::Value::Null,
+        ] {
+            supplied["order_id"] = invalid.clone();
+            assert!(parse(supplied.clone()).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn standard_vm_order_digest_is_stable() {
+        let request = CreateVmRequest {
+            template_id: 12,
+            image_id: 34,
+            ssh_key_id: 56,
+            ref_code: None,
+        };
+        assert_eq!(
+            hex::encode(VmOrderPayload::Standard(request).digest().unwrap()),
+            "800142362a6ec9f344e38e2b97223029180011984aeac9bd3dc72d6866a98d71"
+        );
+    }
+
+    #[test]
+    fn custom_vm_order_digest_is_stable() {
+        let mut request = json!({
+            "pricing_id": 12, "cpu": 2, "memory": 2147483648_u64, "disk": 10737418240_u64,
+            "disk_type": "ssd", "disk_interface": "sata", "image_id": 34, "ssh_key_id": 56
+        });
+        let digest = |body| {
+            let order: ApiCustomVmOrder = serde_json::from_value(body).unwrap();
+            hex::encode(VmOrderPayload::Custom(order).digest().unwrap())
+        };
+        let expected = "0369c0a1cf013516892e9dff2745cd374b46399f70151488f6b37951b504ec67";
+        assert_eq!(digest(request.clone()), expected);
+        request["ip4_count"] = json!(1);
+        request["ip6_count"] = json!(1);
+        request["ref_code"] = serde_json::Value::Null;
+        request["cpu_feature"] = json!([]);
+        assert_eq!(digest(request.clone()), expected);
+        request["ip4_count"] = json!(2);
+        assert_ne!(digest(request), expected);
+    }
 
     async fn subscription_json(amount: u64, interval: lnvps_db::IntervalType) -> serde_json::Value {
         use lnvps_db::LNVpsDbBase;

@@ -179,20 +179,10 @@ pub enum VmOrderClaim {
     New(Box<dyn VmOrderTransaction>),
 }
 
-pub type VmOrderCreditCheck<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
-
 /// Dropping an uncommitted claim rolls back the key and every staged row.
 #[async_trait]
 pub trait VmOrderTransaction: Send {
-    async fn stage(&mut self, order: NewVmOrder) -> DbResult<Vm>;
-
-    fn subscription(&self) -> DbResult<&Subscription>;
-
-    /// Run the existing renewal quote with visibility of this order's staged rows.
-    async fn check_credit(&mut self, check: VmOrderCreditCheck<'_>) -> bool;
-
-    async fn commit(self: Box<Self>) -> DbResult<()>;
+    async fn commit(self: Box<Self>, order: NewVmOrder) -> DbResult<(Vm, u64)>;
 }
 
 #[async_trait]
@@ -242,6 +232,15 @@ pub trait LNVpsDbBase: Send + Sync {
 
     /// Resolve an authenticated identity without attempting an account insert.
     async fn find_order_user(&self, _pubkey: &[u8; 32]) -> DbResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Look up a committed VM order without opening a claim transaction.
+    async fn find_vm_order(
+        &self,
+        _user_id: u64,
+        _order_id: [u8; 16],
+    ) -> DbResult<Option<VmOrderIdentity>> {
         Ok(None)
     }
 

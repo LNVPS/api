@@ -9,31 +9,26 @@ use crate::{
     IpOrder, IpOrderAudit, IpOrderRange, IpOrderState, IpProvider, IpProviderRegion, IpRange,
     IpRangeSubscription, IpSpacePricing, LNVpsDbBase, LineItemType, LockedVmOrderResult,
     MarketplaceNode, MarketplaceNodeHealth, MarketplaceNodeStatus, MarketplaceOperator,
-    NewAgentMessage,
-    NewAuditEntry, NewVmOrder, OnchainAddressOwner, OnchainAddressOwnerStatus, PaymentMethod,
-    PaymentMethodConfig, PaymentType, Referral, ReferralCostUsage, ReferralPayout, Region,
-    RegionStats, Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind,
-    RouterTunnelTraffic, Subscription, SubscriptionLineItem, SubscriptionPayment,
-    SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User,
-    UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan,
-    VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy,
-    VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmIpAssignment, VmIpWait, VmMigration,
-    VmOrderClaim, VmOrderCreditCheck, VmOrderIdentity, VmOrderTransaction,
-    VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal, VpnDevice,
-    VpnPeerTemplate, VpnService, VpnSubscription, WebauthnCredential,
+    NewAgentMessage, NewAuditEntry, NewVmOrder, OnchainAddressOwner, OnchainAddressOwnerStatus,
+    PaymentMethod, PaymentMethodConfig, Referral, ReferralCostUsage, ReferralPayout, Region,
+    Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind, RouterTunnelTraffic,
+    Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentWithCompany,
+    SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User, UserPaymentMethod, UserSshKey, Vm,
+    VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan, VmCustomPricing, VmCustomPricingDisk,
+    VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy, VmFirewallRule, VmHistory, VmHost,
+    VmHostDisk, VmIpAssignment, VmIpWait, VmMigration, VmOrderClaim, VmOrderIdentity,
+    VmOrderTransaction, VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal,
+    VpnDevice, VpnPeerTemplate, VpnService, VpnSubscription, WebauthnCredential,
 };
 #[cfg(feature = "admin")]
-use crate::{AdminDb, AdminRole, AdminRoleAssignment, AdminVmHost};
+use crate::{AdminDb, AdminRole, AdminRoleAssignment, AdminVmHost, RegionStats};
 #[cfg(feature = "nostr-domain")]
 use crate::{LNVPSNostrDb, NostrDomain, NostrDomainHandle};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
-use sqlx::mysql::MySqlPoolOptions;
+use sqlx::mysql::{MySqlDatabaseError, MySqlPoolOptions};
 use sqlx::{Executor, MySql, MySqlPool, QueryBuilder, Row, Transaction};
-use std::cell::RefCell;
-use std::future::{poll_fn, Future};
-use std::sync::Arc;
 
 /// Conversation row plus its message counters, shared by the by-id read and the
 /// listing so the two can never drift in what they report.
@@ -90,65 +85,24 @@ pub struct LNVpsDbMysql {
     db: MySqlPool,
     // Claim waiters must leave the normal pool available for the winning
     // request's account, catalogue and pricing queries.
-    order_pool: Arc<MySqlPool>,
-}
-
-struct VmOrderQuoteRows {
-    vm: Vm,
-    subscription: Subscription,
-    line_item: SubscriptionLineItem,
-    custom_template: Option<VmCustomTemplate>,
-}
-
-thread_local! {
-    static VM_ORDER_QUOTE: RefCell<Option<(Arc<MySqlPool>, Arc<VmOrderQuoteRows>)>> =
-        const { RefCell::new(None) };
-}
-
-/// Give the ordinary renewal quote read access to the staged rows only while
-/// its future is polled. Restore the previous scope before yielding, including
-/// when the executor resumes another request on this thread.
-async fn with_vm_order_quote<T>(
-    pool: Arc<MySqlPool>,
-    rows: Arc<VmOrderQuoteRows>,
-    check: impl Future<Output = T>,
-) -> T {
-    struct RestoreQuote(Option<(Arc<MySqlPool>, Arc<VmOrderQuoteRows>)>);
-    impl Drop for RestoreQuote {
-        fn drop(&mut self) {
-            let _ = VM_ORDER_QUOTE.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-    let mut check = std::pin::pin!(check);
-    poll_fn(|cx| {
-        let _restore = RestoreQuote(
-            VM_ORDER_QUOTE.with(|slot| slot.replace(Some((pool.clone(), rows.clone())))),
-        );
-        check.as_mut().poll(cx)
-    })
-    .await
+    order_pool: MySqlPool,
 }
 
 struct MysqlVmOrder {
     tx: Transaction<'static, MySql>,
-    pool: Arc<MySqlPool>,
     user_id: u64,
     order_id: [u8; 16],
-    rows: Option<Arc<VmOrderQuoteRows>>,
 }
 
 #[async_trait]
 impl VmOrderTransaction for MysqlVmOrder {
-    async fn stage(&mut self, order: NewVmOrder) -> DbResult<Vm> {
+    async fn commit(mut self: Box<Self>, order: NewVmOrder) -> DbResult<(Vm, u64)> {
         let NewVmOrder {
             mut vm,
             mut subscription,
             mut line_item,
             mut custom_template,
         } = order;
-        if self.rows.is_some() {
-            return Err(anyhow!("VM order is already staged").into());
-        }
         if vm.user_id != self.user_id || subscription.user_id != self.user_id {
             return Err(anyhow!("VM order does not belong to the claiming account").into());
         }
@@ -176,53 +130,22 @@ impl VmOrderTransaction for MysqlVmOrder {
             .execute(&mut *conn)
             .await?;
 
-        self.rows = Some(Arc::new(VmOrderQuoteRows {
-            vm: vm.clone(),
-            subscription,
-            line_item,
-            custom_template,
-        }));
-        Ok(vm)
-    }
-
-    fn subscription(&self) -> DbResult<&Subscription> {
-        self.rows
-            .as_ref()
-            .map(|rows| &rows.subscription)
-            .ok_or_else(|| anyhow!("VM order has no staged result").into())
-    }
-
-    async fn check_credit(&mut self, check: VmOrderCreditCheck<'_>) -> bool {
-        let Some(rows) = &self.rows else {
-            return false;
-        };
-        with_vm_order_quote(self.pool.clone(), rows.clone(), check).await
-    }
-
-    async fn commit(mut self: Box<Self>) -> DbResult<()> {
-        let rows = self
-            .rows
-            .as_ref()
-            .ok_or_else(|| anyhow!("VM order has no staged result"))?;
         sqlx::query(
             "UPDATE vm_order_identity SET vm_id = ?, subscription_id = ?
              WHERE user_id = ? AND order_id = ?",
         )
-        .bind(rows.vm.id)
-        .bind(rows.subscription.id)
+        .bind(vm.id)
+        .bind(subscription.id)
         .bind(self.user_id)
         .bind(self.order_id.as_slice())
         .execute(&mut *self.tx)
         .await?;
         self.tx.commit().await?;
-        Ok(())
+        Ok((vm, subscription.id))
     }
 }
 
-async fn insert_vm_on<'e>(
-    ex: impl sqlx::MySqlExecutor<'e>,
-    vm: &Vm,
-) -> DbResult<u64> {
+async fn insert_vm_on<'e>(ex: impl sqlx::MySqlExecutor<'e>, vm: &Vm) -> DbResult<u64> {
     Ok(sqlx::query("insert into vm(host_id,user_id,image_id,template_id,custom_template_id,subscription_line_item_id,ssh_key_id,disk_id,mac_address,ref_code) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id")
         .bind(vm.host_id)
         .bind(vm.user_id)
@@ -252,8 +175,8 @@ async fn insert_custom_vm_template_on<'e>(
         .bind(template.pricing_id)
         .bind(template.ip4_count)
         .bind(template.ip6_count)
-        .bind(&template.cpu_mfg)
-        .bind(&template.cpu_arch)
+        .bind(template.cpu_mfg)
+        .bind(template.cpu_arch)
         .bind(&template.cpu_features)
         .bind(template.disk_iops_read)
         .bind(template.disk_iops_write)
@@ -459,35 +382,10 @@ async fn account_credit_reserved<'e, E: sqlx::MySqlExecutor<'e>>(
 impl LNVpsDbMysql {
     pub async fn new(conn: &str) -> DbResult<Self> {
         let db = MySqlPool::connect(conn).await?;
-        let order_pool = Arc::new(
-            MySqlPoolOptions::new()
-                .max_connections(8)
-                .connect_lazy_with((*db.connect_options()).clone()),
-        );
+        let order_pool = MySqlPoolOptions::new()
+            .max_connections(8)
+            .connect_lazy_with((*db.connect_options()).clone());
         Ok(Self { db, order_pool })
-    }
-
-    fn quoted_order(&self) -> Option<Arc<VmOrderQuoteRows>> {
-        VM_ORDER_QUOTE.with(|slot| {
-            let current = slot.borrow();
-            let (pool, rows) = current.as_ref()?;
-            Arc::ptr_eq(pool, &self.order_pool).then(|| rows.clone())
-        })
-    }
-
-    async fn find_vm_order(
-        &self,
-        user_id: u64,
-        order_id: [u8; 16],
-    ) -> DbResult<Option<VmOrderIdentity>> {
-        Ok(sqlx::query_as(
-            "SELECT request_digest, vm_id, subscription_id FROM vm_order_identity
-             WHERE user_id = ? AND order_id = ?",
-        )
-        .bind(user_id)
-        .bind(order_id.as_slice())
-        .fetch_optional(&self.db)
-        .await?)
     }
 
     pub async fn execute(&self, sql: &str) -> DbResult<()> {
@@ -689,41 +587,65 @@ impl LNVpsDbBase for LNVpsDbMysql {
             .await?)
     }
 
+    async fn find_vm_order(
+        &self,
+        user_id: u64,
+        order_id: [u8; 16],
+    ) -> DbResult<Option<VmOrderIdentity>> {
+        Ok(sqlx::query_as(
+            "SELECT request_digest, vm_id, subscription_id FROM vm_order_identity
+             WHERE user_id = ? AND order_id = ?",
+        )
+        .bind(user_id)
+        .bind(order_id.as_slice())
+        .fetch_optional(&self.db)
+        .await?)
+    }
+
     async fn claim_vm_order(
         &self,
         user_id: u64,
         order_id: [u8; 16],
         request_digest: [u8; 32],
     ) -> DbResult<VmOrderClaim> {
-        if let Some(result) = self.find_vm_order(user_id, order_id).await? {
-            return Ok(VmOrderClaim::Existing(result));
-        }
-        let mut tx = self.order_pool.begin().await?;
-        match sqlx::query(
-            "INSERT INTO vm_order_identity (user_id, order_id, request_digest) VALUES (?, ?, ?)",
-        )
-        .bind(user_id)
-        .bind(order_id.as_slice())
-        .bind(request_digest.as_slice())
-        .execute(&mut *tx)
-        .await
-        {
-            Ok(_) => Ok(VmOrderClaim::New(Box::new(MysqlVmOrder {
-                tx,
-                pool: self.order_pool.clone(),
-                user_id,
-                order_id,
-                rows: None,
-            }))),
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                tx.rollback().await?;
-                let result = self
-                    .find_vm_order(user_id, order_id)
-                    .await?
-                    .ok_or_else(|| anyhow!("Committed VM order identity disappeared"))?;
-                Ok(VmOrderClaim::Existing(result))
+        const MAX_DEADLOCK_RETRIES: usize = 3;
+        let mut retries = 0;
+        loop {
+            let mut tx = self.order_pool.begin().await?;
+            match sqlx::query(
+                "INSERT INTO vm_order_identity (user_id, order_id, request_digest) VALUES (?, ?, ?)",
+            )
+            .bind(user_id)
+            .bind(order_id.as_slice())
+            .bind(request_digest.as_slice())
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(_) => {
+                    return Ok(VmOrderClaim::New(Box::new(MysqlVmOrder {
+                        tx,
+                        user_id,
+                        order_id,
+                    })));
+                }
+                Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+                    tx.rollback().await?;
+                    let result = self
+                        .find_vm_order(user_id, order_id)
+                        .await?
+                        .ok_or_else(|| anyhow!("Committed VM order identity disappeared"))?;
+                    return Ok(VmOrderClaim::Existing(result));
+                }
+                // Rolling back a conflicting insert can deadlock its waiters.
+                Err(sqlx::Error::Database(e))
+                    if retries < MAX_DEADLOCK_RETRIES
+                        && e.downcast_ref::<MySqlDatabaseError>().number() == 1213 =>
+                {
+                    tx.rollback().await?;
+                    retries += 1;
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => Err(e.into()),
         }
     }
 
@@ -3125,11 +3047,6 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_vm(&self, vm_id: u64) -> DbResult<Vm> {
-        if let Some(order) = self.quoted_order()
-            && order.vm.id == vm_id
-        {
-            return Ok(order.vm.clone());
-        }
         Ok(sqlx::query_as("select * from vm where id = ?")
             .bind(vm_id)
             .fetch_one(&self.db)
@@ -3291,11 +3208,6 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm> {
-        if let Some(order) = self.quoted_order()
-            && order.line_item.id == line_item_id
-        {
-            return Ok(order.vm.clone());
-        }
         Ok(
             sqlx::query_as("SELECT * FROM vm WHERE subscription_line_item_id = ? AND deleted = 0")
                 .bind(line_item_id)
@@ -3691,12 +3603,6 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_custom_vm_template(&self, id: u64) -> DbResult<VmCustomTemplate> {
-        if let Some(order) = self.quoted_order()
-            && let Some(template) = &order.custom_template
-            && template.id == id
-        {
-            return Ok(template.clone());
-        }
         Ok(
             sqlx::query_as("select * from vm_custom_template where id=?")
                 .bind(id)
@@ -4126,11 +4032,6 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_vm_company_id(&self, vm_id: u64) -> DbResult<u64> {
-        if let Some(order) = self.quoted_order()
-            && order.vm.id == vm_id
-        {
-            return Ok(order.subscription.company_id);
-        }
         let company_id = sqlx::query_scalar::<_, u64>(
             "SELECT vhr.company_id 
              FROM vm v
@@ -4781,11 +4682,6 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_subscription(&self, id: u64) -> DbResult<Subscription> {
-        if let Some(order) = self.quoted_order()
-            && order.subscription.id == id
-        {
-            return Ok(order.subscription.clone());
-        }
         Ok(sqlx::query_as("SELECT * FROM subscription WHERE id = ?")
             .bind(id)
             .fetch_one(&self.db)
@@ -4936,11 +4832,6 @@ impl LNVpsDbBase for LNVpsDbMysql {
         &self,
         subscription_id: u64,
     ) -> DbResult<Vec<SubscriptionLineItem>> {
-        if let Some(order) = self.quoted_order()
-            && order.subscription.id == subscription_id
-        {
-            return Ok(vec![order.line_item.clone()]);
-        }
         Ok(
             sqlx::query_as("SELECT * FROM subscription_line_item WHERE subscription_id = ?")
                 .bind(subscription_id)
@@ -4959,11 +4850,6 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn get_subscription_by_line_item_id(&self, line_item_id: u64) -> DbResult<Subscription> {
-        if let Some(order) = self.quoted_order()
-            && order.line_item.id == line_item_id
-        {
-            return Ok(order.subscription.clone());
-        }
         Ok(sqlx::query_as(
             "SELECT s.* FROM subscription s
              INNER JOIN subscription_line_item sli ON sli.subscription_id = s.id
