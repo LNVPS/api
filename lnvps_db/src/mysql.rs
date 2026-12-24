@@ -1,3 +1,4 @@
+use crate::subscription_payment_lock::PaymentLocks;
 use crate::{
     AbuseAction, AbuseCase, AbuseChallenge, AbuseChallengeOutcome, AccessPolicy, AccountCredit,
     AccountCreditDebit, AccountCreditEvent, AccountCreditTopup, AgentConversation,
@@ -13,11 +14,11 @@ use crate::{
     PaymentMethodConfig, PaymentType, Referral, ReferralCostUsage, ReferralPayout, Region,
     RegionStats, Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind,
     RouterTunnelTraffic, Subscription, SubscriptionLineItem, SubscriptionPayment,
-    SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User,
-    UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan,
-    VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy,
-    VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmIpAssignment, VmIpWait, VmMigration,
-    VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal, VpnDevice,
+    SubscriptionPaymentLock, SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool,
+    TunnelRoute, User, UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice,
+    VmCostPlan, VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp,
+    VmFirewallPolicy, VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmIpAssignment, VmIpWait,
+    VmMigration, VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal, VpnDevice,
     VpnPeerTemplate, VpnService, VpnSubscription, WebauthnCredential,
 };
 #[cfg(feature = "admin")]
@@ -82,6 +83,7 @@ const REFERRAL_USAGE_FROM: &str = r#"FROM vm v
 #[derive(Clone)]
 pub struct LNVpsDbMysql {
     db: MySqlPool,
+    payment_locks: PaymentLocks,
 }
 
 async fn lock_account_credit(
@@ -229,7 +231,8 @@ async fn account_credit_reserved<'e, E: sqlx::MySqlExecutor<'e>>(
 impl LNVpsDbMysql {
     pub async fn new(conn: &str) -> DbResult<Self> {
         let db = MySqlPool::connect(conn).await?;
-        Ok(Self { db })
+        let payment_locks = PaymentLocks::new(&db);
+        Ok(Self { db, payment_locks })
     }
 
     pub async fn execute(&self, sql: &str) -> DbResult<()> {
@@ -4952,6 +4955,14 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(id)
         .fetch_one(&self.db)
         .await?)
+    }
+
+    async fn lock_subscription_payments(
+        &self,
+        subscription_id: u64,
+    ) -> DbResult<SubscriptionPaymentLock> {
+        let mysql = Some(self.payment_locks.lock(subscription_id).await?);
+        Ok(SubscriptionPaymentLock { mysql })
     }
 
     async fn insert_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()> {

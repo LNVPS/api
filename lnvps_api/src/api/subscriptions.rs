@@ -367,8 +367,7 @@ async fn v1_renew_subscription(
     let payment = this
         .sub_handler
         .renew_subscription_with_discount(id, method, intervals, mode, q.code.clone())
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to generate payment: {}", e))?;
+        .await?;
     crate::api::record_swap_client(
         &this,
         uid,

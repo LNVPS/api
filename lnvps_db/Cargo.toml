@@ -5,7 +5,7 @@ edition.workspace = true
 
 [features]
 default = ["mysql"]
-mysql = ["sqlx/mysql"]
+mysql = ["sqlx/mysql", "dep:tokio"]
 nostr-domain = []
 admin = []
 
@@ -27,6 +27,7 @@ hex = "0.4"
 zeroize = { version = "1", features = ["derive"] }
 base64 = "0.22"
 uuid.workspace = true
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.13"
