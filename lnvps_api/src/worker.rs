@@ -10121,8 +10121,6 @@ mod tests {
         }
     }
 
-    /// Regression: `EncryptedString: Display` renders "[ENCRYPTED]", so the
-    /// greeting must read the plaintext via `as_str()`.
     #[tokio::test]
     async fn test_bulk_message_greets_customer_by_billing_name() -> Result<()> {
         let db = Arc::new(MockDb::default());

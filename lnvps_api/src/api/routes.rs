@@ -263,7 +263,6 @@ async fn flag_suspicious_order(
     }
 }
 
-/// Build the VIES trader details from a user's billing fields.
 fn trader_details(user: &lnvps_db::User) -> TraderDetails {
     TraderDetails {
         name: user.billing_name.as_ref().map(|v| v.as_str().to_string()),
