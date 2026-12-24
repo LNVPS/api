@@ -329,7 +329,7 @@ interface VmStatus {
   status: VmRunningState; // Full running state with metrics; check status.state for the current lifecycle state
   auto_renewal_enabled: boolean; // Whether automatic renewal via NWC is enabled for this VM
   deleting_on?: string; // ISO 8601 datetime — date the VM will be deleted if not renewed (expiry + dynamic grace period); null/omitted for VMs not yet paid
-  subscription_id?: number; // The subscription this VM is billed under; renew via /api/v1/subscriptions/{id}/renew. null/omitted if never paid
+  subscription_id: number | null; // The subscription this VM is billed under; renew via /api/v1/subscriptions/{id}/renew. Present from the create reply on, before any payment; null only if the subscription could not be read
   host_sunset_date?: string; // ISO 8601 datetime — set when the VM's host is being decommissioned; migrate before this date. Renewals are blocked once expires reaches it. Omitted when the host is not being sunset
   max_prepay_days: number; // Max days this VM may be prepaid/renewed in advance. A renewal is rejected once it would push `expires` beyond now + max_prepay_days; cap the renewal interval selector accordingly
   cpu_arch?: string; // CPU architecture of the host this VM runs on ("x86_64" | "arm64"), from the host record. Unlike template.cpu_arch (an optional constraint) this is present whenever the host arch is known; use it to always pass ?arch= when listing OS images for a reinstall. Omitted when unknown
@@ -435,6 +435,7 @@ interface CustomVmOrder extends CustomVmRequest {
   image_id: number;
   ssh_key_id: number;
   ref_code?: string;
+  order_id?: string; // Canonical lowercase UUIDv4
 }
 
 interface CustomTemplateParams {
@@ -639,6 +640,7 @@ interface CreateVmRequest {
   image_id: number;
   ssh_key_id: number;
   ref_code?: string;
+  order_id?: string; // Canonical lowercase UUIDv4
 }
 ```
 
@@ -1086,6 +1088,40 @@ historical range is needed; a usage bar can be rendered from this object alone.
 - **Body**: `CustomVmOrder`
 - **Response**: `VmStatus`
 
+Both create routes return HTTP 400 for a new hourly order unless automatic
+credit application is enabled and available account credit covers the first
+billing interval, including tax. This also applies to custom orders without an
+`order_id`.
+
+Both create routes accept an optional `order_id`, a canonical lowercase UUIDv4
+in the JSON body. For NIP-98, sign the exact body bytes including the ID and use
+a fresh auth event on retry. Other existing authentication schemes remain supported.
+
+The client generates the `order_id` itself, a new UUIDv4 for each order; the
+provider never issues one. Before the first send, read `honours_order_id` from a
+fresh `GET /api/v1/vm/templates` response and record that value together with
+the generated ID and the approved order. Fetch the catalogue again without using
+cached data before any repeat, and repeat only if both reads explicitly returned
+`true`.
+
+When the capability is `true`, the provider creates at most one order per
+account and ID across both create routes. Sending the same
+order again under the same account and ID returns the original VM and subscription
+in the current `VmStatus`. Changing the order or using the other create route
+with that ID returns HTTP 409.
+
+For both the initial keyed reply and an exact repeat, the server returns 404 if
+either authorization check finds the VM missing, deleted, owned by another
+account, or no longer linked to the ordered subscription on that account. The
+committed order ID stays bound. The server returns 503 if acquiring an
+order-pool connection times out after five seconds or if the claim insert
+exhausts its deadlock retries.
+
+An expired VM that still exists on the account can be returned with its current
+status. IDs are independent between accounts. An account with too many
+concurrent keyed requests receives HTTP 429. After a 429 or 503, retry shortly
+with the same ID and order. Omit the field to create an independent order.
+
 #### Get VM Upgrade Options
 - **GET** `/api/v1/vm/{id}/upgrade/options`
 - **Auth**: Required
@@ -1322,8 +1358,15 @@ the full firewall ruleset on the host.
 {
   templates: VmTemplate[];
   custom_template?: CustomTemplateParams[];
+  honours_order_id?: boolean;
 }
 ```
+
+`honours_order_id` is `true` when both VM create routes honour the
+[order ID contract](#create-custom-vm-order). A missing field or `false` means
+the provider does not honour order IDs. The catalogue is served with
+`Cache-Control: no-store`. Before advertising this capability, operators must
+ensure that all backends serving these routes for the provider support it.
 
 Every `VmTemplate` (here, on `GET /api/v1/vm/{id}` and on each VM listing) and
 every `CustomTemplateParams` carries a `limits` object describing the

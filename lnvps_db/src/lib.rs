@@ -101,6 +101,9 @@ pub enum DbError {
     #[error("{0}")]
     Other(#[source] anyhow::Error),
 
+    #[error("VM order is busy. Try again shortly.")]
+    VmOrderClaimBusy,
+
     #[error("Unknown database error")]
     Unknown,
 }
@@ -151,6 +154,43 @@ impl From<anyhow::Error> for DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
+/// A VM order's rows before the database assigns their IDs.
+pub struct NewVmOrder {
+    pub vm: Vm,
+    pub subscription: Subscription,
+    pub line_item: SubscriptionLineItem,
+    pub custom_template: Option<VmCustomTemplate>,
+}
+
+/// The durable result of a previously committed order.
+#[derive(sqlx::FromRow)]
+pub struct VmOrderIdentity {
+    pub request_digest: Vec<u8>,
+    pub vm_id: u64,
+    pub subscription_id: u64,
+}
+
+pub struct VmOrderResult {
+    pub vm: Vm,
+    pub status: VmOrderStatusData,
+}
+
+pub struct VmOrderStatusData {
+    pub subscription: Subscription,
+    pub reverse_dns_by_assignment: std::collections::HashMap<u64, Option<String>>,
+}
+
+pub enum VmOrderClaim {
+    Existing(VmOrderIdentity),
+    New(Box<dyn VmOrderTransaction>),
+}
+
+/// Dropping an uncommitted claim rolls back the key and every staged row.
+#[async_trait]
+pub trait VmOrderTransaction: Send {
+    async fn commit(self: Box<Self>, order: NewVmOrder) -> DbResult<(Vm, u64)>;
+}
+
 #[async_trait]
 pub trait LNVpsDbBase: Send + Sync {
     /// Migrate database
@@ -195,6 +235,40 @@ pub trait LNVpsDbBase: Send + Sync {
 
     /// Get a user by id
     async fn get_user(&self, id: u64) -> DbResult<User>;
+
+    /// Resolve an authenticated identity without attempting an account insert.
+    async fn find_order_user(&self, _pubkey: &[u8; 32]) -> DbResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Look up a committed VM order without opening a claim transaction.
+    async fn find_vm_order(
+        &self,
+        _user_id: u64,
+        _order_id: [u8; 16],
+    ) -> DbResult<Option<VmOrderIdentity>> {
+        Ok(None)
+    }
+
+    /// Claim the account-scoped VM order or read the committed result.
+    async fn claim_vm_order(
+        &self,
+        _user_id: u64,
+        _order_id: [u8; 16],
+        _request_digest: [u8; 32],
+    ) -> DbResult<VmOrderClaim> {
+        Err(anyhow!("VM order identity is unavailable").into())
+    }
+
+    /// Fetch the original VM and reply data in the same read that checks ownership and linkage.
+    async fn get_vm_order_result(
+        &self,
+        _user_id: u64,
+        _vm_id: u64,
+        _subscription_id: u64,
+    ) -> DbResult<VmOrderResult> {
+        Err(anyhow!("VM order identity is unavailable").into())
+    }
 
     /// Update user record
     async fn update_user(&self, user: &User) -> DbResult<()>;

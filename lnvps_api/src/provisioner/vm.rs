@@ -18,9 +18,9 @@ use lnvps_api_common::{
 };
 use lnvps_api_common::{ExchangeRateService, SnapshotAction, VmHistoryLogger, op_fatal};
 use lnvps_db::{
-    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, PaymentMethod,
-    PaymentType, Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType,
-    Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType, VmIpAssignment, VmTemplate,
+    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, NewVmOrder,
+    Subscription, SubscriptionLineItem, Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType,
+    VmIpAssignment, VmTemplate,
 };
 
 /// Ensure an OS image's CPU architecture is compatible with the target
@@ -185,12 +185,27 @@ impl VmProvisioner {
         ref_code: Option<String>,
         host_id: Option<u64>,
     ) -> Result<Vm> {
-        let user = self.db.get_user(user_id).await?;
-        lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
+        self.db.get_user(user_id).await?;
+        lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user_id).await?;
         let template = self.db.get_vm_template(template_id).await?;
+        let order = self
+            .prepare_standard_order(user_id, &template, image_id, ssh_key_id, ref_code, host_id)
+            .await?;
+        self.save_vm_order(order).await
+    }
+
+    pub(crate) async fn prepare_standard_order(
+        &self,
+        user_id: u64,
+        template: &VmTemplate,
+        image_id: u64,
+        ssh_key_id: u64,
+        ref_code: Option<String>,
+        host_id: Option<u64>,
+    ) -> Result<NewVmOrder> {
         let image = self.db.get_os_image(image_id).await?;
         let ssh_key = self.db.get_user_ssh_key(ssh_key_id).await?;
-        if ssh_key.user_id != user.id {
+        if ssh_key.user_id != user_id {
             bail!("SSH key does not belong to this user");
         }
 
@@ -210,7 +225,7 @@ impl VmProvisioner {
         // TODO: cache capacity somewhere
         let cap = HostCapacityService::new(self.db.clone());
         let host = cap
-            .get_host_for_template_ip_aware(template.region_id, &template, host_id)
+            .get_host_for_template_ip_aware(template.region_id, template, host_id)
             .await?;
 
         let pick_disk = if let Some(hd) = host.disks.first() {
@@ -225,7 +240,7 @@ impl VmProvisioner {
         // Create subscription for this VM
         let subscription = Subscription {
             id: 0,
-            user_id: user.id,
+            user_id,
             company_id: region.company_id,
             name: format!("{} subscription", template.name),
             description: None,
@@ -255,26 +270,20 @@ impl VmProvisioner {
             deactivated_at: None,
             parent_line_item_id: None,
         };
-        let (subscription_id, line_item_ids) = self
-            .db
-            .insert_subscription_with_line_items(&subscription, vec![line_item])
-            .await?;
-        let subscription_line_item_id = line_item_ids[0];
-
-        let mut new_vm = Vm {
+        let vm = Vm {
             id: 0,
             host_id: host.host.id,
-            user_id: user.id,
+            user_id,
             image_id: image.id,
             template_id: Some(template.id),
             custom_template_id: None,
-            subscription_line_item_id,
+            subscription_line_item_id: 0,
             ssh_key_id: Some(ssh_key.id),
             disk_id: pick_disk.disk.id,
-            mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
+            mac_address: UNASSIGNED_MAC.to_string(),
             ssh_host_keys: None,
             deleted: false,
-            ref_code: self.foreign_ref_code(user.id, ref_code).await,
+            ref_code: self.foreign_ref_code(user_id, ref_code).await,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
@@ -282,22 +291,12 @@ impl VmProvisioner {
             desired_running: false,
         };
 
-        let new_id = self.db.insert_vm(&new_vm).await?;
-        new_vm.id = new_id;
-
-        // Update subscription and line item names now that the VM ID is known
-        let mut sub = self.db.get_subscription(subscription_id).await?;
-        sub.name = format!("VM{} subscription", new_vm.id);
-        self.db.update_subscription(&sub).await?;
-
-        let mut li = self
-            .db
-            .get_subscription_line_item(subscription_line_item_id)
-            .await?;
-        li.name = format!("VM{} - {}", new_vm.id, template.name);
-        self.db.update_subscription_line_item(&li).await?;
-
-        Ok(new_vm)
+        Ok(NewVmOrder {
+            vm,
+            subscription,
+            line_item,
+            custom_template: None,
+        })
     }
 
     /// Provision a new VM for a user on the database
@@ -308,17 +307,31 @@ impl VmProvisioner {
     pub async fn provision_custom(
         &self,
         user_id: u64,
-        mut template: VmCustomTemplate,
+        template: VmCustomTemplate,
         image_id: u64,
         ssh_key_id: u64,
         ref_code: Option<String>,
     ) -> Result<Vm> {
-        let user = self.db.get_user(user_id).await?;
-        lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
+        self.db.get_user(user_id).await?;
+        lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user_id).await?;
+        let order = self
+            .prepare_custom_order(user_id, template, image_id, ssh_key_id, ref_code)
+            .await?;
+        self.save_vm_order(order).await
+    }
+
+    pub(crate) async fn prepare_custom_order(
+        &self,
+        user_id: u64,
+        mut template: VmCustomTemplate,
+        image_id: u64,
+        ssh_key_id: u64,
+        ref_code: Option<String>,
+    ) -> Result<NewVmOrder> {
         let pricing = self.db.get_custom_pricing(template.pricing_id).await?;
         let image = self.db.get_os_image(image_id).await?;
         let ssh_key = self.db.get_user_ssh_key(ssh_key_id).await?;
-        if ssh_key.user_id != user.id {
+        if ssh_key.user_id != user_id {
             bail!("SSH key does not belong to this user");
         }
 
@@ -352,16 +365,11 @@ impl VmProvisioner {
             bail!("No host disk found")
         };
 
-        // insert custom templates
-        let template_id = self.db.insert_custom_vm_template(&template).await?;
         let region = self.db.get_host_region(pricing.region_id).await?;
 
-        // Create subscription for this custom VM. It bills on the pricing model's
-        // interval (monthly unless the model says otherwise); the amount is
-        // computed at payment time.
         let subscription = Subscription {
             id: 0,
-            user_id: user.id,
+            user_id,
             company_id: region.company_id,
             name: "Custom VM subscription".to_string(),
             description: None,
@@ -383,35 +391,28 @@ impl VmProvisioner {
             subscription_type: LineItemType::Vps,
             name: pricing.name.clone(),
             description: None,
-            // Recorded base monthly amount; the exact charge is recomputed from
-            // the VM's specs (and IP assignments) at payment time. Filled in
-            // below once the VM id is known.
-            amount: 0,
+            amount: PricingEngine::get_custom_vm_cost_amount(&self.db, &template)
+                .await?
+                .total(),
             setup_amount: 0,
             configuration: None,
             deactivated_at: None,
             parent_line_item_id: None,
         };
-        let (subscription_id, line_item_ids) = self
-            .db
-            .insert_subscription_with_line_items(&subscription, vec![line_item])
-            .await?;
-        let subscription_line_item_id = line_item_ids[0];
-
-        let mut new_vm = Vm {
+        let vm = Vm {
             id: 0,
             host_id: host.host.id,
-            user_id: user.id,
+            user_id,
             image_id: image.id,
             template_id: None,
-            custom_template_id: Some(template_id),
-            subscription_line_item_id,
+            custom_template_id: None,
+            subscription_line_item_id: 0,
             ssh_key_id: Some(ssh_key.id),
             disk_id: pick_disk.disk.id,
-            mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
+            mac_address: UNASSIGNED_MAC.to_string(),
             ssh_host_keys: None,
             deleted: false,
-            ref_code: self.foreign_ref_code(user.id, ref_code).await,
+            ref_code: self.foreign_ref_code(user_id, ref_code).await,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
@@ -419,26 +420,43 @@ impl VmProvisioner {
             desired_running: false,
         };
 
-        let new_id = self.db.insert_vm(&new_vm).await?;
-        new_vm.id = new_id;
+        Ok(NewVmOrder {
+            vm,
+            subscription,
+            line_item,
+            custom_template: Some(template),
+        })
+    }
 
-        // Update subscription and line item names now that the VM ID is known
-        let mut sub = self.db.get_subscription(subscription_id).await?;
-        sub.name = format!("VM{} subscription", new_vm.id);
-        self.db.update_subscription(&sub).await?;
-
-        let mut li = self
+    pub(crate) async fn save_vm_order(&self, order: NewVmOrder) -> Result<Vm> {
+        let NewVmOrder {
+            mut vm,
+            mut subscription,
+            mut line_item,
+            custom_template,
+        } = order;
+        if let Some(template) = custom_template {
+            vm.custom_template_id = Some(self.db.insert_custom_vm_template(&template).await?);
+        }
+        let (subscription_id, line_items) = self
             .db
-            .get_subscription_line_item(subscription_line_item_id)
+            .insert_subscription_with_line_items(&subscription, vec![line_item.clone()])
             .await?;
-        li.name = format!("VM{} - {}", new_vm.id, pricing.name);
-        // Record the base amount per billing interval now that the VM id is known. With no IP
-        // assignments yet this prices the base config plus the minimum 1x IPv4/IPv6.
-        let price = PricingEngine::get_custom_vm_cost_amount(&self.db, &template).await?;
-        li.amount = price.total();
-        self.db.update_subscription_line_item(&li).await?;
+        vm.subscription_line_item_id = line_items[0];
+        vm.id = self.db.insert_vm(&vm).await?;
 
-        Ok(new_vm)
+        subscription = self.db.get_subscription(subscription_id).await?;
+        subscription.name = format!("VM{} subscription", vm.id);
+        self.db.update_subscription(&subscription).await?;
+
+        line_item = self
+            .db
+            .get_subscription_line_item(vm.subscription_line_item_id)
+            .await?;
+        line_item.name = format!("VM{} - {}", vm.id, line_item.name);
+        self.db.update_subscription_line_item(&line_item).await?;
+
+        Ok(vm)
     }
 
     /// Import a VM that already exists on a host but isn't tracked in the
@@ -1495,8 +1513,8 @@ mod tests {
     };
     use lnvps_db::{
         AccessPolicy, DiskInterface, DiskType, IntervalType, LNVpsDbBase, NetworkAccessPolicy,
-        RouterKind, Subscription, User, UserSshKey, VmCustomPricing, VmCustomPricingDisk,
-        VmTemplate,
+        PaymentMethod, RouterKind, Subscription, User, UserSshKey, VmCustomPricing,
+        VmCustomPricingDisk, VmTemplate,
     };
     use std::net::IpAddr;
     use std::str::FromStr;

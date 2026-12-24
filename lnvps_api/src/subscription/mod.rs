@@ -24,8 +24,9 @@ use lnvps_api_common::{
     GatewayCryptoRequest, GatewayInvoice, GatewayInvoiceRequest, OffSessionRenewals, PaymentGateway,
 };
 use lnvps_db::{
-    LNVpsDb, LineItemType, PaymentMethod, RenewalSource, Subscription, SubscriptionLineItem,
-    SubscriptionPayment, SubscriptionPaymentType, User, UserPaymentMethod, VmAddonKind,
+    LNVpsDb, LineItemType, NewVmOrder, PaymentMethod, RenewalSource, Subscription,
+    SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType, User, UserPaymentMethod,
+    VmAddonKind,
 };
 use log::{debug, info, warn};
 use payments_rs::currency::{Currency, CurrencyAmount};
@@ -54,8 +55,8 @@ mod gateway_crypto_tests;
 #[cfg(test)]
 mod gateway_row_tests;
 mod ip_range;
-mod saved_charge;
 mod marketplace_node_fee;
+mod saved_charge;
 mod vm;
 mod vm_addon;
 mod vpn;
@@ -240,6 +241,20 @@ fn credit_covers(credit: Option<&AppliedCredit>, net: u64, tax: u64) -> bool {
     credit.is_some_and(|c| c.amount >= net + tax)
 }
 
+#[derive(Debug)]
+struct HourlyCreditRequired;
+
+impl std::fmt::Display for HourlyCreditRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Hourly billing is paid from account credit. Top up your credit and turn on \
+             'apply credit automatically' so your balance covers the next hour.",
+        )
+    }
+}
+
+impl std::error::Error for HourlyCreditRequired {}
+
 /// Hourly subscriptions are paid from account credit only.
 ///
 /// An hourly plan renews every hour, so collecting it through a Lightning
@@ -256,10 +271,7 @@ fn ensure_credit_funded_if_hourly(
     {
         return Ok(());
     }
-    bail!(
-        "Hourly billing is paid from account credit. Top up your credit and turn on \
-         'apply credit automatically' so your balance covers the next hour."
-    )
+    Err(HourlyCreditRequired.into())
 }
 
 fn scale_fee(fee: u64, collected: u64, billable: u64) -> u64 {
@@ -1299,9 +1311,6 @@ impl SubscriptionHandler {
         intervals: u32,
         discount_code: Option<String>,
     ) -> Result<PricedRenewal> {
-        let intervals = intervals.max(1);
-
-        // Get subscription and line items
         let subscription = self.db.get_subscription(subscription_id).await?;
         let line_items = self
             .db
@@ -1312,6 +1321,27 @@ impl SubscriptionHandler {
             // renewed or handed lifecycle events.
             .filter(|li| li.is_active())
             .collect::<Vec<_>>();
+        self.price_renewal_items(
+            subscription,
+            &line_items,
+            method,
+            intervals,
+            discount_code,
+            None,
+        )
+        .await
+    }
+
+    async fn price_renewal_items(
+        &self,
+        subscription: Subscription,
+        line_items: &[SubscriptionLineItem],
+        method: PaymentMethod,
+        intervals: u32,
+        discount_code: Option<String>,
+        new_order: Option<&NewVmOrder>,
+    ) -> Result<PricedRenewal> {
+        let intervals = intervals.max(1);
         ensure!(
             !line_items.is_empty(),
             "Subscription has no active line items"
@@ -1338,9 +1368,12 @@ impl SubscriptionHandler {
         // Accumulate non-VM amounts (in subscription currency) for conversion
         let mut non_vm_interval_cost: u64 = 0;
 
-        for item in &line_items {
+        for item in line_items {
             if item.subscription_type == LineItemType::Vps {
-                let vm = self.db.get_vm_by_line_item(item.id).await?;
+                let vm = match new_order {
+                    Some(order) => order.vm.clone(),
+                    None => self.db.get_vm_by_line_item(item.id).await?,
+                };
                 // Block renewals on a host that is being sunset once the VM's
                 // current expiry has reached the sunset date. Users can renew
                 // right up to the deadline, then must migrate to another host.
@@ -1357,7 +1390,9 @@ impl SubscriptionHandler {
                 // A discounted order is always priced fresh: handing back an
                 // invoice created before the code was entered would charge the
                 // customer list price while telling them the code worked.
-                let cost = if discount_code.is_some() {
+                let cost = if let Some(order) = new_order {
+                    CostResult::New(self.pe.get_new_vm_cost(order, method).await?)
+                } else if discount_code.is_some() {
                     self.pe
                         .get_vm_cost_for_intervals_fresh(vm.id, method, intervals)
                         .await?
@@ -1525,7 +1560,7 @@ impl SubscriptionHandler {
             .quote_discount(
                 discount_code,
                 &subscription,
-                &line_items,
+                line_items,
                 intervals,
                 total_amount,
                 payment_currency,
@@ -2968,6 +3003,37 @@ impl SubscriptionHandler {
             quote.amount,
             quote.tax,
         ))
+    }
+
+    pub(crate) async fn credit_covers_vm_order(&self, order: &NewVmOrder) -> Result<bool> {
+        if !self
+            .has_spendable_credit(order.subscription.user_id)
+            .await?
+        {
+            return Ok(false);
+        }
+        let priced = self
+            .price_renewal_items(
+                order.subscription.clone(),
+                std::slice::from_ref(&order.line_item),
+                PaymentMethod::Lightning,
+                1,
+                None,
+                Some(order),
+            )
+            .await;
+        match priced {
+            Ok(PricedRenewal::Priced { quote, .. }) => Ok(credit_covers(
+                quote.credit.as_ref(),
+                quote.amount,
+                quote.tax,
+            )),
+            Ok(PricedRenewal::Existing(_)) => {
+                bail!("A new VM order cannot have an existing payment")
+            }
+            Err(e) if e.is::<HourlyCreditRequired>() => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Attempt automatic renewal using the user's default saved payment method,

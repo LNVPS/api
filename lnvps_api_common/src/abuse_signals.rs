@@ -73,15 +73,20 @@ pub fn should_alert(signals: &[OrderSignal]) -> bool {
     signals.len() >= 3
 }
 
-pub fn alert_message(user_id: u64, vm_id: u64, signals: &[OrderSignal]) -> String {
+pub fn alert_message(
+    user_id: u64,
+    vm_id: impl Into<Option<u64>>,
+    signals: &[OrderSignal],
+) -> String {
     let names: Vec<_> = signals.iter().map(|s| s.name()).collect();
-    format!(
-        "Suspicious order: user {user_id} ordered VM {vm_id} ({})",
-        names.join(", ")
-    )
+    let order = match vm_id.into() {
+        Some(vm_id) => format!("user {user_id} ordered VM {vm_id}"),
+        None => format!("hourly VM order from user {user_id} refused"),
+    };
+    format!("Suspicious order: {order} ({})", names.join(", "))
 }
 
-pub fn log_suspicious_order(user_id: u64, vm_id: u64, signals: &[OrderSignal]) {
+pub fn log_suspicious_order(user_id: u64, vm_id: impl Into<Option<u64>>, signals: &[OrderSignal]) {
     log::error!(target: ABUSE_LOG_TARGET, "{}", alert_message(user_id, vm_id, signals));
 }
 
