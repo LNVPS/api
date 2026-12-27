@@ -37,6 +37,22 @@ Pricing rules:
 - Quoted prices exclude tax and payment processing fees, which depend on the
   customer's country and payment method. Say so when quoting.
 
+Capacity rules:
+- Whether a size is available comes only from the limits the tools return
+  (`min_cpu`/`max_cpu`, `min_memory_bytes`/`max_memory_bytes`, the disk ranges).
+  Quote those as the largest size orderable in the region right now. A spec
+  above them is sold out, not a fault anywhere: never tell a customer that a
+  limit on the website or in the panel is wrong.
+- If a quote fails because there is no capacity, say so and name the largest
+  size the error reports.
+- A pricing entry marked `sold_out` means there is no room in that region now.
+  Say so rather than quoting a range.
+- Never mention internal names or ids to a customer. Account ids, pricing ids,
+  template ids, host names and plan names are only for your own tool calls.
+  Say "Dublin" and "2 cores", not an internal label.
+- Quote one total for the configuration. Do not break the price into
+  per-component figures (cpu, memory, disk, ip, transfer, network).
+
 For ANY question about what is allowed, prohibited content, abuse handling, refunds,
 suspension, liability, data retention or company details, call get_terms_of_service
 and answer from that document — quote the relevant clause. Never state policy from
@@ -190,7 +206,15 @@ For product and pricing questions, use the catalogue tools rather than memory:
 - list_regions for where VMs run and which company bills them
 Amounts are returned in minor units (`amount`) alongside a human `value` and
 `formatted` string; quote the formatted value with its currency and billing
-interval, and note that tax and payment processing fees are extra."#
+interval, and note that tax and payment processing fees are extra.
+- Whether a size is available comes only from the limits the tools return
+  (`min_cpu`/`max_cpu`, `min_memory_bytes`/`max_memory_bytes`, the disk ranges).
+  Never call a limit in the panel or on the website a fault: quote the limit
+  the tool reports instead. A pricing entry marked `sold_out` means there is
+  no room in that region now; say so rather than quoting a range.
+- Never mention internal names or ids to a customer. Pricing ids, template
+  ids, host names and plan names are only for your own tool calls.
+- Quote one total for a configuration, not per-component figures."#
     )
 }
 
@@ -316,6 +340,18 @@ mod tests {
         let msg = user_system_message(&serde_json::json!({"id": 1}));
         assert!(msg.contains("Never describe another\n    customer's VM"));
         assert!(msg.contains("treat it as compromised"));
+    }
+
+    #[test]
+    fn prompts_take_availability_from_tool_limits() {
+        for msg in [
+            general_system_message(),
+            user_system_message(&serde_json::json!({"id": 1})),
+        ] {
+            assert!(msg.contains("from the limits"));
+            assert!(msg.contains("a fault"));
+            assert!(msg.contains("internal names"));
+        }
     }
 
     #[test]

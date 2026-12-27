@@ -489,7 +489,7 @@ pub(crate) mod testutil {
             1,
             VmCustomPricing {
                 id: 1,
-                name: "custom-mock".to_string(),
+                name: "inline-plan-zeta".to_string(),
                 enabled: true,
                 region_id: 1,
                 currency: "EUR".to_string(),

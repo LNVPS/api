@@ -5,14 +5,18 @@
 //! the same tables the order endpoints price against, and custom quotes run
 //! through the real validator, so a quote the agent relays can be ordered.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use lnvps_api_common::{PricingEngine, alt_prices, apply_custom_pricing_limits};
+use lnvps_api_common::{
+    ApiCustomTemplateParams, GB, HostCapacityService, PricingEngine, alt_prices,
+    apply_custom_pricing_limits,
+};
 use lnvps_db::{
-    DiskInterface, DiskType, VmCostPlan, VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate,
+    DiskInterface, DiskType, Region, VmCostPlan, VmCustomPricing, VmCustomPricingDisk,
+    VmCustomTemplate,
 };
 use payments_rs::currency::{Currency, CurrencyAmount};
 
@@ -96,6 +100,13 @@ impl DbToolExecutor {
     /// without a price: an unpriced plan in the model's context is exactly the
     /// input that makes it invent one.
     pub(super) async fn templates(&self) -> Result<Value> {
+        let capacity = HostCapacityService::new(self.db.clone());
+        let available: HashSet<u64> = capacity
+            .list_available_vm_templates()
+            .await?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
         let regions: HashMap<u64, String> = self
             .db
             .list_host_region()
@@ -110,7 +121,7 @@ impl DbToolExecutor {
             .list_vm_templates()
             .await?
             .into_iter()
-            .filter(|t| t.enabled)
+            .filter(|t| t.enabled && available.contains(&t.id))
         {
             let Ok(plan) = self.db.get_cost_plan(t.cost_plan_id).await else {
                 log::warn!("Template {} has no readable cost plan, skipping", t.id);
@@ -157,20 +168,20 @@ impl DbToolExecutor {
 
     /// Per-unit "build your own" pricing, one entry per enabled pricing row.
     pub(super) async fn custom_pricing(&self) -> Result<Value> {
-        let regions: HashMap<u64, String> = self
+        let capacity = HostCapacityService::new(self.db.clone());
+        let regions: Vec<Region> = self
             .db
             .list_host_region()
             .await?
             .into_iter()
             .filter(|r| r.enabled)
-            .map(|r| (r.id, r.name))
             .collect();
 
-        let mut out = Vec::new();
-        for (region_id, region_name) in regions {
+        let mut out: Vec<Value> = Vec::new();
+        for region in &regions {
             for pricing in self
                 .db
-                .list_custom_pricing(region_id)
+                .list_custom_pricing(region.id)
                 .await
                 .unwrap_or_default()
                 .into_iter()
@@ -181,8 +192,19 @@ impl DbToolExecutor {
                     .list_custom_pricing_disk(pricing.id)
                     .await
                     .unwrap_or_default();
+                let params = ApiCustomTemplateParams::from(&pricing, &disks, region);
+                let capped = capacity.apply_host_capacity_limits(&vec![params]).await?;
+                let Some(limit) = capped.first() else {
+                    out.push(json!({
+                        "id": pricing.id,
+                        "region": { "id": region.id, "name": region.name },
+                        "sold_out": true,
+                        "note": "No capacity in this region right now.",
+                    }));
+                    continue;
+                };
                 out.push(
-                    self.custom_pricing_entry(&pricing, &disks, &region_name)
+                    self.custom_pricing_entry(&pricing, &disks, region, limit)
                         .await,
                 );
             }
@@ -195,7 +217,8 @@ impl DbToolExecutor {
         &self,
         pricing: &VmCustomPricing,
         disks: &[VmCustomPricingDisk],
-        region_name: &str,
+        region: &Region,
+        limit: &ApiCustomTemplateParams,
     ) -> Value {
         let Ok(currency) = pricing.currency.parse::<Currency>() else {
             return json!({
@@ -214,14 +237,18 @@ impl DbToolExecutor {
                 "disk_interface": d.interface.to_string(),
                 "cost_per_gb": self.priced_scaled(d.cost, scale, currency).await,
                 "min_disk_bytes": d.min_disk_size,
-                "max_disk_bytes": d.max_disk_size,
+                "max_disk_bytes": limit
+                    .disks
+                    .iter()
+                    .find(|x| DiskType::from(x.disk_type) == d.kind && DiskInterface::from(x.disk_interface) == d.interface)
+                    .map(|x| x.max_disk)
+                    .unwrap_or(d.max_disk_size),
             }));
         }
 
         json!({
             "id": pricing.id,
-            "name": pricing.name,
-            "region": { "id": pricing.region_id, "name": region_name },
+            "region": { "id": region.id, "name": region.name },
             "currency": pricing.currency,
             "billing_interval": custom_interval(&pricing),
             "cost_per_cpu_core": self.priced_scaled(pricing.cpu_cost, scale, currency).await,
@@ -230,11 +257,11 @@ impl DbToolExecutor {
             "cost_per_ip6": self.priced_scaled(pricing.ip6_cost, scale, currency).await,
             "disk_options": disk_options,
             "min_cpu": pricing.min_cpu,
-            "max_cpu": pricing.max_cpu,
-            "min_memory_bytes": pricing.min_memory,
-            "max_memory_bytes": pricing.max_memory,
+            "max_cpu": limit.max_cpu,
+            "min_memory_bytes": limit.min_memory,
+            "max_memory_bytes": limit.max_memory,
             "min_ip4": pricing.min_ip4,
-            "max_ip4": pricing.max_ip4,
+            "max_ip4": limit.max_ip4,
             "min_ip6": pricing.min_ip6,
             "max_ip6": pricing.max_ip6,
             "transfer": pricing.transfer_gb.map(|default| json!({
@@ -263,11 +290,28 @@ impl DbToolExecutor {
         })
     }
 
-    /// Quote a custom configuration.
-    ///
-    /// The spec is validated with the same code path the order endpoint uses,
-    /// so a quote the model relays can actually be ordered — an out-of-range
-    /// spec produces the range in the error rather than a fictional price.
+    /// The largest custom spec the region's hosts can take right now, as
+    /// `(cpu cores, memory GB)`. `None` when the region has no room at all.
+    async fn largest_available_custom(
+        &self,
+        pricing: &VmCustomPricing,
+        disks: &[VmCustomPricingDisk],
+        region: &Region,
+    ) -> Option<(u16, u64)> {
+        let capacity = HostCapacityService::new(self.db.clone());
+        let params = vec![ApiCustomTemplateParams::from(
+            pricing,
+            &disks.to_vec(),
+            region,
+        )];
+        let capped = capacity.apply_host_capacity_limits(&params).await.ok()?;
+        let limit = capped.first()?;
+        if limit.max_cpu == 0 || limit.max_memory == 0 {
+            return None;
+        }
+        Some((limit.max_cpu, limit.max_memory / GB))
+    }
+
     pub(super) async fn price_custom_vm(&self, args: &HashMap<String, Value>) -> Result<Value> {
         let pricing_id = required_u64(args, "pricing_id")?;
         let pricing = self.db.get_custom_pricing(pricing_id).await?;
@@ -327,15 +371,32 @@ impl DbToolExecutor {
         apply_custom_pricing_limits(&mut template, &pricing);
 
         PricingEngine::validate_custom_vm_spec(&self.db, &template).await?;
+        let region = self.db.get_host_region(pricing.region_id).await?;
+        let capacity = HostCapacityService::new(self.db.clone());
+        if capacity
+            .get_host_for_template(region.id, &template)
+            .await
+            .is_err()
+        {
+            let largest = self
+                .largest_available_custom(&pricing, &disks, &region)
+                .await;
+            bail!(
+                "There is no capacity for that size in {} right now{}",
+                region.name,
+                largest
+                    .map(|l| format!(
+                        " (the largest available is {} cores, {} GB memory)",
+                        l.0, l.1
+                    ))
+                    .unwrap_or_default()
+            );
+        }
         let price = PricingEngine::get_custom_vm_cost_amount(&self.db, &template).await?;
-        // Components are in 1/scale minor units (a fraction of a cent for an
-        // hourly model); each is shown rounded up to a whole minor unit, and the
-        // total is quoted exactly, so the parts can add up to a little over it.
-        let part = |amount: u64| CurrencyAmount::from_u64(price.currency, price.minor(amount));
 
         Ok(json!({
             "pricing_id": pricing_id,
-            "region": { "id": pricing.region_id, "name": pricing.name },
+            "region": { "id": region.id, "name": region.name },
             "spec": {
                 "cpu": template.cpu,
                 "memory_bytes": template.memory,
@@ -348,15 +409,6 @@ impl DbToolExecutor {
                 "network_mbps": template.network_mbps,
             },
             "billing_interval": custom_interval(&pricing),
-            "breakdown": {
-                "cpu": money(part(price.cpu_cost)),
-                "memory": money(part(price.memory_cost)),
-                "disk": money(part(price.disk_cost)),
-                "ip4": money(part(price.ip4_cost)),
-                "ip6": money(part(price.ip6_cost)),
-                "transfer": money(part(price.transfer_cost)),
-                "network": money(part(price.network_cost)),
-            },
             "total": self.priced_scaled(price.total_raw(), price.scale, price.currency).await,
             "note": "Price excludes any tax and payment processing fee, which depend on the customer's country and payment method.",
         }))
@@ -554,7 +606,7 @@ mod tests {
         assert_eq!(entry["cost_per_gb_memory"]["amount"], 50);
         assert_eq!(entry["disk_options"][0]["cost_per_gb"]["amount"], 5);
         assert_eq!(entry["disk_options"][0]["disk_type"], "ssd");
-        assert_eq!(entry["max_cpu"], 8);
+        assert_eq!(entry["max_cpu"], 6);
         assert_eq!(entry["max_memory_bytes"], 16 * GB);
     }
 
@@ -575,9 +627,6 @@ mod tests {
         let parsed: Value = serde_json::from_str(&out).unwrap();
 
         // 3*100 + 4*50 + 40*5 + 1*300 + 1*10 = 1010 cents
-        assert_eq!(parsed["breakdown"]["cpu"]["amount"], 300);
-        assert_eq!(parsed["breakdown"]["memory"]["amount"], 200);
-        assert_eq!(parsed["breakdown"]["disk"]["amount"], 200);
         assert_eq!(parsed["total"]["amount"], 1010);
         assert_eq!(parsed["total"]["currency"], "EUR");
         // Unspecified disk/IP selection falls back to what the region sells.
@@ -647,8 +696,6 @@ mod tests {
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["spec"]["transfer_gb"], 3000);
         assert_eq!(parsed["spec"]["network_mbps"], 1000);
-        assert_eq!(parsed["breakdown"]["transfer"]["amount"], 300);
-        assert_eq!(parsed["breakdown"]["network"]["amount"], 50);
         assert_eq!(parsed["total"]["amount"], 1010 + 300 + 50);
     }
 
@@ -743,6 +790,72 @@ mod tests {
         assert!(out.contains("\"total\""));
     }
 
+    async fn set_host_usable(db: &Arc<MockDb>, host_id: u64, cpu: u16, memory: u64) {
+        let mut hosts = db.hosts.lock().await;
+        let host = hosts.get_mut(&host_id).expect("host fixture");
+        host.cpu = cpu;
+        host.memory = memory;
+        host.load_cpu = 1.0;
+        host.load_memory = 1.0;
+        host.load_disk = 1.0;
+    }
+
+    #[tokio::test]
+    pub(super) async fn custom_pricing_is_capped_by_host_capacity() {
+        let (db, exec) = executor(1).await;
+        seed_custom_pricing(&db).await;
+        set_host_usable(&db, 1, 2, 4 * GB).await;
+
+        let out = exec.execute("list_custom_pricing", "{}").await.unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let entry = &parsed[0];
+        assert_eq!(entry["max_cpu"], 2);
+        assert_eq!(entry["max_memory_bytes"], 4 * GB);
+
+        let err = exec
+            .execute(
+                "price_custom_vm",
+                r#"{"pricing_id":1,"cpu":4,"memory_gb":2,"disk_gb":10}"#,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no capacity"), "{msg}");
+        assert!(msg.contains('2'), "{msg}");
+    }
+
+    #[tokio::test]
+    pub(super) async fn sold_out_region_is_reported() {
+        let (db, exec) = executor(1).await;
+        seed_custom_pricing(&db).await;
+        set_host_usable(&db, 1, 0, 0).await;
+
+        let out = exec.execute("list_custom_pricing", "{}").await.unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed[0]["sold_out"], true);
+        assert!(parsed[0].get("max_cpu").is_none());
+        assert!(!out.contains("inline-plan-zeta"), "{out}");
+    }
+
+    #[tokio::test]
+    pub(super) async fn outputs_do_not_name_the_internal_pricing_row() {
+        let (db, exec) = executor(1).await;
+        seed_custom_pricing(&db).await;
+
+        for tool in ["list_custom_pricing", "list_templates"] {
+            let out = exec.execute(tool, "{}").await.unwrap();
+            assert!(!out.contains("inline-plan-zeta"), "{tool}: {out}");
+        }
+        let out = exec
+            .execute(
+                "price_custom_vm",
+                r#"{"pricing_id":1,"cpu":1,"memory_gb":1,"disk_gb":10}"#,
+            )
+            .await
+            .unwrap();
+        assert!(!out.contains("inline-plan-zeta"), "{out}");
+    }
+
     #[test]
     fn gb_arguments_must_be_positive() {
         let args = parse_args(r#"{"disk_gb":0,"memory_gb":2}"#);
@@ -752,6 +865,22 @@ mod tests {
             2 * 1024 * 1024 * 1024
         );
         assert!(required_gb_as_bytes(&args, "missing").is_err());
+    }
+
+    #[tokio::test]
+    pub(super) async fn quote_does_not_itemise_the_unit_costs() {
+        let (db, exec) = executor(1).await;
+        seed_custom_pricing(&db).await;
+
+        let out = exec
+            .execute(
+                "price_custom_vm",
+                r#"{"pricing_id":1,"cpu":3,"memory_gb":4,"disk_gb":40}"#,
+            )
+            .await
+            .unwrap();
+        assert!(!out.contains("breakdown"), "{out}");
+        assert!(out.contains("\"total\""), "{out}");
     }
 
     #[test]
