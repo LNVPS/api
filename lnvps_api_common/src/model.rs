@@ -179,6 +179,7 @@ impl ApiVmTemplate {
             // reported are the ones this VM actually runs under, not whatever
             // the pricing plan says today.
             limits: (&template).into(),
+            almost_sold_out: false,
         })
     }
 
@@ -243,6 +244,7 @@ impl ApiVmTemplate {
             ip6_count: template.ip6_count,
             transfer_gb: template.transfer_gb,
             limits: template.into(),
+            almost_sold_out: false,
         })
     }
 }
@@ -656,6 +658,9 @@ pub struct ApiVmTemplate {
     pub transfer_gb: Option<u32>,
     /// Performance caps enforced on a VM built from this offer.
     pub limits: ApiVmTemplateLimits,
+    /// True when usage of any resource the offer is sold from is above 90%.
+    #[serde(default)]
+    pub almost_sold_out: bool,
 }
 
 /// The performance caps an offer carries, as enforced on the hypervisor.
@@ -1164,6 +1169,9 @@ pub struct ApiCustomTemplateParams {
     /// Performance caps applied to every custom VM built from this plan,
     /// whatever specification is chosen. Not selectable.
     pub limits: ApiVmTemplateLimits,
+    /// True when usage of any resource the plan is sold from is above 90%.
+    #[serde(default)]
+    pub almost_sold_out: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -1241,6 +1249,7 @@ impl ApiCustomTemplateParams {
                 pricing.max_network_mbps,
             ),
             limits: pricing.into(),
+            almost_sold_out: false,
         }
     }
 }

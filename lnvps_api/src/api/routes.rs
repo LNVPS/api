@@ -50,7 +50,7 @@ use crate::host::{
     FullVmInfo, TimeSeries, TimeSeriesData, check_new_snapshot, get_host_client,
     validate_snapshot_name,
 };
-use crate::provisioner::{HostCapacityService, PricingEngine};
+use crate::provisioner::{CustomOffer, HostCapacityService, PricingEngine};
 
 /// Attach the live-chat support agent websocket.
 ///
@@ -1310,14 +1310,20 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         })
         .collect();
 
-    let ret = templates
-        .iter()
-        .filter_map(|i| {
-            let cp = cost_plans.get(&i.cost_plan_id)?;
-            let hr = regions.get(&i.region_id)?;
-            ApiVmTemplate::from_standard_data(i, cp, hr).ok()
-        })
-        .collect();
+    let mut ret: Vec<ApiVmTemplate> = Vec::new();
+    for i in &templates {
+        let Some(cp) = cost_plans.get(&i.cost_plan_id) else {
+            continue;
+        };
+        let Some(hr) = regions.get(&i.region_id) else {
+            continue;
+        };
+        let Ok(mut t) = ApiVmTemplate::from_standard_data(i, cp, hr) else {
+            continue;
+        };
+        t.almost_sold_out = hc.almost_sold_out(i.region_id, i).await.unwrap_or(false);
+        ret.push(t);
+    }
     let custom_templates: Vec<VmCustomPricing> =
         join_all(regions.keys().map(|k| this.db.list_custom_pricing(*k)))
             .await
@@ -1343,17 +1349,22 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         custom_template: if custom_templates.is_empty() {
             None
         } else {
-            let api_templates: Vec<ApiCustomTemplateParams> = custom_templates
-                .into_iter()
-                .filter_map(|t| {
-                    let region = regions.get(&t.region_id)?;
-                    Some(ApiCustomTemplateParams::from(
-                        &t,
-                        &custom_template_disks,
-                        region,
-                    ))
-                })
-                .collect();
+            let mut api_templates: Vec<ApiCustomTemplateParams> = Vec::new();
+            for t in &custom_templates {
+                let Some(region) = regions.get(&t.region_id) else {
+                    continue;
+                };
+                let mut p = ApiCustomTemplateParams::from(t, &custom_template_disks, region);
+                let offer = CustomOffer {
+                    pricing: t,
+                    disks: &custom_template_disks,
+                };
+                p.almost_sold_out = hc
+                    .almost_sold_out(t.region_id, &offer)
+                    .await
+                    .unwrap_or(false);
+                api_templates.push(p);
+            }
 
             Some(hc.apply_host_capacity_limits(&api_templates).await?)
         },

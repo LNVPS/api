@@ -5,8 +5,9 @@ use chrono::Utc;
 use futures::future::join_all;
 use ipnetwork::{IpNetwork, NetworkSize};
 use lnvps_db::{
-    App, AppCluster, CpuArch, CpuMfg, DbResult, DiskInterface, DiskType, IpRange, LNVpsDb,
-    VmCustomTemplate, VmHost, VmHostDisk, VmIpAssignment, VmTemplate,
+    App, AppCluster, CpuArch, CpuFeature, CpuMfg, DbResult, DiskInterface, DiskType, IpRange,
+    LNVpsDb, VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmHost, VmHostDisk,
+    VmIpAssignment, VmTemplate,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -336,6 +337,37 @@ impl HostCapacityService {
             .collect())
     }
 
+    /// Whether an offer sold in `region_id` is more than 90% used on any one of
+    /// CPU, memory, disk of the offer's kind, or the region's IPv4 ranges.
+    pub async fn almost_sold_out(&self, region_id: u64, offer: &impl SoldOutOffer) -> Result<bool> {
+        let hosts = self.region_capacity(region_id).await?;
+        let stockless =
+            crate::ip_provider::sells_without_stock(self.db.as_ref(), region_id, offer.ip4_count())
+                .await;
+        let pool: Vec<&HostCapacity> = hosts
+            .iter()
+            .filter(|h| {
+                h.host_matches(offer.cpu_mfg(), offer.cpu_arch(), offer.cpu_features())
+                    && h.disks
+                        .iter()
+                        .any(|d| offer.offers_disk(d.disk.kind, d.disk.interface))
+            })
+            .collect();
+        Ok(offer.sold_out(&pool, stockless))
+    }
+
+    async fn region_capacity(&self, region_id: u64) -> Result<Vec<HostCapacity>> {
+        let hosts = self.db.list_hosts().await?;
+        let caps = join_all(
+            hosts
+                .iter()
+                .filter(|h| h.region_id == region_id)
+                .map(|h| self.get_host_capacity(h, None, None)),
+        )
+        .await;
+        Ok(caps.into_iter().filter_map(|c| c.ok()).collect())
+    }
+
     /// Get available capacity of a given host
     pub async fn get_host_capacity(
         &self,
@@ -481,6 +513,121 @@ impl HostCapacityService {
     }
 }
 
+/// An offer that can be sold out of a region.
+pub trait SoldOutOffer {
+    fn cpu_mfg(&self) -> CpuMfg;
+    fn cpu_arch(&self) -> CpuArch;
+    fn cpu_features(&self) -> &[CpuFeature];
+    fn ip4_count(&self) -> u16;
+    fn offers_disk(&self, kind: DiskType, interface: DiskInterface) -> bool;
+
+    fn sold_out(&self, pool: &[&HostCapacity], stockless: bool) -> bool {
+        if pool.is_empty() {
+            return false;
+        }
+        let cpu_used: f64 = pool.iter().map(|h| h.cpu as f64).sum();
+        let cpu_sellable: f64 = pool
+            .iter()
+            .map(|h| h.host.cpu as f64 * h.load_factor.cpu as f64)
+            .sum();
+        let mem_used: f64 = pool.iter().map(|h| h.memory as f64).sum();
+        let mem_sellable: f64 = pool
+            .iter()
+            .map(|h| h.host.memory as f64 * h.load_factor.memory as f64)
+            .sum();
+        let mut disk_used = 0u64;
+        let mut disk_sellable = 0u64;
+        for h in pool {
+            for d in h.disks.iter() {
+                if !self.offers_disk(d.disk.kind, d.disk.interface) {
+                    continue;
+                }
+                disk_used = disk_used.saturating_add(d.usage);
+                disk_sellable = disk_sellable
+                    .saturating_add((d.disk.size as f64 * d.load_factor as f64).floor() as u64);
+            }
+        }
+        let (ip_used, ip_sellable) = ip4_totals(pool);
+        above_90(cpu_used, cpu_sellable)
+            || above_90(mem_used, mem_sellable)
+            || above_90(disk_used as f64, disk_sellable as f64)
+            || (!stockless && above_90(ip_used as f64, ip_sellable as f64))
+    }
+}
+
+fn above_90(used: f64, sellable: f64) -> bool {
+    sellable > 0.0 && used / sellable > 0.90
+}
+
+/// IPv4 used and sellable across the region, each range counted once: the same
+/// ranges are listed on every host's capacity.
+fn ip4_totals(pool: &[&HostCapacity]) -> (u128, u128) {
+    let mut seen = HashSet::new();
+    let mut used = 0u128;
+    let mut sellable = 0u128;
+    for h in pool {
+        for r in h.ranges.iter().filter(|r| r.is_ipv4()) {
+            if !seen.insert(r.range.id) {
+                continue;
+            }
+            used += r.usage;
+            sellable += r.usage + r.available_capacity();
+        }
+    }
+    (used, sellable)
+}
+
+impl SoldOutOffer for VmTemplate {
+    fn cpu_mfg(&self) -> CpuMfg {
+        Template::cpu_mfg(self)
+    }
+
+    fn cpu_arch(&self) -> CpuArch {
+        Template::cpu_arch(self)
+    }
+
+    fn cpu_features(&self) -> &[CpuFeature] {
+        Template::cpu_features(self)
+    }
+
+    fn ip4_count(&self) -> u16 {
+        self.ip4_count
+    }
+
+    fn offers_disk(&self, kind: DiskType, interface: DiskInterface) -> bool {
+        kind == self.disk_type && interface == self.disk_interface
+    }
+}
+
+pub struct CustomOffer<'a> {
+    pub pricing: &'a VmCustomPricing,
+    pub disks: &'a [VmCustomPricingDisk],
+}
+
+impl SoldOutOffer for CustomOffer<'_> {
+    fn cpu_mfg(&self) -> CpuMfg {
+        self.pricing.cpu_mfg
+    }
+
+    fn cpu_arch(&self) -> CpuArch {
+        self.pricing.cpu_arch
+    }
+
+    fn cpu_features(&self) -> &[CpuFeature] {
+        &self.pricing.cpu_features
+    }
+
+    fn ip4_count(&self) -> u16 {
+        self.pricing.min_ip4
+    }
+
+    fn offers_disk(&self, kind: DiskType, interface: DiskInterface) -> bool {
+        self.disks
+            .iter()
+            .any(|o| o.kind == kind && o.interface == interface)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadFactors {
     pub cpu: f32,
@@ -550,29 +697,32 @@ impl HostCapacity {
     }
 
     pub fn can_accommodate_with(&self, template: &impl Template, require_ip4: bool) -> bool {
-        // Check cpu manufacturer match (Unknown means any)
-        let mfg_ok =
-            template.cpu_mfg() == CpuMfg::Unknown || self.host.cpu_mfg == template.cpu_mfg();
-        // Check cpu architecture match (Unknown means any)
-        let arch_ok =
-            template.cpu_arch() == CpuArch::Unknown || self.host.cpu_arch == template.cpu_arch();
-        // Check that the host has all required CPU features (empty list means any)
-        let features_ok = template.cpu_features().is_empty()
-            || template
-                .cpu_features()
-                .iter()
-                .all(|f| self.host.cpu_features.contains(f));
-
-        mfg_ok
-            && arch_ok
-            && features_ok
-            && self.available_cpu() >= template.cpu()
+        self.host_matches(
+            template.cpu_mfg(),
+            template.cpu_arch(),
+            template.cpu_features(),
+        ) && self.available_cpu() >= template.cpu()
             && self.available_memory() >= template.memory()
             && self
                 .disks
                 .iter()
                 .any(|d| d.available_capacity() >= template.disk_size())
             && (!require_ip4 || self.available_ip4() >= template.ip4_count() as u128)
+    }
+
+    /// CPU requirement checks shared by scheduling and the almost sold out report.
+    pub fn host_matches(
+        &self,
+        cpu_mfg: CpuMfg,
+        cpu_arch: CpuArch,
+        cpu_features: &[CpuFeature],
+    ) -> bool {
+        (cpu_mfg == CpuMfg::Unknown || self.host.cpu_mfg == cpu_mfg)
+            && (cpu_arch == CpuArch::Unknown || self.host.cpu_arch == cpu_arch)
+            && (cpu_features.is_empty()
+                || cpu_features
+                    .iter()
+                    .all(|f| self.host.cpu_features.contains(f)))
     }
 
     /// Free IPv4 addresses across every range in the host's region.
@@ -846,6 +996,10 @@ pub struct AppRegionAvailability {
     pub available: bool,
     pub ingress_domain: String,
 }
+
+#[cfg(test)]
+#[path = "capacity_sold_out_tests.rs"]
+mod sold_out_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1565,6 +1719,7 @@ mod tests {
             transfer: None,
             network: None,
             limits: Default::default(),
+            almost_sold_out: false,
         }
     }
 

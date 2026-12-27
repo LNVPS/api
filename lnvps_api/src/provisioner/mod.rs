@@ -20,7 +20,7 @@ mod integration_retry_tests;
 mod rollback_tests;
 
 pub use ip_range::*;
-pub use lnvps_api_common::{HostCapacityService, NetworkProvisioner, PricingEngine};
+pub use lnvps_api_common::{CustomOffer, HostCapacityService, NetworkProvisioner, PricingEngine};
 pub use marketplace_tunnel::*;
 pub use migrate::*;
 pub use probe::*;
