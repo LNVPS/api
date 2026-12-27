@@ -805,51 +805,40 @@ impl ProxmoxClient {
     }
 
     /// Delete a snippet from every snippet storage, as the configured storage may
-    /// have changed since the file was written. An offline storage is an error, as
-    /// its file would look absent and come back with the storage.
+    /// have changed since the file was written. A failure doesn't stop the others,
+    /// and the first one is returned. An offline storage is an error, as its file
+    /// would look absent and come back with the storage.
     async fn remove_snippet(&self, filename: &str) -> OpResult<()> {
         self.forget_snippet(filename).await;
 
-        let ssh_config = match &self.ssh {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+        if self.ssh.is_none() {
+            return Ok(());
+        }
         let (storages, offline): (Vec<_>, Vec<_>) = self
             .list_storage(&self.node)
             .await?
             .into_iter()
             .filter(|s| s.contents().contains(&StorageContent::Snippets) && s.enabled != Some(0))
             .partition(|s| s.active != Some(0));
-        let offline = match offline.first() {
-            Some(s) => Err(OpError::Transient(anyhow::anyhow!(
-                "Can't remove snippet {filename}: storage {} is offline",
-                s.storage
-            ))),
-            None => Ok(()),
-        };
-        if storages.is_empty() {
-            return offline;
-        }
-        let host = self.api.base().host().unwrap().to_string();
-        let mut ssh = SshClient::new();
-        ssh.connect((host, 22), &ssh_config.user, &ssh_config.key)
-            .await
-            .map_err(OpError::Transient)?;
-
+        let mut result = Ok(());
         for storage in storages {
             let vol_ref = format!("{}:snippets/{filename}", storage.storage);
-            let (exit_code, output) = ssh
-                .execute(&Self::remove_snippet_command(&vol_ref))
-                .await
-                .map_err(OpError::Transient)?;
-            if exit_code != 0 {
-                return Err(OpError::Transient(anyhow::anyhow!(
-                    "Failed to remove snippet {vol_ref}: {}",
-                    output.trim()
-                )));
-            }
+            let reason = match self.ssh_run(Self::remove_snippet_command(&vol_ref)).await {
+                Ok((0, _)) => continue,
+                Ok((_, output)) => output.trim().to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            result = result.and(Err(OpError::Transient(anyhow::anyhow!(
+                "Failed to remove snippet {vol_ref}: {reason}"
+            ))));
         }
-        offline
+        if let Some(s) = offline.first() {
+            result = result.and(Err(OpError::Transient(anyhow::anyhow!(
+                "Can't remove snippet {filename}: storage {} is offline",
+                s.storage
+            ))));
+        }
+        result
     }
 
     pub async fn import_disk_image(&self, req: ImportDiskImageRequest) -> OpResult<()> {
@@ -4301,6 +4290,57 @@ mod tests {
             assert_eq!(result.is_ok(), succeeds);
             assert!(succeeds || matches!(result, Err(OpError::Transient(_))));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failing_storage_does_not_stop_the_snippet_cleanup() -> Result<()> {
+        let server = MockServer::start().await;
+        let storages = [("offline", 0), ("broken", 1), ("stuck", 1), ("good", 1)];
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/nodes/pve/storage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": storages.map(|(name, active)| serde_json::json!({
+                    "storage": name, "content": "snippets", "type": "dir",
+                    "enabled": 1, "active": active
+                }))
+            })))
+            .mount(&server)
+            .await;
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut client = user_data_client().with_ssh_exec(Arc::new({
+            let commands = commands.clone();
+            move |command: &str| {
+                let mut commands = commands.lock().unwrap();
+                commands.push(command.to_string());
+                match commands.len() {
+                    1 => Ok((1, "no such storage\n".to_string())),
+                    2 => Err(anyhow::anyhow!("timed out")),
+                    _ => Ok((0, String::new())),
+                }
+            }
+        }));
+        client.api = JsonApi::token(&server.uri(), "", true)?;
+        client.ssh = Some(SshConfig {
+            key: "unused-test-key".into(),
+            user: "root".into(),
+        });
+        let mut vm = mock_full_vm().vm;
+        vm.user_data_cleared = true;
+
+        let Err(OpError::Transient(error)) = client.remove_cleared_user_data(&vm).await else {
+            panic!("the failure must be reported as transient");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Failed to remove snippet broken:snippets/lnvps-user-1.yaml: no such storage"
+        );
+        assert_eq!(
+            *commands.lock().unwrap(),
+            ["broken", "stuck", "good"].map(|s| ProxmoxClient::remove_snippet_command(&format!(
+                "{s}:snippets/lnvps-user-1.yaml"
+            )))
+        );
         Ok(())
     }
 

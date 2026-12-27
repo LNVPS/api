@@ -1302,6 +1302,37 @@ mod tests {
         Ok(())
     }
 
+    /// The mock driver can't store the new seed. The old one, which may hold an
+    /// erased script, must be gone even then. `qemu_tests` checks the contents.
+    #[tokio::test]
+    async fn refresh_cloud_init_never_leaves_the_old_seed() -> Result<()> {
+        let host = host()?;
+        let mut info = vm_info();
+        info.vm.id = 424_247;
+        let volume = seed_volume(info.vm.id);
+        let old = xml::VolumeXML::new(&volume, 4096, VolumeFormat::Raw).to_xml()?;
+        host.conn
+            .run(move |c| {
+                let pool = storage::find_pool(c, "default-pool")?;
+                virt::storage_vol::StorageVol::create_xml(&pool, &old, 0)
+                    .map_err(|e| map_virt_error("create_storage_vol", e))?;
+                Ok(())
+            })
+            .await?;
+
+        assert!(host.refresh_cloud_init(&info).await.is_err());
+
+        let left = host
+            .conn
+            .run(move |c| {
+                let pool = storage::find_pool(c, "default-pool")?;
+                Ok(storage::find_volume(&pool, &volume)?.is_some())
+            })
+            .await?;
+        assert!(!left);
+        Ok(())
+    }
+
     #[test]
     fn seed_image_is_reproducible() -> Result<()> {
         let info = vm_info();

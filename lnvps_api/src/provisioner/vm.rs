@@ -1805,6 +1805,9 @@ mod tests {
                 true,
             ),
             (FreeBSD, "14.2", "freebsd.qcow2", false),
+            (OpenBSD, "7.8", "openbsd.qcow2", false),
+            (NetBSD, "10.1", "netbsd.qcow2", false),
+            (VoidLinux, "Latest", "void.qcow2", false),
             (Alpine, "3.24", "alpine-x86_64-cloudinit-r0.qcow2", true),
             (Alpine, "3.24", "alpine-x86_64-tiny-r0.qcow2", false),
             (
@@ -1824,6 +1827,21 @@ mod tests {
                 "{distribution} {version}: {artifact}"
             );
             check_user_data_image(&image, None)?;
+        }
+
+        image.distribution = NixOS;
+        for (flavour, supported) in [
+            ("cloudinit", true),
+            ("Encrypted", true),
+            ("minimal", false),
+            ("", false),
+        ] {
+            image.flavour = flavour.into();
+            assert_eq!(
+                check_user_data_image(&image, Some("#!/bin/sh\n")).is_ok(),
+                supported,
+                "NixOS flavour {flavour:?}"
+            );
         }
         Ok(())
     }
