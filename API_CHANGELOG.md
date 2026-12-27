@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **VM offers nearly sold out** (#3793): `GET /api/v1/vm/templates` gives each `ApiVmTemplate` and each region's `ApiCustomTemplateParams` an `almost_sold_out` flag (default `false`), true when CPU, memory, disk of the offer's kind, or the region's IPv4 ranges are more than 90% used. Additive, no migration.
+
 - **Admin reports**: `reports/time-series`, `reports/oss` and `reports/vat` take an optional comma separated `payment_method` filter (refunds follow the method of the payment they reverse) and echo `payment_methods` when it is set. Profit/loss, renewals and the payment methods trend are unchanged.
 
 - **Subscription billing interval** (#2968): `ApiSubscription` (list, get, create and update under `/api/v1/subscriptions`) now carries `interval_amount` (number of intervals per cycle) and `interval_type` (`day`, `month`, `year` or `hour`, same values as plan prices), so a client can label a yearly subscription correctly. Additive, no migration.

@@ -50,7 +50,7 @@ use crate::host::{
     FullVmInfo, TimeSeries, TimeSeriesData, check_new_snapshot, get_host_client,
     validate_snapshot_name,
 };
-use crate::provisioner::{HostCapacityService, PricingEngine, check_user_data_image};
+use crate::provisioner::{CustomOffer, HostCapacityService, PricingEngine, check_user_data_image};
 
 /// Attach the live-chat support agent websocket.
 ///
@@ -263,6 +263,26 @@ async fn flag_suspicious_order(
     }
 }
 
+fn trader_details(user: &lnvps_db::User) -> TraderDetails {
+    TraderDetails {
+        name: user.billing_name.as_ref().map(|v| v.as_str().to_string()),
+        street: match (&user.billing_address_1, &user.billing_address_2) {
+            (Some(a1), Some(a2)) if !a2.trim().is_empty() => {
+                Some(format!("{} {}", a1.as_str(), a2.as_str()))
+            }
+            (Some(a1), _) => Some(a1.as_str().to_string()),
+            (None, Some(a2)) => Some(a2.as_str().to_string()),
+            _ => None,
+        },
+        postal_code: user
+            .billing_postcode
+            .as_ref()
+            .map(|v| v.as_str().to_string()),
+        city: user.billing_city.as_ref().map(|v| v.as_str().to_string()),
+        company_type: None,
+    }
+}
+
 /// Update user account
 async fn v1_patch_account(
     auth: Nip98Auth,
@@ -388,21 +408,7 @@ async fn v1_patch_account(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let trader = TraderDetails {
-            name: user.billing_name.as_ref().map(|v| v.as_str().to_string()),
-            street: match (&user.billing_address_1, &user.billing_address_2) {
-                (Some(a1), Some(a2)) if !a2.trim().is_empty() => Some(format!("{} {}", a1, a2)),
-                (Some(a1), _) => Some(a1.as_str().to_string()),
-                (None, Some(a2)) => Some(a2.as_str().to_string()),
-                _ => None,
-            },
-            postal_code: user
-                .billing_postcode
-                .as_ref()
-                .map(|v| v.as_str().to_string()),
-            city: user.billing_city.as_ref().map(|v| v.as_str().to_string()),
-            company_type: None,
-        };
+        let trader = trader_details(&user);
         let result = VatClient::new()
             .validate_vat_number_with_trader(tax_id, None, Some(&trader))
             .await
@@ -1277,6 +1283,16 @@ async fn v1_exchange_rate(
 }
 
 /// List available VM templates (Offers)
+fn sold_out_flag(result: anyhow::Result<bool>, kind: &str, id: u64) -> bool {
+    match result {
+        Ok(flag) => flag,
+        Err(e) => {
+            warn!("Failed to compute almost_sold_out for {kind} {id}: {e}");
+            false
+        }
+    }
+}
+
 async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiTemplatesResponse> {
     let hc = HostCapacityService::new(this.db.clone());
     let templates = hc.list_available_vm_templates().await?;
@@ -1304,14 +1320,25 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         })
         .collect();
 
-    let ret = templates
-        .iter()
-        .filter_map(|i| {
-            let cp = cost_plans.get(&i.cost_plan_id)?;
-            let hr = regions.get(&i.region_id)?;
-            ApiVmTemplate::from_standard_data(i, cp, hr).ok()
-        })
-        .collect();
+    let host_capacities = hc.host_capacities().await?;
+    let mut ret: Vec<ApiVmTemplate> = Vec::new();
+    for i in &templates {
+        let Some(cp) = cost_plans.get(&i.cost_plan_id) else {
+            continue;
+        };
+        let Some(hr) = regions.get(&i.region_id) else {
+            continue;
+        };
+        let Ok(mut t) = ApiVmTemplate::from_standard_data(i, cp, hr) else {
+            continue;
+        };
+        t.almost_sold_out = sold_out_flag(
+            hc.almost_sold_out(&host_capacities, i.region_id, i).await,
+            "template",
+            i.id,
+        );
+        ret.push(t);
+    }
     let custom_templates: Vec<VmCustomPricing> =
         join_all(regions.keys().map(|k| this.db.list_custom_pricing(*k)))
             .await
@@ -1337,17 +1364,24 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         custom_template: if custom_templates.is_empty() {
             None
         } else {
-            let api_templates: Vec<ApiCustomTemplateParams> = custom_templates
-                .into_iter()
-                .filter_map(|t| {
-                    let region = regions.get(&t.region_id)?;
-                    Some(ApiCustomTemplateParams::from(
-                        &t,
-                        &custom_template_disks,
-                        region,
-                    ))
-                })
-                .collect();
+            let mut api_templates: Vec<ApiCustomTemplateParams> = Vec::new();
+            for t in &custom_templates {
+                let Some(region) = regions.get(&t.region_id) else {
+                    continue;
+                };
+                let mut p = ApiCustomTemplateParams::from(t, &custom_template_disks, region);
+                let offer = CustomOffer {
+                    pricing: t,
+                    disks: &custom_template_disks,
+                };
+                p.almost_sold_out = sold_out_flag(
+                    hc.almost_sold_out(&host_capacities, t.region_id, &offer)
+                        .await,
+                    "custom template",
+                    t.id,
+                );
+                api_templates.push(p);
+            }
 
             Some(hc.apply_host_capacity_limits(&api_templates).await?)
         },
@@ -4116,6 +4150,25 @@ mod tests {
         // Mixed payment: summary rate/country are null but tax was charged.
         let (label, _rc, _oos, _note) = invoice_vat_display(None, 500, None, None, true);
         assert_eq!(label.as_deref(), Some("VAT"));
+    }
+
+    #[test]
+    fn trader_details_reads_decrypted_billing_fields() {
+        let user = lnvps_db::User {
+            billing_name: Some("Alice Example".into()),
+            billing_address_1: Some("1 Main St".into()),
+            billing_address_2: Some("Suite 2".into()),
+            billing_city: Some("Dublin".into()),
+            billing_postcode: Some("D01".into()),
+            ..Default::default()
+        };
+        let trader = trader_details(&user);
+        assert_eq!(trader.name.as_deref(), Some("Alice Example"));
+        assert_eq!(trader.street.as_deref(), Some("1 Main St Suite 2"));
+        assert_eq!(trader.city.as_deref(), Some("Dublin"));
+        assert_eq!(trader.postal_code.as_deref(), Some("D01"));
+        let all = format!("{trader:?}");
+        assert!(!all.contains("[ENCRYPTED]"), "placeholder leaked: {all}");
     }
 
     #[test]
