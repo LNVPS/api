@@ -3100,7 +3100,7 @@ impl Worker {
         for customer in reachable {
             // Personalize the message with customer name if available
             let personalized_message = if let Some(ref name) = customer.billing_name {
-                format!("Dear {},\n\n{}", name, message)
+                format!("Dear {},\n\n{}", name.as_str(), message)
             } else {
                 format!("Dear Customer,\n\n{}", message)
             };
@@ -4825,6 +4825,7 @@ impl Worker {
                         *ssh_key_id,
                         ref_code.clone(),
                         *host_id,
+                        None,
                     )
                     .await?;
 
@@ -4870,7 +4871,14 @@ impl Worker {
 
                 let provisioner = self.subscription_handler.vm_provisioner();
                 let vm = provisioner
-                    .provision_custom(*user_id, template, *image_id, *ssh_key_id, ref_code.clone())
+                    .provision_custom(
+                        *user_id,
+                        template,
+                        *image_id,
+                        *ssh_key_id,
+                        ref_code.clone(),
+                        None,
+                    )
                     .await?;
 
                 let metadata = Some(serde_json::json!({
@@ -10097,8 +10105,84 @@ mod tests {
         Ok(())
     }
 
-    /// A target that matches nobody completes with a summary rather than
-    /// failing the job.
+    struct CapturingChannel {
+        sent: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl NotificationChannel for CapturingChannel {
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+
+        fn wants(&self, user: &lnvps_db::User) -> bool {
+            user.contact_nip17
+        }
+
+        async fn send(
+            &self,
+            _user: &lnvps_db::User,
+            notification: &Notification,
+        ) -> Result<(), lnvps_api_common::retry::OpError<anyhow::Error>> {
+            self.sent.lock().await.push(notification.message.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bulk_message_greets_customer_by_billing_name() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let owner = db.upsert_user(&[4u8; 32]).await?;
+        {
+            let mut users = db.users.lock().await;
+            let u = users.get_mut(&owner).unwrap();
+            u.contact_nip17 = true;
+            u.billing_name = Some("Alice Example".into());
+        }
+        {
+            let mut vms = db.vms.lock().await;
+            vms.insert(
+                1,
+                Vm {
+                    id: 1,
+                    host_id: 1,
+                    user_id: owner,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut worker = setup_worker(db.clone()).await?;
+        let sent = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        worker.notification_channels = vec![Arc::new(CapturingChannel { sent: sent.clone() })];
+
+        let summary = worker
+            .process_bulk_message(
+                "Maintenance".to_string(),
+                "Your VM will reboot".to_string(),
+                owner,
+                Some(BulkMessageTarget {
+                    host_ids: Some(vec![1]),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        assert!(summary.contains("Sent: 1"), "unexpected summary: {summary}");
+        let messages = sent.lock().await;
+        assert_eq!(messages.len(), 1, "expected one message: {summary}");
+        assert!(
+            messages[0].starts_with("Dear Alice Example,"),
+            "greeting leaked encrypted placeholder: {}",
+            messages[0]
+        );
+        assert!(
+            !messages[0].contains("[ENCRYPTED]"),
+            "placeholder in message: {}",
+            messages[0]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_bulk_message_with_no_recipients() -> Result<()> {
         let db = Arc::new(MockDb::default());

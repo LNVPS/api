@@ -436,6 +436,7 @@ interface CustomVmOrder extends CustomVmRequest {
   ssh_key_id: number;
   ref_code?: string;
   order_id?: string; // Canonical lowercase UUIDv4
+  user_data?: string;
 }
 
 interface CustomTemplateParams {
@@ -641,8 +642,46 @@ interface CreateVmRequest {
   ssh_key_id: number;
   ref_code?: string;
   order_id?: string; // Canonical lowercase UUIDv4
+  user_data?: string;
 }
 ```
+
+#### VM order scripts
+
+Both standard and custom VM orders accept optional `user_data`: a script of at most
+16384 bytes (16 KiB), starting with `#!` and containing no NUL bytes. Empty strings,
+cloud-config, includes and MIME documents are not accepted. Omit the field for the
+usual image setup.
+
+Cloud-init runs the script as root in the `scripts-per-once` module of its Final
+stage, before `scripts-user` and after SSH key setup. It runs once per VM disk.
+A reinstall runs it again. The image needs cloud-init 22.1 or later. Older
+versions ignore the script part. Address, SSH key and template changes do not
+rerun it.
+
+The script is stored encrypted, is never returned by any API response, and is
+cleared when the VM is deleted or transferred. Reinstall refreshes the boot
+seed before replacing the disk. A VM revived after deletion by a late payment
+builds without its erased script once an SSH key is assigned again; deletion also
+clears the SSH key, as before. An order with a script returns HTTP 400 if the
+image cannot process multipart cloud-init or the region's chosen host cannot
+deliver it. FreeBSD uses nuageinit. The minimum releases are Debian 12, Ubuntu
+22.04, Fedora 36, openSUSE Leap 15.6, and 8.7 or 9.1 for RHEL, AlmaLinux and Rocky
+Linux. Debian and Ubuntu also accept the release label `latest`, and openSUSE
+accepts `tumbleweed`, regardless of case. When a CentOS Stream, RHEL, AlmaLinux or
+Rocky Linux label is only `8` or `9`, any point release of that version named in
+the image URL must be supported. If the URL names none, the filename must contain
+`latest` or a build date from 2023 or later. Arch Linux is eligible. Alpine and Gentoo are
+eligible when the image filename contains `-cloudinit-`, and NixOS when the image
+flavour is `cloudinit` or `encrypted`.
+If the VM retains a script, reinstall also returns HTTP 400 when the selected
+image cannot run it, including when the image was replaced in the catalog.
+Proxmox operators must configure LNVPS's SSH access and a storage with the
+`snippets` content type. Libvirt hosts support scripts
+through their NoCloud seed. Scripted Proxmox VMs retain `package_upgrade: true`
+and omit Proxmox's generated `chpasswd` block because LNVPS sets no password.
+Migration to a host that cannot deliver a retained script is refused before the
+source VM is stopped.
 
 ### VM Upgrades
 
@@ -1107,8 +1146,9 @@ cached data before any repeat, and repeat only if both reads explicitly returned
 When the capability is `true`, the provider creates at most one order per
 account and ID across both create routes. Sending the same
 order again under the same account and ID returns the original VM and subscription
-in the current `VmStatus`. Changing the order or using the other create route
-with that ID returns HTTP 409.
+in the current `VmStatus`. Sending a different valid order or using the other
+create route with that ID returns HTTP 409. An invalid `user_data` script returns
+HTTP 400 before the ID is looked up.
 
 For both the initial keyed reply and an exact repeat, the server returns 404 if
 either authorization check finds the VM missing, deleted, owned by another

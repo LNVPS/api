@@ -54,6 +54,7 @@ pub const MOCK_READ_ONLY_ROLE: u64 = 1001;
 pub struct MockDb {
     pub regions: Arc<Mutex<HashMap<u64, Region>>>,
     pub hosts: Arc<Mutex<HashMap<u64, VmHost>>>,
+    pub list_hosts_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub host_disks: Arc<Mutex<HashMap<u64, VmHostDisk>>>,
     pub users: Arc<Mutex<HashMap<u64, User>>>,
     pub user_ssh_keys: Arc<Mutex<HashMap<u64, UserSshKey>>>,
@@ -386,6 +387,8 @@ impl MockDb {
             disk_id: 1,
             mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
@@ -523,6 +526,7 @@ impl Default for MockDb {
             regions: Arc::new(Mutex::new(regions)),
             ip_range: Arc::new(Mutex::new(ip_ranges)),
             hosts: Arc::new(Mutex::new(hosts)),
+            list_hosts_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             host_disks: Arc::new(Mutex::new(host_disks)),
             cost_plans: Arc::new(Mutex::new(cost_plans)),
             templates: Arc::new(Mutex::new(templates)),
@@ -1665,6 +1669,8 @@ impl LNVpsDbBase for MockDb {
     }
 
     async fn list_hosts(&self) -> DbResult<Vec<VmHost>> {
+        self.list_hosts_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let hosts = self.hosts.lock().await;
         let regions = self.regions.lock().await;
         // Mirrors the SQL: a host in a disabled region is not a placement
@@ -2262,6 +2268,7 @@ impl LNVpsDbBase for MockDb {
         if let Some(vm) = vms.get_mut(&vm_id) {
             vm.deleted = true;
             vm.ssh_key_id = None;
+            vm.user_data = vm.user_data.as_ref().map(|_| "".into());
         }
         Ok(())
     }
@@ -4185,6 +4192,10 @@ impl LNVpsDbBase for MockDb {
         let mut vms = self.vms.lock().await;
         for vm in vms.values_mut() {
             if line_item_ids.contains(&vm.subscription_line_item_id) {
+                if vm.deleted {
+                    vm.user_data_cleared |= vm.user_data.is_some();
+                    vm.user_data = None;
+                }
                 vm.deleted = false;
             }
         }
@@ -8852,6 +8863,8 @@ impl lnvps_db::AdminDb for MockDb {
         let vm = vms.get_mut(&vm_id).ok_or(anyhow!("no vm"))?;
         vm.user_id = new_user_id;
         vm.ssh_key_id = None;
+        vm.user_data_cleared |= vm.user_data.is_some();
+        vm.user_data = None;
         Ok(())
     }
 
@@ -10201,6 +10214,7 @@ mod tests {
                     id: 1,
                     user_id: 1,
                     ssh_key_id: Some(5),
+                    user_data: Some("#!/bin/sh\necho old-owner".into()),
                     ..MockDb::mock_vm()
                 },
             );
@@ -10210,6 +10224,8 @@ mod tests {
         let vm = db.get_vm(1).await.unwrap();
         assert_eq!(vm.user_id, 42);
         assert_eq!(vm.ssh_key_id, None);
+        assert!(vm.user_data.is_none());
+        assert!(vm.user_data_cleared);
     }
 
     /// list_all_referrals + delete_referral base-trait methods.
@@ -10957,6 +10973,74 @@ mod tests {
             "Second payment should add ~86400s from first expiry, but diff was {}s",
             diff
         );
+    }
+
+    #[tokio::test]
+    async fn user_data_round_trips_but_is_not_in_status_and_is_cleared_on_delete() {
+        use lnvps_db::LNVpsDb;
+        let db = std::sync::Arc::new(MockDb::default());
+        let mut vm = MockDb::mock_vm();
+        vm.user_id = db.upsert_user(&[42; 32]).await.unwrap();
+        vm.ssh_key_id = None;
+        vm.user_data = Some("#!/bin/sh\necho private-script-marker".into());
+        vm.id = db.insert_vm(&vm).await.unwrap();
+        let stored = db.get_vm(vm.id).await.unwrap();
+        let stored_id = stored.id;
+        assert_eq!(
+            stored.user_data.as_ref().unwrap().as_str(),
+            vm.user_data.as_ref().unwrap().as_str()
+        );
+        assert!(!format!("{stored:?}").contains("private-script-marker"));
+        let erased: std::sync::Arc<dyn LNVpsDb> = db.clone();
+        let status = crate::model::vm_to_status(&erased, stored, None, None, 0, 365)
+            .await
+            .unwrap();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("private-script-marker"));
+        assert!(!json.contains("user_data"));
+        vm.id += 1;
+        db.insert_vm_with_id(&vm).await.unwrap();
+        assert_eq!(
+            db.get_vm(vm.id)
+                .await
+                .unwrap()
+                .user_data
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            vm.user_data.as_ref().unwrap().as_str()
+        );
+        db.delete_vm(vm.id).await.unwrap();
+        let deleted = db.vms.lock().await.get(&vm.id).unwrap().clone();
+        assert!(deleted.deleted);
+        assert_eq!(deleted.user_data.as_ref().unwrap().as_str(), "");
+        assert!(deleted.ssh_key_id.is_none());
+
+        let payment = make_payment(1, Some(86400));
+        db.insert_subscription_payment(&payment).await.unwrap();
+        db.subscription_payment_paid(&payment).await.unwrap();
+        let revived = db.get_vm(vm.id).await.unwrap();
+        assert!(!revived.deleted);
+        assert!(revived.user_data.is_none());
+        assert!(revived.user_data_cleared);
+        assert_eq!(
+            db.get_vm(stored_id)
+                .await
+                .unwrap()
+                .user_data
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "#!/bin/sh\necho private-script-marker"
+        );
+
+        vm.id += 1;
+        vm.user_data = None;
+        db.insert_vm_with_id(&vm).await.unwrap();
+        db.delete_vm(vm.id).await.unwrap();
+        let deleted = db.vms.lock().await.get(&vm.id).unwrap().clone();
+        assert!(deleted.deleted);
+        assert!(deleted.user_data.is_none());
     }
 
     /// Regression: vm_to_status must return an error (not panic) when a VM's IP

@@ -81,6 +81,8 @@ pub struct ApiCustomVmOrder {
     pub ssh_key_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -470,6 +472,8 @@ pub struct CreateVmRequest {
     pub ssh_key_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1913,15 +1917,22 @@ mod tests {
 
     #[test]
     fn standard_vm_order_digest_is_stable() {
-        let request = CreateVmRequest {
-            template_id: 12,
-            image_id: 34,
-            ssh_key_id: 56,
-            ref_code: None,
+        let digest = |script: Option<&str>| {
+            let request = CreateVmRequest {
+                template_id: 12,
+                image_id: 34,
+                ssh_key_id: 56,
+                ref_code: None,
+                user_data: script.map(String::from),
+            };
+            hex::encode(VmOrderPayload::Standard(request).digest().unwrap())
         };
-        assert_eq!(
-            hex::encode(VmOrderPayload::Standard(request).digest().unwrap()),
-            "800142362a6ec9f344e38e2b97223029180011984aeac9bd3dc72d6866a98d71"
+        let expected = "800142362a6ec9f344e38e2b97223029180011984aeac9bd3dc72d6866a98d71";
+        assert_eq!(digest(None), expected);
+        assert_ne!(digest(Some("#!/bin/sh\necho one")), expected);
+        assert_ne!(
+            digest(Some("#!/bin/sh\necho one")),
+            digest(Some("#!/bin/sh\necho two"))
         );
     }
 
@@ -1941,9 +1952,51 @@ mod tests {
         request["ip6_count"] = json!(1);
         request["ref_code"] = serde_json::Value::Null;
         request["cpu_feature"] = json!([]);
+        request["user_data"] = serde_json::Value::Null;
         assert_eq!(digest(request.clone()), expected);
+        request["user_data"] = json!("#!/bin/sh\necho one");
+        assert_ne!(digest(request.clone()), expected);
+        request["user_data"] = serde_json::Value::Null;
         request["ip4_count"] = json!(2);
         assert_ne!(digest(request), expected);
+    }
+
+    #[test]
+    fn order_user_data_is_optional_and_preserved() {
+        let mut standard = serde_json::json!({"template_id": 1, "image_id": 1, "ssh_key_id": 1});
+        let mut custom = serde_json::json!({
+            "pricing_id": 1, "cpu": 2, "memory": 2147483648_u64, "disk": 21474836480_u64,
+            "disk_type": "ssd", "disk_interface": "pcie", "image_id": 1, "ssh_key_id": 1
+        });
+        assert!(
+            serde_json::from_value::<CreateVmRequest>(standard.clone())
+                .unwrap()
+                .user_data
+                .is_none()
+        );
+        assert!(
+            serde_json::from_value::<ApiCustomVmOrder>(custom.clone())
+                .unwrap()
+                .user_data
+                .is_none()
+        );
+        for value in [&mut standard, &mut custom] {
+            value["user_data"] = "#!/bin/sh\necho order".into();
+        }
+        assert_eq!(
+            serde_json::from_value::<CreateVmRequest>(standard)
+                .unwrap()
+                .user_data
+                .as_deref(),
+            Some("#!/bin/sh\necho order")
+        );
+        assert_eq!(
+            serde_json::from_value::<ApiCustomVmOrder>(custom)
+                .unwrap()
+                .user_data
+                .as_deref(),
+            Some("#!/bin/sh\necho order")
+        );
     }
 
     async fn subscription_json(amount: u64, interval: lnvps_db::IntervalType) -> serde_json::Value {
