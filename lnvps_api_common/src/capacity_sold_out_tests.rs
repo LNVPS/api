@@ -3,6 +3,11 @@ use crate::GB;
 use crate::mock::MockDb;
 use lnvps_db::{DiskInterface, DiskType};
 
+async fn sold_out(hc: &HostCapacityService, offer: &impl SoldOutOffer) -> Result<bool> {
+    let caps = hc.host_capacities().await?;
+    hc.almost_sold_out(&caps, 1, offer).await
+}
+
 async fn paid_vm(db: &MockDb, id: u64, cpu: u16, memory: u64, disk_size: u64) {
     use lnvps_db::{Subscription, SubscriptionLineItem};
     db.templates.lock().await.insert(
@@ -108,7 +113,7 @@ async fn almost_sold_out_cpu_exactly_90_is_false() -> Result<()> {
     host_setup(&db, 100, 1000 * GB, 1000 * GB).await;
     paid_vm(&db, 1, 90, GB, GB).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(!hc.almost_sold_out(1, &offer()).await?);
+    assert!(!sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -118,7 +123,7 @@ async fn almost_sold_out_cpu_above_90_is_true() -> Result<()> {
     host_setup(&db, 100, 1000 * GB, 1000 * GB).await;
     paid_vm(&db, 1, 91, GB, GB).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(hc.almost_sold_out(1, &offer()).await?);
+    assert!(sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -128,7 +133,7 @@ async fn almost_sold_out_memory_exactly_90_is_false() -> Result<()> {
     host_setup(&db, 1000, 100 * GB, 1000 * GB).await;
     paid_vm(&db, 1, 1, 90 * GB, GB).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(!hc.almost_sold_out(1, &offer()).await?);
+    assert!(!sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -138,7 +143,7 @@ async fn almost_sold_out_memory_above_90_is_true() -> Result<()> {
     host_setup(&db, 1000, 100 * GB, 1000 * GB).await;
     paid_vm(&db, 1, 1, 91 * GB, GB).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(hc.almost_sold_out(1, &offer()).await?);
+    assert!(sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -148,7 +153,7 @@ async fn almost_sold_out_disk_exactly_90_is_false() -> Result<()> {
     host_setup(&db, 1000, 1000 * GB, 100 * GB).await;
     paid_vm(&db, 1, 1, GB, 90 * GB).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(!hc.almost_sold_out(1, &offer()).await?);
+    assert!(!sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -158,7 +163,7 @@ async fn almost_sold_out_disk_above_90_is_true() -> Result<()> {
     host_setup(&db, 1000, 1000 * GB, 100 * GB).await;
     paid_vm(&db, 1, 1, GB, 91 * GB).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(hc.almost_sold_out(1, &offer()).await?);
+    assert!(sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -193,7 +198,7 @@ async fn almost_sold_out_ip_exactly_90_is_false() -> Result<()> {
     ip_range_with_30(&db).await;
     assign_ips(&db, 27).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(!hc.almost_sold_out(1, &offer()).await?);
+    assert!(!sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -204,7 +209,7 @@ async fn almost_sold_out_ip_above_90_is_true() -> Result<()> {
     ip_range_with_30(&db).await;
     assign_ips(&db, 28).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(hc.almost_sold_out(1, &offer()).await?);
+    assert!(sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -232,9 +237,9 @@ async fn almost_sold_out_two_hosts_aggregate() -> Result<()> {
     vm_on(&db, 1, 1, 45, GB, GB).await;
     vm_on(&db, 2, 2, 45, GB, GB).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(!hc.almost_sold_out(1, &offer()).await?);
+    assert!(!sold_out(&hc, &offer()).await?);
     vm_on(&db, 3, 2, 1, GB, GB).await;
-    assert!(hc.almost_sold_out(1, &offer()).await?);
+    assert!(sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -246,7 +251,7 @@ async fn almost_sold_out_counts_ip_ranges_once() -> Result<()> {
     ip_range_with_30(&db).await;
     assign_ips(&db, 27).await;
     let hc = HostCapacityService::new(db.clone());
-    assert!(!hc.almost_sold_out(1, &offer()).await?);
+    assert!(!sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -286,7 +291,7 @@ async fn almost_sold_out_ignores_ip4_when_region_sells_stockless() -> Result<()>
     })
     .await?;
     let hc = HostCapacityService::new(db.clone());
-    assert!(!hc.almost_sold_out(1, &offer()).await?);
+    assert!(!sold_out(&hc, &offer()).await?);
     Ok(())
 }
 
@@ -315,6 +320,49 @@ async fn almost_sold_out_custom_offer_uses_its_disk_options() -> Result<()> {
         disks: &disks,
     };
     let hc = HostCapacityService::new(db.clone());
-    assert!(hc.almost_sold_out(1, &offer).await?);
+    assert!(sold_out(&hc, &offer).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_host_load_serves_every_offer_in_the_listing() -> Result<()> {
+    use lnvps_db::{VmCustomPricing, VmCustomPricingDisk};
+    let db = Arc::new(MockDb::default());
+    host_setup(&db, 1000, 1000 * GB, 100 * GB).await;
+    paid_vm(&db, 1, 1, GB, 91 * GB).await;
+    let pricing = VmCustomPricing {
+        region_id: 1,
+        min_ip4: 1,
+        ..Default::default()
+    };
+    let disks = vec![VmCustomPricingDisk {
+        id: 1,
+        pricing_id: 1,
+        kind: DiskType::SSD,
+        interface: DiskInterface::PCIe,
+        cost: 10,
+        min_disk_size: GB,
+        max_disk_size: 100 * GB,
+    }];
+    let custom = CustomOffer {
+        pricing: &pricing,
+        disks: &disks,
+    };
+    let hc = HostCapacityService::new(db.clone());
+    let before = db
+        .list_hosts_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let caps = hc.host_capacities().await?;
+    assert!(hc.almost_sold_out(&caps, 1, &offer()).await?);
+    let hdd = VmTemplate {
+        disk_type: DiskType::HDD,
+        ..offer()
+    };
+    assert!(!hc.almost_sold_out(&caps, 1, &hdd).await?);
+    assert!(hc.almost_sold_out(&caps, 1, &custom).await?);
+    let after = db
+        .list_hosts_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(after - before, 1);
     Ok(())
 }

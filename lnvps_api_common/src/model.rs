@@ -658,7 +658,6 @@ pub struct ApiVmTemplate {
     pub transfer_gb: Option<u32>,
     /// Performance caps enforced on a VM built from this offer.
     pub limits: ApiVmTemplateLimits,
-    /// True when usage of any resource the offer is sold from is above 90%.
     #[serde(default)]
     pub almost_sold_out: bool,
 }
@@ -1169,7 +1168,6 @@ pub struct ApiCustomTemplateParams {
     /// Performance caps applied to every custom VM built from this plan,
     /// whatever specification is chosen. Not selectable.
     pub limits: ApiVmTemplateLimits,
-    /// True when usage of any resource the plan is sold from is above 90%.
     #[serde(default)]
     pub almost_sold_out: bool,
 }

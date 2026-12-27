@@ -1283,6 +1283,16 @@ async fn v1_exchange_rate(
 }
 
 /// List available VM templates (Offers)
+fn sold_out_flag(result: anyhow::Result<bool>, kind: &str, id: u64) -> bool {
+    match result {
+        Ok(flag) => flag,
+        Err(e) => {
+            warn!("Failed to compute almost_sold_out for {kind} {id}: {e}");
+            false
+        }
+    }
+}
+
 async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiTemplatesResponse> {
     let hc = HostCapacityService::new(this.db.clone());
     let templates = hc.list_available_vm_templates().await?;
@@ -1310,6 +1320,7 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         })
         .collect();
 
+    let host_capacities = hc.host_capacities().await?;
     let mut ret: Vec<ApiVmTemplate> = Vec::new();
     for i in &templates {
         let Some(cp) = cost_plans.get(&i.cost_plan_id) else {
@@ -1321,7 +1332,11 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         let Ok(mut t) = ApiVmTemplate::from_standard_data(i, cp, hr) else {
             continue;
         };
-        t.almost_sold_out = hc.almost_sold_out(i.region_id, i).await.unwrap_or(false);
+        t.almost_sold_out = sold_out_flag(
+            hc.almost_sold_out(&host_capacities, i.region_id, i).await,
+            "template",
+            i.id,
+        );
         ret.push(t);
     }
     let custom_templates: Vec<VmCustomPricing> =
@@ -1359,10 +1374,12 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
                     pricing: t,
                     disks: &custom_template_disks,
                 };
-                p.almost_sold_out = hc
-                    .almost_sold_out(t.region_id, &offer)
-                    .await
-                    .unwrap_or(false);
+                p.almost_sold_out = sold_out_flag(
+                    hc.almost_sold_out(&host_capacities, t.region_id, &offer)
+                        .await,
+                    "custom template",
+                    t.id,
+                );
                 api_templates.push(p);
             }
 

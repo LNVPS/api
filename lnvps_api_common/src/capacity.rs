@@ -337,35 +337,22 @@ impl HostCapacityService {
             .collect())
     }
 
-    /// Whether an offer sold in `region_id` is more than 90% used on any one of
-    /// CPU, memory, disk of the offer's kind, or the region's IPv4 ranges.
-    pub async fn almost_sold_out(&self, region_id: u64, offer: &impl SoldOutOffer) -> Result<bool> {
-        let hosts = self.region_capacity(region_id).await?;
+    pub async fn host_capacities(&self) -> Result<Vec<HostCapacity>> {
+        let hosts = self.db.list_hosts().await?;
+        let caps = join_all(hosts.iter().map(|h| self.get_host_capacity(h, None, None))).await;
+        Ok(caps.into_iter().filter_map(|c| c.ok()).collect())
+    }
+
+    pub async fn almost_sold_out(
+        &self,
+        hosts: &[HostCapacity],
+        region_id: u64,
+        offer: &impl SoldOutOffer,
+    ) -> Result<bool> {
         let stockless =
             crate::ip_provider::sells_without_stock(self.db.as_ref(), region_id, offer.ip4_count())
                 .await;
-        let pool: Vec<&HostCapacity> = hosts
-            .iter()
-            .filter(|h| {
-                h.host_matches(offer.cpu_mfg(), offer.cpu_arch(), offer.cpu_features())
-                    && h.disks
-                        .iter()
-                        .any(|d| offer.offers_disk(d.disk.kind, d.disk.interface))
-            })
-            .collect();
-        Ok(offer.sold_out(&pool, stockless))
-    }
-
-    async fn region_capacity(&self, region_id: u64) -> Result<Vec<HostCapacity>> {
-        let hosts = self.db.list_hosts().await?;
-        let caps = join_all(
-            hosts
-                .iter()
-                .filter(|h| h.region_id == region_id)
-                .map(|h| self.get_host_capacity(h, None, None)),
-        )
-        .await;
-        Ok(caps.into_iter().filter_map(|c| c.ok()).collect())
+        Ok(offer.sold_out(&sold_out_pool(hosts, region_id, offer), stockless))
     }
 
     /// Get available capacity of a given host
@@ -513,7 +500,6 @@ impl HostCapacityService {
     }
 }
 
-/// An offer that can be sold out of a region.
 pub trait SoldOutOffer {
     fn cpu_mfg(&self) -> CpuMfg;
     fn cpu_arch(&self) -> CpuArch;
@@ -555,12 +541,27 @@ pub trait SoldOutOffer {
     }
 }
 
+fn sold_out_pool<'a>(
+    hosts: &'a [HostCapacity],
+    region_id: u64,
+    offer: &impl SoldOutOffer,
+) -> Vec<&'a HostCapacity> {
+    hosts
+        .iter()
+        .filter(|h| h.host.region_id == region_id)
+        .filter(|h| {
+            h.host_matches(offer.cpu_mfg(), offer.cpu_arch(), offer.cpu_features())
+                && h.disks
+                    .iter()
+                    .any(|d| offer.offers_disk(d.disk.kind, d.disk.interface))
+        })
+        .collect()
+}
+
 fn above_90(used: f64, sellable: f64) -> bool {
     sellable > 0.0 && used / sellable > 0.90
 }
 
-/// IPv4 used and sellable across the region, each range counted once: the same
-/// ranges are listed on every host's capacity.
 fn ip4_totals(pool: &[&HostCapacity]) -> (u128, u128) {
     let mut seen = HashSet::new();
     let mut used = 0u128;
@@ -710,7 +711,6 @@ impl HostCapacity {
             && (!require_ip4 || self.available_ip4() >= template.ip4_count() as u128)
     }
 
-    /// CPU requirement checks shared by scheduling and the almost sold out report.
     pub fn host_matches(
         &self,
         cpu_mfg: CpuMfg,
