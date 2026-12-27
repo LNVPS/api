@@ -1512,6 +1512,8 @@ pub struct Vm {
     /// Users ssh-key assigned to this VM (None once the VM is deleted)
     pub ssh_key_id: Option<u64>,
     pub user_data: Option<EncryptedString>,
+    /// This VM once had a script that was erased, so its host may still hold a copy.
+    pub user_data_cleared: bool,
     /// The [VmHostDisk] this VM is on
     pub disk_id: u64,
     /// Network MAC address

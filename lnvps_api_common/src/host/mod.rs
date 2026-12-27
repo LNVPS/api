@@ -494,8 +494,8 @@ pub trait VmHostClient: Send + Sync {
         self.configure_vm(cfg).await
     }
 
-    /// Delete the host's copy of a script the VM no longer has. Call this once
-    /// neither the VM config nor a snapshot can reference it.
+    /// Delete the host's copy of an erased script. Does nothing for a VM that never
+    /// had one. Call this once neither the VM config nor a snapshot can reference it.
     async fn remove_cleared_user_data(&self, _vm: &Vm) -> OpResult<()> {
         Ok(())
     }
@@ -1010,6 +1010,7 @@ mod tests {
                 mac_address: "ff:ff:ff:ff:ff:fe".to_string(),
                 ssh_host_keys: None,
                 user_data: None,
+                user_data_cleared: false,
                 deleted: false,
                 ref_code: None,
                 disabled: false,

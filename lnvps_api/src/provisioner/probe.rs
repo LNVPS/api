@@ -266,6 +266,7 @@ impl ProbeSpec {
                 disk_id: 0,
                 mac_address: probe_mac(self.node_id),
                 user_data: None,
+                user_data_cleared: false,
                 ..Default::default()
             },
             host: self.host.clone(),

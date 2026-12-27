@@ -405,6 +405,7 @@ impl VmProvisioner {
             mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
             ssh_host_keys: None,
             user_data: user_data.map(Into::into),
+            user_data_cleared: false,
             deleted: false,
             ref_code: self.foreign_ref_code(user.id, ref_code).await,
             disabled: false,
@@ -552,6 +553,7 @@ impl VmProvisioner {
             mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
             ssh_host_keys: None,
             user_data: user_data.map(Into::into),
+            user_data_cleared: false,
             deleted: false,
             ref_code: self.foreign_ref_code(user.id, ref_code).await,
             disabled: false,
@@ -751,6 +753,7 @@ impl VmProvisioner {
                 .unwrap_or_else(|| "ff:ff:ff:ff:ff:ff".to_string()),
             ssh_host_keys: None,
             user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
@@ -1147,6 +1150,7 @@ impl VmProvisioner {
             || current.image_id != expected.image_id
             || current.host_id != expected.host_id
             || current.disk_id != expected.disk_id
+            || current.user_data_cleared != expected.user_data_cleared
         {
             op_fatal!("The VM changed during reinstall. Start a new reinstall request.");
         }
@@ -1968,6 +1972,15 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reinstall_rejects_a_script_erased_since_the_last_check() {
+        let vm = Vm::default();
+        let mut erased = vm.clone();
+        erased.user_data_cleared = true;
+        assert!(VmProvisioner::check_reinstall_vm(&vm, &vm).is_ok());
+        assert!(VmProvisioner::check_reinstall_vm(&vm, &erased).is_err());
+    }
+
     #[tokio::test]
     async fn reinstall_rejects_key_change_during_refresh() -> Result<()> {
         let db = Arc::new(MockDb::default());
@@ -2021,6 +2034,7 @@ mod tests {
         use lnvps_api_common::retry::OpError;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let _snapshots = crate::mocks::MockVmHost::exclusive_snapshots().await;
         for permanent in [false, true] {
             let db = Arc::new(MockDb::default());
             let (owner, key) = add_user(&db).await?;

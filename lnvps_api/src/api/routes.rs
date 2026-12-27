@@ -4281,6 +4281,7 @@ mod tests {
                     mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
                     ssh_host_keys: None,
                     user_data: None,
+                    user_data_cleared: false,
                     deleted: false,
                     ref_code: None,
                     disabled: false,

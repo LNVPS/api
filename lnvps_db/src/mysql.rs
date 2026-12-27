@@ -5022,7 +5022,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         // Un-delete any VM linked to this subscription (e.g. auto-cleaned up before
         // payment arrived). This handles payment methods with longer timeouts.
         sqlx::query(
-            "UPDATE vm SET user_data = CASE WHEN deleted = 1 THEN NULL ELSE user_data END, deleted = 0 WHERE subscription_line_item_id IN (SELECT id FROM subscription_line_item WHERE subscription_id = ?)",
+            "UPDATE vm SET user_data_cleared = user_data_cleared OR (deleted = 1 AND user_data IS NOT NULL), user_data = CASE WHEN deleted = 1 THEN NULL ELSE user_data END, deleted = 0 WHERE subscription_line_item_id IN (SELECT id FROM subscription_line_item WHERE subscription_id = ?)",
         )
         .bind(payment.subscription_id)
         .execute(tx.as_mut())
@@ -9954,7 +9954,7 @@ impl AdminDb for LNVpsDbMysql {
         .await?;
 
         // Move VM ownership and drop the old owner's ssh key reference
-        sqlx::query("UPDATE vm SET user_id = ?, ssh_key_id = NULL, user_data = NULL WHERE id = ?")
+        sqlx::query("UPDATE vm SET user_id = ?, ssh_key_id = NULL, user_data_cleared = user_data_cleared OR user_data IS NOT NULL, user_data = NULL WHERE id = ?")
             .bind(new_user_id)
             .bind(vm_id)
             .execute(&mut *tx)

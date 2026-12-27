@@ -219,6 +219,7 @@ mod tests {
                 mac_address: "bc:24:11:00:00:01".to_string(),
                 ssh_host_keys: None,
                 user_data: None,
+                user_data_cleared: false,
                 deleted: false,
                 ref_code: None,
                 disabled: false,

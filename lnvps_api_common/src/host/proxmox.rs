@@ -2812,10 +2812,16 @@ impl VmHostClient for ProxmoxClient {
     }
 
     async fn remove_cleared_user_data(&self, vm: &Vm) -> OpResult<()> {
-        if vm.user_data.is_none() {
-            self.remove_user_snippet(vm.id).await?;
+        if !vm.user_data_cleared {
+            return Ok(());
         }
-        Ok(())
+        if self.ssh.is_none() {
+            op_fatal!(
+                "Can't remove the erased script of VM {} without SSH access",
+                vm.id
+            );
+        }
+        self.remove_user_snippet(vm.id).await
     }
 
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
@@ -4252,25 +4258,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_cleared_user_snippet_is_removed() -> Result<()> {
+    async fn cleanup_of_an_erased_script_needs_ssh() -> Result<()> {
         let client = user_data_client();
         let mut vm = mock_full_vm().vm;
-        let snippet = format!("lnvps-user-{}.yaml", vm.id);
-        client.mark_snippet_written(&snippet, "script").await;
-
-        vm.user_data = Some("#!/bin/sh".into());
         client.remove_cleared_user_data(&vm).await?;
-        assert!(client.snippet_is_current(&snippet, "script").await);
 
-        vm.user_data = None;
-        client.remove_cleared_user_data(&vm).await?;
-        assert!(!client.snippet_is_current(&snippet, "script").await);
+        vm.user_data_cleared = true;
+        assert!(matches!(
+            client.remove_cleared_user_data(&vm).await,
+            Err(OpError::Fatal(_))
+        ));
         Ok(())
     }
 
     #[tokio::test]
-    async fn snippet_cleanup_fails_while_a_storage_is_offline() -> Result<()> {
-        for (enabled, removed) in [(1, false), (0, true)] {
+    async fn an_offline_storage_blocks_only_the_cleanup_of_an_erased_script() -> Result<()> {
+        // (script erased, storage enabled, storage lookups, cleanup succeeds)
+        for (cleared, enabled, lookups, succeeds) in
+            [(true, 1, 1, false), (true, 0, 1, true), (false, 1, 0, true)]
+        {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path_regex(r".*/nodes/pve/storage$"))
@@ -4280,7 +4286,7 @@ mod tests {
                         "enabled": enabled, "active": 0
                     }]
                 })))
-                .expect(1)
+                .expect(lookups)
                 .mount(&server)
                 .await;
             let mut client = user_data_client();
@@ -4289,9 +4295,11 @@ mod tests {
                 key: "unused-test-key".into(),
                 user: "root".into(),
             });
-            let result = client.remove_cleared_user_data(&mock_full_vm().vm).await;
-            assert_eq!(result.is_ok(), removed);
-            assert!(removed || matches!(result, Err(OpError::Transient(_))));
+            let mut vm = mock_full_vm().vm;
+            vm.user_data_cleared = cleared;
+            let result = client.remove_cleared_user_data(&vm).await;
+            assert_eq!(result.is_ok(), succeeds);
+            assert!(succeeds || matches!(result, Err(OpError::Transient(_))));
         }
         Ok(())
     }

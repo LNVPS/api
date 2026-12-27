@@ -388,6 +388,7 @@ impl MockDb {
             mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
             ssh_host_keys: None,
             user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
@@ -4192,6 +4193,7 @@ impl LNVpsDbBase for MockDb {
         for vm in vms.values_mut() {
             if line_item_ids.contains(&vm.subscription_line_item_id) {
                 if vm.deleted {
+                    vm.user_data_cleared |= vm.user_data.is_some();
                     vm.user_data = None;
                 }
                 vm.deleted = false;
@@ -8861,6 +8863,7 @@ impl lnvps_db::AdminDb for MockDb {
         let vm = vms.get_mut(&vm_id).ok_or(anyhow!("no vm"))?;
         vm.user_id = new_user_id;
         vm.ssh_key_id = None;
+        vm.user_data_cleared |= vm.user_data.is_some();
         vm.user_data = None;
         Ok(())
     }
@@ -10222,6 +10225,7 @@ mod tests {
         assert_eq!(vm.user_id, 42);
         assert_eq!(vm.ssh_key_id, None);
         assert!(vm.user_data.is_none());
+        assert!(vm.user_data_cleared);
     }
 
     /// list_all_referrals + delete_referral base-trait methods.
@@ -11018,6 +11022,7 @@ mod tests {
         let revived = db.get_vm(vm.id).await.unwrap();
         assert!(!revived.deleted);
         assert!(revived.user_data.is_none());
+        assert!(revived.user_data_cleared);
         assert_eq!(
             db.get_vm(stored_id)
                 .await
