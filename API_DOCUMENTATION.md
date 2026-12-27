@@ -663,10 +663,15 @@ seed before replacing the disk. A VM revived after deletion by a late payment
 builds without its erased script once an SSH key is assigned again; deletion also
 clears the SSH key, as before. An order with a script returns HTTP 400 if the
 image cannot process multipart cloud-init or the region's chosen host cannot
-deliver it. FreeBSD uses nuageinit. Debian requires version 12 or later and
-Ubuntu requires 22.04 or later. Both also accept the release label `latest`
-regardless of case. Alpine and Gentoo are eligible when the image filename
-identifies the cloud-init build.
+deliver it. FreeBSD uses nuageinit. The minimum releases are Debian 12, Ubuntu
+22.04, Fedora 36, openSUSE Leap 15.6, and 8.7 or 9.1 for RHEL, AlmaLinux and Rocky
+Linux. Debian and Ubuntu also accept the release label `latest`, and openSUSE
+accepts `tumbleweed`, regardless of case. When a CentOS Stream, RHEL, AlmaLinux or
+Rocky Linux label is only `8` or `9`, any point release of that version named in
+the image URL must be supported. If the URL names none, the filename must contain
+`latest` or a build date from 2023 or later. Arch Linux is eligible. Alpine and Gentoo are
+eligible when the image filename contains `-cloudinit-`, and NixOS when the image
+flavour is `cloudinit` or `encrypted`.
 If the VM retains a script, reinstall also returns HTTP 400 when the selected
 image cannot run it, including when the image was replaced in the catalog.
 Proxmox operators must configure LNVPS's SSH access and a storage with the

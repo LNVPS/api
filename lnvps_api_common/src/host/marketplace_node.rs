@@ -247,6 +247,10 @@ impl VmHostClient for MarketplaceNodeHost {
         self.inner.refresh_cloud_init(cfg).await
     }
 
+    async fn remove_cleared_user_data(&self, vm: &Vm) -> OpResult<()> {
+        self.inner.remove_cleared_user_data(vm).await
+    }
+
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
         self.inner.resize_disk(cfg).await
     }

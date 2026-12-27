@@ -6,7 +6,7 @@ use crate::provisioner::VmNetworkProvisioner;
 use crate::router::{ArpEntry, Router, get_router};
 use crate::settings::{ProvisionerConfig, Settings};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chrono::Utc;
+use chrono::{Datelike, NaiveDate, Utc};
 use ipnetwork::IpNetwork;
 use isocountry::CountryCode;
 use lnvps_api_common::DnsServer;
@@ -82,6 +82,44 @@ fn parse_release_version(version: &str) -> Option<(u16, Option<u16>)> {
     Some((major, minor))
 }
 
+/// Whether an Enterprise Linux image ships cloud-init 22.1 or later, which starts
+/// at 8.7 and 9.1. CentOS Stream has no point releases. A bare `8` or `9` label also covers older builds, so the URL has
+/// to show which build it is: a supported point release, or, when it names none, a
+/// build date from 2023 on (8.7 and 9.1 are from 2022) or the `latest` build.
+fn enterprise_linux_runs_user_data(image: &VmOsImage, version: &str) -> bool {
+    let supported = |major, minor| match major {
+        8 => minor >= 7,
+        9 => minor >= 1,
+        _ => major >= 10,
+    };
+    let major = match parse_release_version(version) {
+        Some((major, Some(minor))) => return supported(major, minor),
+        Some((major @ (8 | 9), None)) => major,
+        Some((major, None)) => return major >= 10,
+        None => return false,
+    };
+    // Archives keep the `latest` filename and name the release in a directory.
+    let mut releases = image
+        .url
+        .split(['/', '-'])
+        .filter_map(|part| match parse_release_version(part) {
+            Some((m, Some(minor))) if m == major => Some(minor),
+            _ => None,
+        })
+        .peekable();
+    if releases.peek().is_some() {
+        return releases.all(|minor| supported(major, minor));
+    }
+    image.url_filename().is_ok_and(|name| {
+        name.contains("latest")
+            || name.split('-').any(|part| {
+                part.get(..8)
+                    .and_then(|date| NaiveDate::parse_from_str(date, "%Y%m%d").ok())
+                    .is_some_and(|date| date.year() >= 2023)
+            })
+    })
+}
+
 pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) -> Result<()> {
     if user_data.is_none() {
         return Ok(());
@@ -99,13 +137,21 @@ pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) 
         OsDistribution::Debian => {
             latest || parse_release_version(version).is_some_and(|(major, _)| major >= 12)
         }
+        OsDistribution::Fedora => {
+            parse_release_version(version).is_some_and(|(major, _)| major >= 36)
+        }
+        // Leap 42 is older than Leap 15.
+        OsDistribution::OpenSUSE => {
+            version.eq_ignore_ascii_case("tumbleweed")
+                || parse_release_version(version).is_some_and(|(major, minor)| {
+                    (16..42).contains(&major) || (major == 15 && minor.is_some_and(|m| m >= 6))
+                })
+        }
         OsDistribution::CentOS
-        | OsDistribution::Fedora
-        | OsDistribution::OpenSUSE
-        | OsDistribution::ArchLinux
         | OsDistribution::RedHatEnterprise
         | OsDistribution::AlmaLinux
-        | OsDistribution::RockyLinux => true,
+        | OsDistribution::RockyLinux => enterprise_linux_runs_user_data(image, version),
+        OsDistribution::ArchLinux => true,
         OsDistribution::Alpine | OsDistribution::Gentoo => image
             .url_filename()
             .is_ok_and(|name| name.contains("-cloudinit-")),
@@ -1064,6 +1110,9 @@ impl VmProvisioner {
                     Ok(())
                 })
             })
+            .step("remove_cleared_user_data", |ctx| {
+                Box::pin(async move { ctx.client.remove_cleared_user_data(&ctx.info.vm).await })
+            })
             .step("unlink_disk", |ctx| {
                 Box::pin(async move {
                     info!("Unlinking disk for VM {}", ctx.vm_id);
@@ -1632,6 +1681,125 @@ mod tests {
             (Ubuntu, "22.04junk", "ubuntu.img", false),
             (Ubuntu, "22.04.4junk", "ubuntu.img", false),
             (Ubuntu, "latest", "ubuntu-server-cloudimg-amd64.img", true),
+            (CentOS, "7", "CentOS-7-x86_64-GenericCloud.qcow2", false),
+            (CentOS, "7.9", "centos.qcow2", false),
+            (
+                CentOS,
+                "8",
+                "CentOS-8-GenericCloud-8.4.2105-20210603.0.x86_64.qcow2",
+                false,
+            ),
+            (CentOS, "8.5", "centos.qcow2", false),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2",
+                true,
+            ),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-20220101.0.x86_64.qcow2",
+                false,
+            ),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-20261212.0.aarch64.qcow2",
+                true,
+            ),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-20239999.0.x86_64.qcow2",
+                false,
+            ),
+            (CentOS, "10", "centos.qcow2", true),
+            (CentOS, "stream", "centos.qcow2", false),
+            (
+                RedHatEnterprise,
+                "7",
+                "rhel-server-7.9-x86_64-kvm.qcow2",
+                false,
+            ),
+            (RedHatEnterprise, "8.6", "rhel-8.6-x86_64-kvm.qcow2", false),
+            (RedHatEnterprise, "8.7", "rhel-8.7-x86_64-kvm.qcow2", true),
+            (RedHatEnterprise, "9", "rhel-9.0-x86_64-kvm.qcow2", false),
+            (RedHatEnterprise, "9", "rhel-9.1-x86_64-kvm.qcow2", true),
+            (RedHatEnterprise, "9.0", "rhel-latest.qcow2", false),
+            (RedHatEnterprise, "9.1", "rhel.qcow2", true),
+            (RedHatEnterprise, "Plow", "rhel.qcow2", false),
+            (
+                AlmaLinux,
+                "8",
+                "AlmaLinux-8-GenericCloud-8.10-20260831.x86_64.qcow2",
+                true,
+            ),
+            (
+                AlmaLinux,
+                "8",
+                "AlmaLinux-8-GenericCloud-8.6-20220513.x86_64.qcow2",
+                false,
+            ),
+            (
+                AlmaLinux,
+                "8",
+                "AlmaLinux-8-GenericCloud-latest.x86_64.qcow2",
+                true,
+            ),
+            (AlmaLinux, "8", "almalinux.qcow2", false),
+            (AlmaLinux, "10", "almalinux.qcow2", true),
+            (
+                RockyLinux,
+                "9",
+                "Rocky-9-GenericCloud.latest.x86_64.qcow2",
+                true,
+            ),
+            (
+                RockyLinux,
+                "9",
+                "Rocky-9-GenericCloud-9.0-20220706.0.x86_64.qcow2",
+                false,
+            ),
+            (RockyLinux, "10.1", "rocky.qcow2", true),
+            (
+                RockyLinux,
+                "9",
+                "vault/rocky/9.0/images/x86_64/Rocky-9-GenericCloud.latest.x86_64.qcow2",
+                false,
+            ),
+            (
+                RockyLinux,
+                "9",
+                "pub/rocky/9.9/images/x86_64/Rocky-9-GenericCloud.latest.x86_64.qcow2",
+                true,
+            ),
+            (
+                RockyLinux,
+                "9",
+                "Rocky-9-GenericCloud-9.0-20230101.0.x86_64.qcow2",
+                false,
+            ),
+            (RockyLinux, "Latest", "rocky-latest.qcow2", false),
+            (RockyLinux, "9junk", "rocky-latest.qcow2", false),
+            (Fedora, "35", "fedora.qcow2", false),
+            (Fedora, "36", "fedora.qcow2", true),
+            (Fedora, "44", "fedora.qcow2", true),
+            (Fedora, "latest", "fedora.qcow2", false),
+            (Fedora, "cloud", "fedora.qcow2", false),
+            (OpenSUSE, "15", "opensuse.qcow2", false),
+            (OpenSUSE, "15.5", "opensuse.qcow2", false),
+            (OpenSUSE, "15.6", "opensuse.qcow2", true),
+            (OpenSUSE, "16.0", "opensuse.qcow2", true),
+            (OpenSUSE, "42.3", "opensuse.qcow2", false),
+            (OpenSUSE, "Tumbleweed", "opensuse.qcow2", true),
+            (OpenSUSE, "leap", "opensuse.qcow2", false),
+            (
+                ArchLinux,
+                "Latest",
+                "Arch-Linux-x86_64-cloudimg.qcow2",
+                true,
+            ),
             (FreeBSD, "14.2", "freebsd.qcow2", false),
             (Alpine, "3.24", "alpine-x86_64-cloudinit-r0.qcow2", true),
             (Alpine, "3.24", "alpine-x86_64-tiny-r0.qcow2", false),
@@ -1690,6 +1858,48 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn marketplace_node_forwards_user_data_steps() -> Result<()> {
+        use crate::host::marketplace_node::MarketplaceNodeHost;
+        use lnvps_api_common::node_control::NodeControl;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let db = Arc::new(MockDb::default());
+        let (user, key) = add_user(&db).await?;
+        let vm = make_provisioner(db.clone())
+            .provision(user.id, 1, 1, key.id, None, None)
+            .await?;
+        let info = FullVmInfo::load(vm.id, db.clone()).await?;
+
+        // Only the inner refresh runs the hook. The trait default would call
+        // `configure_vm` without it.
+        let refreshed = Arc::new(AtomicU64::new(0));
+        let mut inner = UserDataHost::new(1);
+        let calls = inner.calls.clone();
+        inner.refresh_hook = Some(Arc::new({
+            let refreshed = refreshed.clone();
+            move |vm_id| {
+                refreshed.store(vm_id, Ordering::Relaxed);
+                Box::pin(async { Ok(()) })
+            }
+        }));
+        let host = MarketplaceNodeHost::new(
+            Arc::new(inner),
+            NodeControl::new(&"01".repeat(32))?,
+            Default::default(),
+            Default::default(),
+        );
+        host.refresh_cloud_init(&info).await?;
+        assert_eq!(refreshed.load(Ordering::Relaxed), vm.id);
+
+        host.remove_cleared_user_data(&vm).await?;
+        assert_eq!(
+            calls.lock().unwrap().last(),
+            Some(&"remove_cleared_user_data")
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "agent")]
     #[tokio::test]
     async fn reinstall_refreshes_transferred_vm_cloud_init_before_replacing_disk() -> Result<()> {
@@ -1736,6 +1946,7 @@ mod tests {
                     "stop_vm"
                         | "configure_vm"
                         | "list_snapshots"
+                        | "remove_cleared_user_data"
                         | "unlink_primary_disk"
                         | "import_template_disk"
                         | "start_vm"
@@ -1748,6 +1959,7 @@ mod tests {
                 "stop_vm",
                 "configure_vm",
                 "list_snapshots",
+                "remove_cleared_user_data",
                 "unlink_primary_disk",
                 "import_template_disk",
                 "start_vm"
@@ -1849,6 +2061,7 @@ mod tests {
                         "configure_vm",
                         "configure_vm",
                         "list_snapshots",
+                        "remove_cleared_user_data",
                         "unlink_primary_disk",
                         "import_template_disk",
                         "start_vm",

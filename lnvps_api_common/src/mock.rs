@@ -10971,9 +10971,6 @@ mod tests {
         );
     }
 
-    /// Regression: vm_to_status must return an error (not panic) when a VM's IP
-    /// assignment references an IP range that cannot be loaded. Previously the
-    /// failed range lookup was silently dropped and then `.expect()` panicked.
     #[tokio::test]
     async fn user_data_round_trips_but_is_not_in_status_and_is_cleared_on_delete() {
         use lnvps_db::LNVpsDb;
@@ -11041,6 +11038,9 @@ mod tests {
         assert!(deleted.user_data.is_none());
     }
 
+    /// Regression: vm_to_status must return an error (not panic) when a VM's IP
+    /// assignment references an IP range that cannot be loaded. Previously the
+    /// failed range lookup was silently dropped and then `.expect()` panicked.
     #[tokio::test]
     async fn test_vm_to_status_missing_ip_range_errors_not_panics() {
         use crate::model::vm_to_status;

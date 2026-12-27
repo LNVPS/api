@@ -494,6 +494,12 @@ pub trait VmHostClient: Send + Sync {
         self.configure_vm(cfg).await
     }
 
+    /// Delete the host's copy of a script the VM no longer has. Call this once
+    /// neither the VM config nor a snapshot can reference it.
+    async fn remove_cleared_user_data(&self, _vm: &Vm) -> OpResult<()> {
+        Ok(())
+    }
+
     /// Resize the primary disk of a VM
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()>;
 

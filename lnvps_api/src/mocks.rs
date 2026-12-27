@@ -757,6 +757,7 @@ user_data_host! {
     fn create_vm(cfg: &FullVmInfo) -> OpResult<()>;
     fn delete_vm(vm: &Vm) -> OpResult<()>;
     fn unlink_primary_disk(vm: &Vm) -> OpResult<()>;
+    fn remove_cleared_user_data(vm: &Vm) -> OpResult<()>;
     fn import_template_disk(cfg: &FullVmInfo) -> OpResult<()>;
     fn resize_disk(cfg: &FullVmInfo) -> OpResult<()>;
     fn get_vm_state(vm: &Vm) -> OpResult<VmRunningState>;

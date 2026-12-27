@@ -798,6 +798,15 @@ impl ProxmoxClient {
             .await
     }
 
+    /// Shell command that deletes a snippet volume. It fails when Proxmox can't
+    /// resolve the volume, and succeeds when the file is already gone.
+    fn remove_snippet_command(vol_ref: &str) -> String {
+        format!("path=$(pvesm path '{vol_ref}') && rm -f -- \"$path\"")
+    }
+
+    /// Delete a snippet from every snippet storage, as the configured storage may
+    /// have changed since the file was written. An offline storage is an error, as
+    /// its file would look absent and come back with the storage.
     async fn remove_snippet(&self, filename: &str) -> OpResult<()> {
         self.forget_snippet(filename).await;
 
@@ -805,29 +814,42 @@ impl ProxmoxClient {
             Some(s) => s,
             None => return Ok(()),
         };
-        let storage_name = match self.snippet_storage().await? {
-            Some(s) => s,
-            None => return Ok(()),
+        let (storages, offline): (Vec<_>, Vec<_>) = self
+            .list_storage(&self.node)
+            .await?
+            .into_iter()
+            .filter(|s| s.contents().contains(&StorageContent::Snippets) && s.enabled != Some(0))
+            .partition(|s| s.active != Some(0));
+        let offline = match offline.first() {
+            Some(s) => Err(OpError::Transient(anyhow::anyhow!(
+                "Can't remove snippet {filename}: storage {} is offline",
+                s.storage
+            ))),
+            None => Ok(()),
         };
+        if storages.is_empty() {
+            return offline;
+        }
         let host = self.api.base().host().unwrap().to_string();
         let mut ssh = SshClient::new();
         ssh.connect((host, 22), &ssh_config.user, &ssh_config.key)
             .await
             .map_err(OpError::Transient)?;
 
-        let vol_ref = format!("{storage_name}:snippets/{filename}");
-        let (exit_code, path_output) = ssh
-            .execute(&format!("pvesm path '{vol_ref}'"))
-            .await
-            .map_err(OpError::Transient)?;
-        if exit_code != 0 {
-            return Ok(());
+        for storage in storages {
+            let vol_ref = format!("{}:snippets/{filename}", storage.storage);
+            let (exit_code, output) = ssh
+                .execute(&Self::remove_snippet_command(&vol_ref))
+                .await
+                .map_err(OpError::Transient)?;
+            if exit_code != 0 {
+                return Err(OpError::Transient(anyhow::anyhow!(
+                    "Failed to remove snippet {vol_ref}: {}",
+                    output.trim()
+                )));
+            }
         }
-        let snippet_path = path_output.trim();
-        ssh.execute(&format!("rm -f '{snippet_path}'"))
-            .await
-            .map_err(OpError::Transient)?;
-        Ok(())
+        offline
     }
 
     pub async fn import_disk_image(&self, req: ImportDiskImageRequest) -> OpResult<()> {
@@ -2789,6 +2811,13 @@ impl VmHostClient for ProxmoxClient {
         Ok(())
     }
 
+    async fn remove_cleared_user_data(&self, vm: &Vm) -> OpResult<()> {
+        if vm.user_data.is_none() {
+            self.remove_user_snippet(vm.id).await?;
+        }
+        Ok(())
+    }
+
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
         let task = self
             .resize_disk(ResizeDiskRequest {
@@ -3693,6 +3722,10 @@ pub struct NodeStorage {
     pub total: Option<u64>,
     /// Used storage space in bytes
     pub used: Option<u64>,
+    /// 0 when the storage is disabled in the config
+    pub enabled: Option<u8>,
+    /// 0 when the storage isn't accessible, such as an unmounted disk
+    pub active: Option<u8>,
 }
 
 impl NodeStorage {
@@ -4215,6 +4248,86 @@ mod tests {
             assert!(requests[2].url.path().ends_with("/status"));
             assert!(requests[3].url.path().ends_with("/cloudinit"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_cleared_user_snippet_is_removed() -> Result<()> {
+        let client = user_data_client();
+        let mut vm = mock_full_vm().vm;
+        let snippet = format!("lnvps-user-{}.yaml", vm.id);
+        client.mark_snippet_written(&snippet, "script").await;
+
+        vm.user_data = Some("#!/bin/sh".into());
+        client.remove_cleared_user_data(&vm).await?;
+        assert!(client.snippet_is_current(&snippet, "script").await);
+
+        vm.user_data = None;
+        client.remove_cleared_user_data(&vm).await?;
+        assert!(!client.snippet_is_current(&snippet, "script").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snippet_cleanup_fails_while_a_storage_is_offline() -> Result<()> {
+        for (enabled, removed) in [(1, false), (0, true)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r".*/nodes/pve/storage$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{
+                        "storage": "extra", "content": "snippets", "type": "dir",
+                        "enabled": enabled, "active": 0
+                    }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut client = user_data_client();
+            client.api = JsonApi::token(&server.uri(), "", true)?;
+            client.ssh = Some(SshConfig {
+                key: "unused-test-key".into(),
+                user: "root".into(),
+            });
+            let result = client.remove_cleared_user_data(&mock_full_vm().vm).await;
+            assert_eq!(result.is_ok(), removed);
+            assert!(removed || matches!(result, Err(OpError::Transient(_))));
+        }
+        Ok(())
+    }
+
+    /// Runs the real command against a stand-in `pvesm`.
+    #[cfg(unix)]
+    #[test]
+    fn remove_snippet_command_deletes_the_file_and_reports_failures() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let pvesm = dir.path().join("pvesm");
+        std::fs::write(
+            &pvesm,
+            "#!/bin/sh\n[ \"$1 $2\" = 'path local:snippets/a.yaml' ] || exit 2\necho \"$SNIPPETS/a.yaml\"\n",
+        )?;
+        std::fs::set_permissions(&pvesm, std::fs::Permissions::from_mode(0o755))?;
+        let snippets = dir.path().join("snippet files");
+        std::fs::create_dir(&snippets)?;
+        let file = snippets.join("a.yaml");
+        std::fs::write(&file, "script")?;
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH")?);
+        let run = |vol_ref: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(ProxmoxClient::remove_snippet_command(vol_ref))
+                .env("PATH", &path)
+                .env("SNIPPETS", &snippets)
+                .status()
+        };
+
+        assert!(!run("missing:snippets/a.yaml")?.success());
+        assert!(file.exists());
+        assert!(run("local:snippets/a.yaml")?.success());
+        assert!(!file.exists());
+        assert!(run("local:snippets/a.yaml")?.success());
         Ok(())
     }
 
