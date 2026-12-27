@@ -1475,6 +1475,60 @@ impl ApiSubscriptionLineItemResource {
 
 #[cfg(test)]
 mod tests {
+    /// An order reply shows what was read together with the ownership check. By
+    /// the time it is built, the stored values may belong to another owner.
+    #[tokio::test]
+    async fn order_status_uses_the_authorized_subscription_and_reverse_dns() {
+        use super::*;
+        use lnvps_db::{Subscription, VmIpAssignment};
+
+        let db: Arc<dyn LNVpsDb> = Arc::new(crate::MockDb::default());
+        let vm = Vm {
+            id: 1,
+            image_id: 1,
+            template_id: Some(1),
+            ..Default::default()
+        };
+        let assignment = db
+            .insert_vm_ip_assignment(&VmIpAssignment {
+                vm_id: vm.id,
+                ip_range_id: 1,
+                ip: "10.0.0.2".into(),
+                dns_reverse: Some("new-owner.example.com".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for dns in [Some("authorized.example.com".to_string()), None] {
+            let order = VmOrderStatusData {
+                subscription: Subscription {
+                    id: 9,
+                    user_id: 1,
+                    company_id: 1,
+                    name: "s".into(),
+                    description: None,
+                    created: Utc::now(),
+                    expires: None,
+                    is_active: false,
+                    is_setup: false,
+                    currency: "EUR".into(),
+                    interval_amount: 1,
+                    interval_type: lnvps_db::IntervalType::Month,
+                    setup_fee: 0,
+                    auto_renewal_enabled: true,
+                    external_id: None,
+                },
+                reverse_dns_by_assignment: [(assignment, dns.clone())].into(),
+            };
+            let status = vm_to_status_with_order(&db, vm.clone(), None, None, 3, 0, Some(&order))
+                .await
+                .unwrap();
+            assert_eq!(status.subscription_id, Some(9));
+            assert!(status.auto_renewal_enabled);
+            assert_eq!(status.ip_assignments[0].reverse_dns, dns);
+        }
+    }
+
     #[test]
     fn hourly_subscriptions_have_a_fixed_short_grace() {
         use super::{HOURLY_GRACE_PERIOD, grace_period_for_sub};
