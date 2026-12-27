@@ -8,7 +8,7 @@ mod tests {
     use crate::client::*;
     use crate::db;
     use crate::nip98::make_nip98_auth_with_payload;
-    use lnvps_db::{LNVpsDbBase, UserSshKey};
+    use lnvps_db::{DbError, LNVpsDbBase, UserSshKey, VmOrderClaim};
     use nostr::Keys;
     use reqwest::StatusCode;
     use serde_json::{Value, json};
@@ -720,6 +720,46 @@ mod tests {
             );
             assert_eq!(catalogue.rows(account.user).await, (1, 1, 1, 0, 1));
         }
+        catalogue.cleanup().await;
+    }
+
+    /// Calls the database layer as a user of its own. `init_connect` gives that user
+    /// a one-second timeout and skips administrators, which the API connects as.
+    #[tokio::test]
+    async fn a_claim_that_outlasts_the_lock_wait_timeout_is_busy() {
+        let catalogue = Catalogue::new().await;
+        let account = catalogue.account().await;
+        let id = order_id();
+        let held = catalogue.hold_order(account.user, &id).await;
+        let sql = async |sql: &str| {
+            sqlx::raw_sql(sql).execute(&catalogue.pool).await.unwrap();
+        };
+        sql("CREATE OR REPLACE USER e2e_orders IDENTIFIED BY 'e2e'").await;
+        sql("GRANT SELECT, INSERT ON *.* TO e2e_orders").await;
+        sql("SET GLOBAL init_connect = 'SET innodb_lock_wait_timeout = 1'").await;
+        let url = db::db_url();
+        let (_, server) = url.split_once('@').unwrap();
+        let lnvps = lnvps_db::LNVpsDbMysql::new(&format!("mysql://e2e_orders:e2e@{server}"))
+            .await
+            .unwrap();
+        // Shorter than the five seconds a claim waits for a connection, which would
+        // return the same error.
+        let claim = timeout(
+            Duration::from_secs(4),
+            lnvps.claim_vm_order(account.user, id, [0; 32]),
+        )
+        .await;
+        sql("SET GLOBAL init_connect = ''").await;
+        sql("DROP USER e2e_orders").await;
+        let error = claim.expect("the claim never gave up").err().unwrap();
+        assert!(matches!(error, DbError::VmOrderClaimBusy), "{error}");
+
+        held.tx.rollback().await.unwrap();
+        assert!(matches!(
+            lnvps.claim_vm_order(account.user, id, [0; 32]).await,
+            Ok(VmOrderClaim::New(_))
+        ));
+        assert_eq!(catalogue.rows(account.user).await, (0, 0, 0, 0, 0));
         catalogue.cleanup().await;
     }
 

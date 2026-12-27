@@ -1155,7 +1155,7 @@ either authorization check finds the VM missing, deleted, owned by another
 account, or no longer linked to the ordered subscription on that account. The
 committed order ID stays bound. The server returns 503 if acquiring an
 order-pool connection times out after five seconds or if the claim insert
-exhausts its deadlock retries.
+exhausts its deadlock retries or reaches the database's lock wait timeout.
 
 An expired VM that still exists on the account can be returned with its current
 status. IDs are independent between accounts. An account with too many

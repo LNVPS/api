@@ -654,6 +654,13 @@ impl LNVpsDbBase for LNVpsDbMysql {
                     retries += 1;
                     tokio::time::sleep(Duration::from_millis(10 * retries)).await;
                 }
+                // The claim it waited for outlasted `innodb_lock_wait_timeout`.
+                Err(sqlx::Error::Database(e))
+                    if e.downcast_ref::<MySqlDatabaseError>().number() == 1205 =>
+                {
+                    tx.rollback().await?;
+                    return Err(DbError::VmOrderClaimBusy);
+                }
                 Err(e) => return Err(e.into()),
             }
         }

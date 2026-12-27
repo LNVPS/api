@@ -50,7 +50,7 @@ fn root_db_url() -> String {
 }
 
 /// Full connection URL for the per-run test database.
-fn db_url() -> String {
+pub fn db_url() -> String {
     format!("{}/{}", root_db_url(), test_db_name())
 }
 
