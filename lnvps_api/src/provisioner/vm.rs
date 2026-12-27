@@ -1,12 +1,12 @@
 use crate::host::{
-    FullVmInfo, VmHostClient, VmResources, VmSnapshot, check_new_snapshot, check_restorable,
-    clear_snapshots, get_host_client, validate_snapshot_name,
+    FullVmInfo, UserDataUnsupported, VmHostClient, VmResources, VmSnapshot, check_new_snapshot,
+    check_restorable, clear_snapshots, get_host_client, validate_snapshot_name,
 };
 use crate::provisioner::VmNetworkProvisioner;
 use crate::router::{ArpEntry, Router, get_router};
 use crate::settings::{ProvisionerConfig, Settings};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chrono::Utc;
+use chrono::{Datelike, NaiveDate, Utc};
 use ipnetwork::IpNetwork;
 use isocountry::CountryCode;
 use lnvps_api_common::DnsServer;
@@ -18,9 +18,10 @@ use lnvps_api_common::{
 };
 use lnvps_api_common::{ExchangeRateService, SnapshotAction, VmHistoryLogger, op_fatal};
 use lnvps_db::{
-    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, PaymentMethod,
-    PaymentType, Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType,
-    Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType, VmIpAssignment, VmTemplate,
+    CpuArch, IntervalType, IpRange, IpRangeAllocationMode, LNVpsDb, LineItemType, OsDistribution,
+    PaymentMethod, PaymentType, Subscription, SubscriptionLineItem, SubscriptionPayment,
+    SubscriptionPaymentType, Vm, VmAddonKind, VmCustomTemplate, VmHistoryActionType,
+    VmIpAssignment, VmOsImage, VmTemplate,
 };
 
 /// Ensure an OS image's CPU architecture is compatible with the target
@@ -57,6 +58,117 @@ use std::time::Duration;
 /// generated during spawn; on rollback the VM is reset back to this so we never
 /// leave a VM with a MAC but no IP.
 pub(crate) const UNASSIGNED_MAC: &str = "ff:ff:ff:ff:ff:ff";
+
+fn parse_release_version(version: &str) -> Option<(u16, Option<u16>)> {
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let (release, suffix) = version.split_at(end);
+    if !suffix.is_empty()
+        && !suffix
+            .trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_'))
+            .eq_ignore_ascii_case("lts")
+    {
+        return None;
+    }
+
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map(str::parse).transpose().ok()?;
+    let patch = parts.next();
+    if patch.is_some_and(str::is_empty) || parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
+}
+
+/// Whether an Enterprise Linux image ships cloud-init 22.1 or later, which starts
+/// at 8.7 and 9.1. CentOS Stream has no point releases. A bare `8` or `9` label also covers older builds, so the URL has
+/// to show which build it is: a supported point release, or, when it names none, a
+/// build date from 2023 on (8.7 and 9.1 are from 2022) or the `latest` build.
+fn enterprise_linux_runs_user_data(image: &VmOsImage, version: &str) -> bool {
+    let supported = |major, minor| match major {
+        8 => minor >= 7,
+        9 => minor >= 1,
+        _ => major >= 10,
+    };
+    let major = match parse_release_version(version) {
+        Some((major, Some(minor))) => return supported(major, minor),
+        Some((major @ (8 | 9), None)) => major,
+        Some((major, None)) => return major >= 10,
+        None => return false,
+    };
+    // Archives keep the `latest` filename and name the release in a directory.
+    let mut releases = image
+        .url
+        .split(['/', '-'])
+        .filter_map(|part| match parse_release_version(part) {
+            Some((m, Some(minor))) if m == major => Some(minor),
+            _ => None,
+        })
+        .peekable();
+    if releases.peek().is_some() {
+        return releases.all(|minor| supported(major, minor));
+    }
+    image.url_filename().is_ok_and(|name| {
+        name.contains("latest")
+            || name.split('-').any(|part| {
+                part.get(..8)
+                    .and_then(|date| NaiveDate::parse_from_str(date, "%Y%m%d").ok())
+                    .is_some_and(|date| date.year() >= 2023)
+            })
+    })
+}
+
+pub(crate) fn check_user_data_image(image: &VmOsImage, user_data: Option<&str>) -> Result<()> {
+    if user_data.is_none() {
+        return Ok(());
+    }
+    let version = image.version.trim();
+    let latest = version.eq_ignore_ascii_case("latest");
+    let supported = match image.distribution {
+        OsDistribution::Ubuntu => {
+            latest
+                || parse_release_version(version).is_some_and(|(major, minor)| {
+                    minor
+                        .is_some_and(|minor| (1..=12).contains(&minor) && (major, minor) >= (22, 4))
+                })
+        }
+        OsDistribution::Debian => {
+            latest || parse_release_version(version).is_some_and(|(major, _)| major >= 12)
+        }
+        OsDistribution::Fedora => {
+            parse_release_version(version).is_some_and(|(major, _)| major >= 36)
+        }
+        // Leap 42 is older than Leap 15.
+        OsDistribution::OpenSUSE => {
+            version.eq_ignore_ascii_case("tumbleweed")
+                || parse_release_version(version).is_some_and(|(major, minor)| {
+                    (16..42).contains(&major) || (major == 15 && minor.is_some_and(|m| m >= 6))
+                })
+        }
+        OsDistribution::CentOS
+        | OsDistribution::RedHatEnterprise
+        | OsDistribution::AlmaLinux
+        | OsDistribution::RockyLinux => enterprise_linux_runs_user_data(image, version),
+        OsDistribution::ArchLinux => true,
+        OsDistribution::Alpine | OsDistribution::Gentoo => image
+            .url_filename()
+            .is_ok_and(|name| name.contains("-cloudinit-")),
+        OsDistribution::NixOS => {
+            image.flavour.eq_ignore_ascii_case("cloudinit")
+                || image.flavour.eq_ignore_ascii_case("encrypted")
+        }
+        OsDistribution::FreeBSD
+        | OsDistribution::OpenBSD
+        | OsDistribution::NetBSD
+        | OsDistribution::VoidLinux => false,
+    };
+    if !supported {
+        return Err(UserDataUnsupported::Image.into());
+    }
+    Ok(())
+}
 
 /// Main provisioner class for LNVPS (VMs)
 #[derive(Clone)]
@@ -163,9 +275,18 @@ impl VmProvisioner {
         image_id: u64,
         ssh_key_id: u64,
         ref_code: Option<String>,
+        user_data: Option<String>,
     ) -> Result<Vm> {
-        self.provision_on_host(user_id, template_id, image_id, ssh_key_id, ref_code, None)
-            .await
+        self.provision_on_host(
+            user_id,
+            template_id,
+            image_id,
+            ssh_key_id,
+            ref_code,
+            None,
+            user_data,
+        )
+        .await
     }
 
     async fn foreign_ref_code(&self, user_id: u64, ref_code: Option<String>) -> Option<String> {
@@ -176,6 +297,7 @@ impl VmProvisioner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn provision_on_host(
         &self,
         user_id: u64,
@@ -184,6 +306,7 @@ impl VmProvisioner {
         ssh_key_id: u64,
         ref_code: Option<String>,
         host_id: Option<u64>,
+        user_data: Option<String>,
     ) -> Result<Vm> {
         let user = self.db.get_user(user_id).await?;
         lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
@@ -206,12 +329,20 @@ impl VmProvisioner {
             bail!("Cant create VM from disabled os image");
         }
         ensure_image_arch_compatible(image.cpu_arch, template.cpu_arch)?;
+        check_user_data_image(&image, user_data.as_deref())?;
 
         // TODO: cache capacity somewhere
         let cap = HostCapacityService::new(self.db.clone());
         let host = cap
             .get_host_for_template_ip_aware(template.region_id, &template, host_id)
             .await?;
+
+        if user_data.is_some() {
+            let client = self.host_client(&host.host).await?;
+            if !client.supports_user_data().await? {
+                return Err(UserDataUnsupported::Host.into());
+            }
+        }
 
         let pick_disk = if let Some(hd) = host.disks.first() {
             hd
@@ -273,6 +404,8 @@ impl VmProvisioner {
             disk_id: pick_disk.disk.id,
             mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
             ssh_host_keys: None,
+            user_data: user_data.map(Into::into),
+            user_data_cleared: false,
             deleted: false,
             ref_code: self.foreign_ref_code(user.id, ref_code).await,
             disabled: false,
@@ -312,6 +445,7 @@ impl VmProvisioner {
         image_id: u64,
         ssh_key_id: u64,
         ref_code: Option<String>,
+        user_data: Option<String>,
     ) -> Result<Vm> {
         let user = self.db.get_user(user_id).await?;
         lnvps_api_common::sanctions::ensure_orders_allowed(self.db.as_ref(), user.id).await?;
@@ -334,6 +468,7 @@ impl VmProvisioner {
             bail!("Cant create VM from disabled os image");
         }
         ensure_image_arch_compatible(image.cpu_arch, template.cpu_arch)?;
+        check_user_data_image(&image, user_data.as_deref())?;
 
         apply_custom_pricing_limits(&mut template, &pricing);
 
@@ -345,6 +480,13 @@ impl VmProvisioner {
         let host = cap
             .get_host_for_template_ip_aware(pricing.region_id, &template, None)
             .await?;
+
+        if user_data.is_some() {
+            let client = self.host_client(&host.host).await?;
+            if !client.supports_user_data().await? {
+                return Err(UserDataUnsupported::Host.into());
+            }
+        }
 
         let pick_disk = if let Some(hd) = host.disks.first() {
             hd
@@ -410,6 +552,8 @@ impl VmProvisioner {
             disk_id: pick_disk.disk.id,
             mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
             ssh_host_keys: None,
+            user_data: user_data.map(Into::into),
+            user_data_cleared: false,
             deleted: false,
             ref_code: self.foreign_ref_code(user.id, ref_code).await,
             disabled: false,
@@ -608,6 +752,8 @@ impl VmProvisioner {
                 .clone()
                 .unwrap_or_else(|| "ff:ff:ff:ff:ff:ff".to_string()),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
@@ -654,11 +800,12 @@ impl VmProvisioner {
         }
 
         let info = FullVmInfo::load(vm_id, self.db.clone()).await?;
+        check_user_data_image(&info.image, info.vm.user_data.as_ref().map(|s| s.as_str()))?;
 
         let ctx = SpawnVmContext {
             db: self.db.clone(),
             network: self.network.clone(),
-            host_client: get_host_client(&self.db, &info.host, &self.provisioner_config).await?,
+            host_client: self.host_client(&info.host).await?,
             generated_mac: None,
             created_ips: vec![],
             // What the row held before this run touched anything, so a rollback
@@ -914,15 +1061,18 @@ impl VmProvisioner {
         }
 
         let info = FullVmInfo::load(vm_id, self.db.clone()).await?;
-        let host_client = get_host_client(&self.db, &info.host, &self.provisioner_config).await?;
+        check_user_data_image(&info.image, info.vm.user_data.as_ref().map(|s| s.as_str()))?;
+        let host_client = self.host_client(&info.host).await?;
 
         struct ReinstallContext {
+            db: Arc<dyn LNVpsDb>,
             vm_id: u64,
             client: Arc<dyn VmHostClient>,
             info: FullVmInfo,
         }
 
         let ctx = ReinstallContext {
+            db: self.db.clone(),
             vm_id,
             client: host_client,
             info,
@@ -936,6 +1086,21 @@ impl VmProvisioner {
                     ctx.client.stop_vm(&ctx.info.vm).await
                 })
             })
+            .step("refresh_cloud_init", |ctx| {
+                Box::pin(async move {
+                    let fresh = FullVmInfo::load(ctx.vm_id, ctx.db.clone()).await?;
+                    Self::check_reinstall_vm(&ctx.info.vm, &fresh.vm)?;
+                    check_user_data_image(
+                        &fresh.image,
+                        fresh.vm.user_data.as_ref().map(|script| script.as_str()),
+                    )?;
+                    ctx.client.refresh_cloud_init(&fresh).await?;
+                    let current = ctx.db.get_vm(ctx.vm_id).await?;
+                    Self::check_reinstall_vm(&fresh.vm, &current)?;
+                    ctx.info = fresh;
+                    Ok(())
+                })
+            })
             .step("clear_snapshots", |ctx| {
                 Box::pin(async move {
                     let cleared = clear_snapshots(ctx.client.as_ref(), &ctx.info.vm).await?;
@@ -947,6 +1112,9 @@ impl VmProvisioner {
                     }
                     Ok(())
                 })
+            })
+            .step("remove_cleared_user_data", |ctx| {
+                Box::pin(async move { ctx.client.remove_cleared_user_data(&ctx.info.vm).await })
             })
             .step("unlink_disk", |ctx| {
                 Box::pin(async move {
@@ -972,6 +1140,20 @@ impl VmProvisioner {
             })
             .execute()
             .await?;
+        Ok(())
+    }
+
+    fn check_reinstall_vm(expected: &Vm, current: &Vm) -> OpResult<()> {
+        if current.deleted
+            || current.user_id != expected.user_id
+            || current.ssh_key_id != expected.ssh_key_id
+            || current.image_id != expected.image_id
+            || current.host_id != expected.host_id
+            || current.disk_id != expected.disk_id
+            || current.user_data_cleared != expected.user_data_cleared
+        {
+            op_fatal!("The VM changed during reinstall. Start a new reinstall request.");
+        }
         Ok(())
     }
 
@@ -1467,6 +1649,618 @@ impl SpawnVmContext {
 mod tests {
     use super::*;
 
+    use crate::mocks::UserDataHost;
+    use lnvps_api_common::VmRunningState;
+
+    #[tokio::test]
+    async fn user_data_image_compatibility_checks_release_and_artifact() -> Result<()> {
+        use OsDistribution::*;
+
+        let db = MockDb::default();
+        let mut image = db.get_os_image(1).await?;
+        for (distribution, version, artifact, supported) in [
+            (Debian, "11", "debian-11-genericcloud-amd64.raw", false),
+            (Debian, "12", "debian-12-genericcloud-amd64.raw", true),
+            (Debian, "12.8", "debian.img", true),
+            (Debian, "12junk", "debian.img", false),
+            (Debian, "12..8", "debian.img", false),
+            (Debian, "bullseye", "debian.img", false),
+            (Debian, "LaTeSt", "debian.img", true),
+            (Ubuntu, "20", "ubuntu.img", false),
+            (Ubuntu, "20.04", "focal-server-cloudimg-amd64.img", false),
+            (Ubuntu, "20.04LTS", "ubuntu.img", false),
+            (Ubuntu, "focal", "ubuntu.img", false),
+            (Ubuntu, "22.04.1", "jammy-server-cloudimg-amd64.img", true),
+            (Ubuntu, "22.04", "ubuntu.img", true),
+            (Ubuntu, "22.04.4", "ubuntu.img", true),
+            (Ubuntu, "22.10", "ubuntu.img", true),
+            (Ubuntu, "24.04 LTS", "ubuntu.img", true),
+            (Ubuntu, "24.10", "ubuntu.img", true),
+            (Ubuntu, "24.04.1.2.3", "ubuntu.img", false),
+            (Ubuntu, "24.00", "ubuntu.img", false),
+            (Ubuntu, "22.13 LTS", "ubuntu.img", false),
+            (Ubuntu, "22.04LTS", "ubuntu.img", true),
+            (Ubuntu, "22.04 LTS", "ubuntu.img", true),
+            (Ubuntu, "22.04_LTS", "ubuntu.img", true),
+            (Ubuntu, "22.04junk", "ubuntu.img", false),
+            (Ubuntu, "22.04.4junk", "ubuntu.img", false),
+            (Ubuntu, "latest", "ubuntu-server-cloudimg-amd64.img", true),
+            (CentOS, "7", "CentOS-7-x86_64-GenericCloud.qcow2", false),
+            (CentOS, "7.9", "centos.qcow2", false),
+            (
+                CentOS,
+                "8",
+                "CentOS-8-GenericCloud-8.4.2105-20210603.0.x86_64.qcow2",
+                false,
+            ),
+            (CentOS, "8.5", "centos.qcow2", false),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2",
+                true,
+            ),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-20220101.0.x86_64.qcow2",
+                false,
+            ),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-20261212.0.aarch64.qcow2",
+                true,
+            ),
+            (
+                CentOS,
+                "9",
+                "CentOS-Stream-GenericCloud-9-20239999.0.x86_64.qcow2",
+                false,
+            ),
+            (CentOS, "10", "centos.qcow2", true),
+            (CentOS, "stream", "centos.qcow2", false),
+            (
+                RedHatEnterprise,
+                "7",
+                "rhel-server-7.9-x86_64-kvm.qcow2",
+                false,
+            ),
+            (RedHatEnterprise, "8.6", "rhel-8.6-x86_64-kvm.qcow2", false),
+            (RedHatEnterprise, "8.7", "rhel-8.7-x86_64-kvm.qcow2", true),
+            (RedHatEnterprise, "9", "rhel-9.0-x86_64-kvm.qcow2", false),
+            (RedHatEnterprise, "9", "rhel-9.1-x86_64-kvm.qcow2", true),
+            (RedHatEnterprise, "9.0", "rhel-latest.qcow2", false),
+            (RedHatEnterprise, "9.1", "rhel.qcow2", true),
+            (RedHatEnterprise, "Plow", "rhel.qcow2", false),
+            (
+                AlmaLinux,
+                "8",
+                "AlmaLinux-8-GenericCloud-8.10-20260831.x86_64.qcow2",
+                true,
+            ),
+            (
+                AlmaLinux,
+                "8",
+                "AlmaLinux-8-GenericCloud-8.6-20220513.x86_64.qcow2",
+                false,
+            ),
+            (
+                AlmaLinux,
+                "8",
+                "AlmaLinux-8-GenericCloud-latest.x86_64.qcow2",
+                true,
+            ),
+            (AlmaLinux, "8", "almalinux.qcow2", false),
+            (AlmaLinux, "10", "almalinux.qcow2", true),
+            (
+                RockyLinux,
+                "9",
+                "Rocky-9-GenericCloud.latest.x86_64.qcow2",
+                true,
+            ),
+            (
+                RockyLinux,
+                "9",
+                "Rocky-9-GenericCloud-9.0-20220706.0.x86_64.qcow2",
+                false,
+            ),
+            (RockyLinux, "10.1", "rocky.qcow2", true),
+            (
+                RockyLinux,
+                "9",
+                "vault/rocky/9.0/images/x86_64/Rocky-9-GenericCloud.latest.x86_64.qcow2",
+                false,
+            ),
+            (
+                RockyLinux,
+                "9",
+                "pub/rocky/9.9/images/x86_64/Rocky-9-GenericCloud.latest.x86_64.qcow2",
+                true,
+            ),
+            (
+                RockyLinux,
+                "9",
+                "Rocky-9-GenericCloud-9.0-20230101.0.x86_64.qcow2",
+                false,
+            ),
+            (RockyLinux, "Latest", "rocky-latest.qcow2", false),
+            (RockyLinux, "9junk", "rocky-latest.qcow2", false),
+            (Fedora, "35", "fedora.qcow2", false),
+            (Fedora, "36", "fedora.qcow2", true),
+            (Fedora, "44", "fedora.qcow2", true),
+            (Fedora, "latest", "fedora.qcow2", false),
+            (Fedora, "cloud", "fedora.qcow2", false),
+            (OpenSUSE, "15", "opensuse.qcow2", false),
+            (OpenSUSE, "15.5", "opensuse.qcow2", false),
+            (OpenSUSE, "15.6", "opensuse.qcow2", true),
+            (OpenSUSE, "16.0", "opensuse.qcow2", true),
+            (OpenSUSE, "42.3", "opensuse.qcow2", false),
+            (OpenSUSE, "Tumbleweed", "opensuse.qcow2", true),
+            (OpenSUSE, "leap", "opensuse.qcow2", false),
+            (
+                ArchLinux,
+                "Latest",
+                "Arch-Linux-x86_64-cloudimg.qcow2",
+                true,
+            ),
+            (FreeBSD, "14.2", "freebsd.qcow2", false),
+            (OpenBSD, "7.8", "openbsd.qcow2", false),
+            (NetBSD, "10.1", "netbsd.qcow2", false),
+            (VoidLinux, "Latest", "void.qcow2", false),
+            (Alpine, "3.24", "alpine-x86_64-cloudinit-r0.qcow2", true),
+            (Alpine, "3.24", "alpine-x86_64-tiny-r0.qcow2", false),
+            (
+                Gentoo,
+                "Latest",
+                "di-amd64-cloudinit-20261217T134558Z.qcow2",
+                true,
+            ),
+            (Gentoo, "Latest", "gentoo.qcow2", false),
+        ] {
+            image.distribution = distribution;
+            image.version = version.into();
+            image.url = format!("https://example.com/{artifact}");
+            assert_eq!(
+                check_user_data_image(&image, Some("#!/bin/sh\n")).is_ok(),
+                supported,
+                "{distribution} {version}: {artifact}"
+            );
+            check_user_data_image(&image, None)?;
+        }
+
+        image.distribution = NixOS;
+        for (flavour, supported) in [
+            ("cloudinit", true),
+            ("Encrypted", true),
+            ("minimal", false),
+            ("", false),
+        ] {
+            image.flavour = flavour.into();
+            assert_eq!(
+                check_user_data_image(&image, Some("#!/bin/sh\n")).is_ok(),
+                supported,
+                "NixOS flavour {flavour:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_replacement_blocks_scripted_spawn_and_reinstall_before_host_access()
+    -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let (user, key) = add_user(&db).await?;
+        let provisioner =
+            make_provisioner(db.clone()).with_host_clients(|_| Arc::new(UserDataHost::new(1)));
+        let vm = provisioner
+            .provision(user.id, 1, 1, key.id, None, Some("#!/bin/sh\n".into()))
+            .await?;
+        db.os_images
+            .lock()
+            .await
+            .get_mut(&vm.image_id)
+            .unwrap()
+            .distribution = OsDistribution::FreeBSD;
+        let provisioner =
+            provisioner.with_host_clients(|_| panic!("incompatible image reached the host"));
+
+        let error = provisioner
+            .spawn_vm_pipeline(vm.id)
+            .await
+            .err()
+            .expect("spawn should refuse the incompatible image");
+        assert!(error.is::<UserDataUnsupported>());
+        let error = provisioner.reinstall_vm(vm.id).await.unwrap_err();
+        assert!(error.is_fatal());
+        assert!(error.inner().is::<UserDataUnsupported>());
+        let error = lnvps_api_common::ApiError::from(error);
+        assert_eq!(error.code, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.error, UserDataUnsupported::Image.to_string());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn marketplace_node_forwards_user_data_steps() -> Result<()> {
+        use crate::host::marketplace_node::MarketplaceNodeHost;
+        use lnvps_api_common::node_control::NodeControl;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let db = Arc::new(MockDb::default());
+        let (user, key) = add_user(&db).await?;
+        let vm = make_provisioner(db.clone())
+            .provision(user.id, 1, 1, key.id, None, None)
+            .await?;
+        let info = FullVmInfo::load(vm.id, db.clone()).await?;
+
+        // Only the inner refresh runs the hook. The trait default would call
+        // `configure_vm` without it.
+        let refreshed = Arc::new(AtomicU64::new(0));
+        let mut inner = UserDataHost::new(1);
+        let calls = inner.calls.clone();
+        inner.refresh_hook = Some(Arc::new({
+            let refreshed = refreshed.clone();
+            move |vm_id| {
+                refreshed.store(vm_id, Ordering::Relaxed);
+                Box::pin(async { Ok(()) })
+            }
+        }));
+        let host = MarketplaceNodeHost::new(
+            Arc::new(inner),
+            NodeControl::new(&"01".repeat(32))?,
+            Default::default(),
+            Default::default(),
+        );
+        host.refresh_cloud_init(&info).await?;
+        assert_eq!(refreshed.load(Ordering::Relaxed), vm.id);
+
+        host.remove_cleared_user_data(&vm).await?;
+        assert_eq!(
+            calls.lock().unwrap().last(),
+            Some(&"remove_cleared_user_data")
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "agent")]
+    #[tokio::test]
+    async fn reinstall_refreshes_transferred_vm_cloud_init_before_replacing_disk() -> Result<()> {
+        use lnvps_db::AdminDb;
+
+        let db = Arc::new(MockDb::default());
+        let (old_owner, old_key) = add_user(&db).await?;
+        let (new_owner, new_key) = add_user(&db).await?;
+        let host = Arc::new(UserDataHost::new(1));
+        let provisioner = make_provisioner(db.clone()).with_host_clients({
+            let host = host.clone();
+            move |_| host.clone()
+        });
+        let vm = provisioner
+            .provision(
+                old_owner.id,
+                1,
+                1,
+                old_key.id,
+                None,
+                Some("#!/bin/sh\necho previous-owner".into()),
+            )
+            .await?;
+        let info = FullVmInfo::load(vm.id, db.clone()).await?;
+        host.configure_vm(&info).await?;
+        assert!(host.attached_user_data.lock().unwrap().is_some());
+
+        db.admin_transfer_vm(vm.id, new_owner.id).await?;
+        let mut transferred = db.get_vm(vm.id).await?;
+        transferred.ssh_key_id = Some(new_key.id);
+        db.update_vm(&transferred).await?;
+        host.calls.lock().unwrap().clear();
+
+        provisioner.reinstall_vm(vm.id).await?;
+
+        assert!(host.attached_user_data.lock().unwrap().is_none());
+        let calls = host.calls.lock().unwrap();
+        let phases: Vec<_> = calls
+            .iter()
+            .copied()
+            .filter(|call| {
+                matches!(
+                    *call,
+                    "stop_vm"
+                        | "configure_vm"
+                        | "list_snapshots"
+                        | "remove_cleared_user_data"
+                        | "unlink_primary_disk"
+                        | "import_template_disk"
+                        | "start_vm"
+                )
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                "stop_vm",
+                "configure_vm",
+                "list_snapshots",
+                "remove_cleared_user_data",
+                "unlink_primary_disk",
+                "import_template_disk",
+                "start_vm"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reinstall_rejects_a_script_erased_since_the_last_check() {
+        let vm = Vm::default();
+        let mut erased = vm.clone();
+        erased.user_data_cleared = true;
+        assert!(VmProvisioner::check_reinstall_vm(&vm, &vm).is_ok());
+        assert!(VmProvisioner::check_reinstall_vm(&vm, &erased).is_err());
+    }
+
+    #[tokio::test]
+    async fn reinstall_rejects_key_change_during_refresh() -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let (owner, key) = add_user(&db).await?;
+        let new_key_id = db
+            .insert_user_ssh_key(&UserSshKey {
+                name: "replacement-key".into(),
+                key_data: "ssh-rsa BBB==".into(),
+                ..key.clone()
+            })
+            .await?;
+        let mut host = UserDataHost::new(1);
+        host.refresh_hook = Some(Arc::new({
+            let db = db.clone();
+            move |vm_id| {
+                let db = db.clone();
+                Box::pin(async move {
+                    let mut vm = db.get_vm(vm_id).await?;
+                    vm.ssh_key_id = Some(new_key_id);
+                    db.update_vm(&vm).await?;
+                    Ok(())
+                })
+            }
+        }));
+        let host = Arc::new(host);
+        let provisioner = make_provisioner(db.clone()).with_host_clients({
+            let host = host.clone();
+            move |_| host.clone()
+        });
+        let vm = provisioner
+            .provision(owner.id, 1, 1, key.id, None, None)
+            .await?;
+
+        let result = provisioner.reinstall_vm(vm.id).await;
+        assert_eq!(db.get_vm(vm.id).await?.ssh_key_id, Some(new_key_id));
+        let error = result.expect_err("a key change during refresh must abort reinstall");
+        assert!(error.is_fatal());
+        assert!(
+            error
+                .inner()
+                .to_string()
+                .contains("The VM changed during reinstall")
+        );
+        assert_eq!(*host.calls.lock().unwrap(), ["stop_vm", "configure_vm"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reinstall_retries_transient_refresh_failure_and_stops_on_permanent_failure()
+    -> Result<()> {
+        use lnvps_api_common::retry::OpError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _snapshots = crate::mocks::MockVmHost::exclusive_snapshots().await;
+        for permanent in [false, true] {
+            let db = Arc::new(MockDb::default());
+            let (owner, key) = add_user(&db).await?;
+            let mut host = UserDataHost::new(1);
+            let attempts = AtomicUsize::new(0);
+            host.refresh_hook = Some(Arc::new(move |_| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    if permanent {
+                        Err(OpError::Fatal(anyhow!("seed refresh refused")))
+                    } else if attempt == 0 {
+                        Err(OpError::Transient(anyhow!("seed refresh interrupted")))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }));
+            let host = Arc::new(host);
+            let provisioner = make_provisioner(db.clone()).with_host_clients({
+                let host = host.clone();
+                move |_| host.clone()
+            });
+            let vm = provisioner
+                .provision(owner.id, 1, 1, key.id, None, None)
+                .await?;
+
+            let result = provisioner.reinstall_vm(vm.id).await;
+            if permanent {
+                let error = result.expect_err("permanent refresh failure must abort reinstall");
+                assert!(error.inner().to_string().contains("seed refresh refused"));
+                assert_eq!(*host.calls.lock().unwrap(), ["stop_vm", "configure_vm"]);
+            } else {
+                result?;
+                assert_eq!(
+                    *host.calls.lock().unwrap(),
+                    [
+                        "stop_vm",
+                        "configure_vm",
+                        "configure_vm",
+                        "list_snapshots",
+                        "remove_cleared_user_data",
+                        "unlink_primary_disk",
+                        "import_template_disk",
+                        "start_vm",
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn user_data_is_checked_before_order_writes_and_stored_for_both_orders() -> Result<()> {
+        for custom in [false, true] {
+            for (distribution, filename, capability, expected_error) in [
+                (OsDistribution::Debian, "debian-12.img", 1, None),
+                (
+                    OsDistribution::Debian,
+                    "debian-12.img",
+                    0,
+                    Some("cannot deliver"),
+                ),
+                (
+                    OsDistribution::Debian,
+                    "debian-12.img",
+                    2,
+                    Some("capability lookup failed"),
+                ),
+                (
+                    OsDistribution::FreeBSD,
+                    "freebsd.qcow2",
+                    2,
+                    Some("OS image"),
+                ),
+                (
+                    OsDistribution::Alpine,
+                    "alpine-3.24.4-x86_64-tiny-r0.qcow2",
+                    2,
+                    Some("OS image"),
+                ),
+                (OsDistribution::Alpine, "alpine.qcow2", 2, Some("OS image")),
+                (
+                    OsDistribution::Alpine,
+                    "alpine-3.24.4-x86_64-cloudinit-r0.qcow2",
+                    1,
+                    None,
+                ),
+            ] {
+                let db = Arc::new(MockDb::default());
+                let mut image = db.get_os_image(1).await?;
+                image.distribution = distribution;
+                image.url = format!("https://example.com/{filename}");
+                db.os_images.lock().await.insert(image.id, image);
+                let (user, key) = add_user(&db).await?;
+                let prov = make_provisioner(db.clone())
+                    .with_host_clients(move |_| Arc::new(UserDataHost::new(capability)));
+                let before_vms = db.vms.lock().await.len();
+                let before_subs = db.subscriptions.lock().await.len();
+                let before_payments = db.subscription_payments.lock().await.len();
+                let script = "#!/bin/sh\necho stored-script";
+                let result = if custom {
+                    let pricing_id =
+                        insert_custom_pricing(&db, DiskType::SSD, DiskInterface::PCIe).await?;
+                    prov.provision_custom(
+                        user.id,
+                        VmCustomTemplate {
+                            cpu: 2,
+                            memory: 4 * GB,
+                            disk_size: 50 * GB,
+                            disk_type: DiskType::SSD,
+                            disk_interface: DiskInterface::PCIe,
+                            pricing_id,
+                            ..Default::default()
+                        },
+                        1,
+                        key.id,
+                        None,
+                        Some(script.into()),
+                    )
+                    .await
+                } else {
+                    prov.provision_on_host(user.id, 1, 1, key.id, None, None, Some(script.into()))
+                        .await
+                };
+                if let Some(expected_error) = expected_error {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains(expected_error), "{error}");
+                    if error.is::<UserDataUnsupported>() {
+                        assert_eq!(
+                            lnvps_api_common::ApiError::from(error).code,
+                            axum::http::StatusCode::BAD_REQUEST
+                        );
+                    } else {
+                        assert_eq!(expected_error, "capability lookup failed");
+                    }
+                    assert_eq!(db.vms.lock().await.len(), before_vms);
+                    assert_eq!(db.subscriptions.lock().await.len(), before_subs);
+                    assert_eq!(db.subscription_payments.lock().await.len(), before_payments);
+                } else {
+                    let vm = result?;
+                    assert_eq!(vm.user_data.as_ref().unwrap().as_str(), script);
+                    assert_eq!(
+                        db.get_vm(vm.id).await?.user_data.as_ref().unwrap().as_str(),
+                        script
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_payment_revives_vm_without_script_but_build_needs_ssh_key_reassigned()
+    -> Result<()> {
+        let db = Arc::new(MockDb::default());
+        let sub_handler = make_sub_handler(db.clone()).await?;
+        let (user, key) = add_user(&db).await?;
+        let provisioner =
+            make_provisioner(db.clone()).with_host_clients(|_| Arc::new(UserDataHost::new(1)));
+        let vm = provisioner
+            .provision(
+                user.id,
+                1,
+                1,
+                key.id,
+                None,
+                Some("#!/bin/sh\necho erased".into()),
+            )
+            .await?;
+        let li = db
+            .get_subscription_line_item(vm.subscription_line_item_id)
+            .await?;
+        let payment = sub_handler
+            .renew_subscription(li.id, PaymentMethod::Lightning, 1)
+            .await?;
+        db.delete_vm(vm.id).await?;
+        assert_eq!(
+            db.vms.lock().await[&vm.id]
+                .user_data
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            ""
+        );
+        sub_handler.complete_payment(&payment).await?;
+        let mut revived = db.get_vm(vm.id).await?;
+        assert!(!revived.deleted);
+        assert!(revived.user_data.is_none());
+        assert!(revived.ssh_key_id.is_none());
+        let error = FullVmInfo::load(vm.id, db.clone())
+            .await
+            .err()
+            .expect("revived VM still needs an SSH key");
+        assert_eq!(
+            error.to_string(),
+            format!("VM {} has no SSH key assigned", vm.id)
+        );
+        assert!(!error.to_string().contains("script was cleared"));
+        revived.ssh_key_id = Some(key.id);
+        db.update_vm(&revived).await?;
+        let info = FullVmInfo::load(vm.id, db.clone()).await?;
+        assert!(info.vm.user_data.is_none());
+        let data = lnvps_api_common::host::cloud_init::user_data(&info)?;
+        assert!(data.starts_with("#cloud-config\n"));
+        assert!(!data.contains("echo erased"));
+        Ok(())
+    }
+
     #[test]
     fn image_arch_compat_matching_and_any() {
         // Exact match
@@ -1586,7 +2380,14 @@ mod tests {
 
         let (user, ssh_key) = add_user(&db).await?;
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, Some("mock-ref".to_string()))
+            .provision(
+                user.id,
+                1,
+                1,
+                ssh_key.id,
+                Some("mock-ref".to_string()),
+                None,
+            )
             .await?;
         println!("{:?}", vm);
 
@@ -1742,7 +2543,7 @@ mod tests {
 
         let (user, ssh_key) = add_user(&db).await?;
 
-        let prov = prov.provision(user.id, id, 1, ssh_key.id, None).await;
+        let prov = prov.provision(user.id, id, 1, ssh_key.id, None, None).await;
         assert!(prov.is_err());
         if let Err(e) = prov {
             println!("{}", e);
@@ -1777,7 +2578,7 @@ mod tests {
         let (_user_b, key_b) = add_user(&db).await?;
 
         // user_a tries to order a VM using user_b's SSH key
-        let res = prov.provision(user_a.id, id, 1, key_b.id, None).await;
+        let res = prov.provision(user_a.id, id, 1, key_b.id, None, None).await;
         assert!(res.is_err());
         let msg = res.unwrap_err().to_string().to_lowercase();
         assert!(
@@ -2282,7 +3083,7 @@ mod tests {
 
         let prov = make_provisioner(db);
         let result = prov
-            .provision_custom(user.id, template, 1, ssh_key.id, None)
+            .provision_custom(user.id, template, 1, ssh_key.id, None, None)
             .await;
 
         assert!(
@@ -2379,7 +3180,7 @@ mod tests {
         }
         let (user, ssh_key) = add_user(&db).await?;
         let result = make_provisioner(db)
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await;
         assert!(result.is_err(), "should fail with disabled template");
         assert!(
@@ -2403,7 +3204,7 @@ mod tests {
         }
         let (user, ssh_key) = add_user(&db).await?;
         let result = make_provisioner(db)
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await;
         assert!(result.is_err(), "should fail with expired template");
         assert!(
@@ -2508,7 +3309,7 @@ mod tests {
             ..Default::default()
         };
         let result = make_provisioner(db)
-            .provision_custom(user.id, template, 1, ssh_key.id, None)
+            .provision_custom(user.id, template, 1, ssh_key.id, None, None)
             .await;
         assert!(result.is_err(), "should fail with expired custom pricing");
         assert!(
@@ -2598,7 +3399,9 @@ mod tests {
         let prov = make_provisioner(db.clone());
         let (user, ssh_key) = add_user(&db).await?;
 
-        let vm = prov.provision(user.id, 1, 1, ssh_key.id, None).await?;
+        let vm = prov
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
+            .await?;
 
         assert!(
             vm.subscription_line_item_id > 0,
@@ -2646,7 +3449,7 @@ mod tests {
         };
 
         let vm = prov
-            .provision_custom(user.id, template, 1, ssh_key.id, None)
+            .provision_custom(user.id, template, 1, ssh_key.id, None, None)
             .await?;
 
         assert!(vm.subscription_line_item_id > 0);
@@ -2697,7 +3500,7 @@ mod tests {
         };
 
         let monthly_vm = prov
-            .provision_custom(user.id, template.clone(), 1, ssh_key.id, None)
+            .provision_custom(user.id, template.clone(), 1, ssh_key.id, None, None)
             .await?;
         let monthly_item = db
             .get_subscription_line_item(monthly_vm.subscription_line_item_id)
@@ -2725,7 +3528,7 @@ mod tests {
             d.cost = (d.cost * 10_000).div_ceil(720);
         }
         let hourly_vm = prov
-            .provision_custom(user.id, template, 1, ssh_key.id, None)
+            .provision_custom(user.id, template, 1, ssh_key.id, None, None)
             .await?;
         let hourly_item = db
             .get_subscription_line_item(hourly_vm.subscription_line_item_id)
@@ -2772,7 +3575,7 @@ mod tests {
             ..Default::default()
         };
         let vm = prov
-            .provision_custom(user.id, template, 1, ssh_key.id, None)
+            .provision_custom(user.id, template, 1, ssh_key.id, None, None)
             .await?;
         let item = db
             .get_subscription_line_item(vm.subscription_line_item_id)
@@ -2812,7 +3615,7 @@ mod tests {
         };
 
         let vm = prov
-            .provision_custom(user.id, spec(Some(4000)), 1, ssh_key.id, None)
+            .provision_custom(user.id, spec(Some(4000)), 1, ssh_key.id, None, None)
             .await?;
         let template = db
             .get_custom_vm_template(vm.custom_template_id.unwrap())
@@ -2825,7 +3628,7 @@ mod tests {
         assert_eq!(line_item.amount, 200 + 200 + 250 + 400);
 
         assert!(
-            prov.provision_custom(user.id, spec(Some(9000)), 1, ssh_key.id, None)
+            prov.provision_custom(user.id, spec(Some(9000)), 1, ssh_key.id, None, None)
                 .await
                 .is_err(),
             "transfer above the plan maximum is refused"
@@ -3199,7 +4002,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = prov
-            .provision(user.id, 1, 1, ssh_key.id, Some("TEST123".to_string()))
+            .provision(user.id, 1, 1, ssh_key.id, Some("TEST123".to_string()), None)
             .await?;
 
         assert_eq!(vm.ref_code, Some("TEST123".to_string()));
@@ -3219,7 +4022,7 @@ mod tests {
         .await?;
 
         let vm = prov
-            .provision(user.id, 1, 1, ssh_key.id, Some("SELF1".to_string()))
+            .provision(user.id, 1, 1, ssh_key.id, Some("SELF1".to_string()), None)
             .await?;
 
         assert_eq!(vm.ref_code, None);
@@ -3239,7 +4042,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let li = db
             .get_subscription_line_item(vm.subscription_line_item_id)
@@ -3282,7 +4085,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let li = db
             .get_subscription_line_item(vm.subscription_line_item_id)
@@ -3343,7 +4146,7 @@ mod tests {
         let provisioner = sub_handler.vm_provisioner();
         let (user, ssh_key) = add_user(&db).await?;
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let li = db
             .get_subscription_line_item(vm.subscription_line_item_id)
@@ -3394,7 +4197,7 @@ mod tests {
 
         // Provision a VM (subscription starts inactive, expires=None)
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
 
         let li = db
@@ -3462,7 +4265,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let li = db
             .get_subscription_line_item(vm.subscription_line_item_id)
@@ -3521,7 +4324,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let vm_id = vm.id;
 
@@ -3562,7 +4365,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let vm_id = vm.id;
 
@@ -3611,7 +4414,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let vm_id = vm.id;
         let li = db
@@ -3667,7 +4470,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let vm_id = vm.id;
         let li = db
@@ -3718,7 +4521,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let li = db
             .get_subscription_line_item(vm.subscription_line_item_id)
@@ -3782,7 +4585,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let li = db
             .get_subscription_line_item(vm.subscription_line_item_id)
@@ -3834,7 +4637,7 @@ mod tests {
         let (user, ssh_key) = add_user(&db).await?;
 
         let vm = provisioner
-            .provision(user.id, 1, 1, ssh_key.id, None)
+            .provision(user.id, 1, 1, ssh_key.id, None, None)
             .await?;
         let li = db
             .get_subscription_line_item(vm.subscription_line_item_id)
