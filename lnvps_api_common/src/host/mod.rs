@@ -28,6 +28,7 @@ mod proxmox;
 pub mod proxmox_config;
 
 pub mod dummy_host;
+pub mod sparse;
 
 /// A request to move a VM from the host this client talks to onto another host.
 ///
@@ -54,6 +55,7 @@ pub type DiskReader = std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>;
 pub struct DiskStream {
     pub size: u64,
     pub format: DiskFormat,
+    pub sector_size: Option<u64>,
     pub reader: DiskReader,
 }
 
@@ -175,9 +177,10 @@ impl tokio::io::AsyncRead for HashingReader {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportedDisk {
     pub bytes: u64,
+    pub data_bytes: u64,
     pub sha256: String,
 }
 
@@ -300,6 +303,21 @@ pub fn check_new_snapshot(
     Ok(())
 }
 
+pub async fn record_desired_running(
+    db: &Arc<dyn LNVpsDb>,
+    client: &dyn VmHostClient,
+    vm: &Vm,
+    desired: bool,
+) -> Result<()> {
+    db.set_vm_desired_running(vm.id, desired).await?;
+    let mut vm = vm.clone();
+    vm.desired_running = desired;
+    if let Err(e) = client.set_autostart(&vm, desired).await {
+        log::warn!("Failed to set autostart={} on VM {}: {}", desired, vm.id, e);
+    }
+    Ok(())
+}
+
 pub async fn clear_snapshots(client: &dyn VmHostClient, vm: &Vm) -> OpResult<usize> {
     let snapshots = client.list_snapshots(vm).await?;
     for snapshot in &snapshots {
@@ -331,9 +349,30 @@ pub fn extract_host_from_url(input: &str) -> String {
         .to_string()
 }
 
+#[derive(Debug)]
+pub enum UserDataUnsupported {
+    Host,
+    Image,
+}
+
+impl std::fmt::Display for UserDataUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Host => "This region's host cannot deliver user_data",
+            Self::Image => "This OS image does not support user_data. Select an image with multipart cloud-init support.",
+        })
+    }
+}
+
+impl std::error::Error for UserDataUnsupported {}
+
 /// Generic type for creating VM's
 #[async_trait]
 pub trait VmHostClient: Send + Sync {
+    async fn supports_user_data(&self) -> OpResult<bool> {
+        Ok(false)
+    }
+
     async fn get_info(&self) -> OpResult<VmHostInfo>;
 
     /// List all VMs present on the host, described in host-native terms.
@@ -381,6 +420,14 @@ pub trait VmHostClient: Send + Sync {
 
     async fn retire_vm(&self, vm: &Vm) -> OpResult<()> {
         self.stop_vm(vm).await
+    }
+
+    async fn set_autostart(&self, _vm: &Vm, _enabled: bool) -> OpResult<()> {
+        Ok(())
+    }
+
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        Ok(None)
     }
 
     async fn create_snapshot(&self, vm: &Vm, name: &str, description: Option<&str>)
@@ -441,6 +488,17 @@ pub trait VmHostClient: Send + Sync {
 
     /// Import a fresh disk from the OS template
     async fn import_template_disk(&self, cfg: &FullVmInfo) -> OpResult<()>;
+
+    /// Refresh the boot seed of a stopped VM, even if its primary disk is absent.
+    async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+        self.configure_vm(cfg).await
+    }
+
+    /// Delete the host's copy of an erased script. Does nothing for a VM that never
+    /// had one. Call this once neither the VM config nor a snapshot can reference it.
+    async fn remove_cleared_user_data(&self, _vm: &Vm) -> OpResult<()> {
+        Ok(())
+    }
 
     /// Resize the primary disk of a VM
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()>;
@@ -951,12 +1009,15 @@ mod tests {
                 disk_id: 1,
                 mac_address: "ff:ff:ff:ff:ff:fe".to_string(),
                 ssh_host_keys: None,
+                user_data: None,
+                user_data_cleared: false,
                 deleted: false,
                 ref_code: None,
                 disabled: false,
                 fw_policy_in: None,
                 fw_policy_out: None,
                 admin_notes: None,
+                desired_running: false,
             },
             host: VmHost {
                 id: 1,
@@ -1141,6 +1202,7 @@ mod marketplace_client_tests {
                 pki_dir: dir.path().join("pki"),
                 control_key: None,
             }),
+            autostart: Default::default(),
         }
     }
 

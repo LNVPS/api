@@ -21,6 +21,8 @@ pub struct ApiCustomVmOrder {
     pub image_id: u64,
     pub ssh_key_id: u64,
     pub ref_code: Option<String>,
+    #[serde(default)]
+    pub user_data: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -406,6 +408,8 @@ pub struct CreateVmRequest {
     pub image_id: u64,
     pub ssh_key_id: u64,
     pub ref_code: Option<String>,
+    #[serde(default)]
+    pub user_data: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1323,6 +1327,8 @@ pub struct ApiSubscription {
     /// `account.tax[].company_id` to gross-up its line-item prices with the
     /// correct VAT rate (applies to every line item — they share this company).
     pub company_id: u64,
+    pub interval_amount: u64,
+    pub interval_type: ApiIntervalType,
     pub line_items: Vec<ApiSubscriptionLineItem>,
 }
 
@@ -1348,6 +1354,8 @@ impl ApiSubscription {
             is_active: subscription.is_active,
             auto_renewal_enabled: subscription.auto_renewal_enabled,
             company_id: subscription.company_id,
+            interval_amount: subscription.interval_amount,
+            interval_type: subscription.interval_type.into(),
             line_items,
         })
     }
@@ -1800,6 +1808,67 @@ pub struct VmTrafficQuery {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn order_user_data_is_optional_and_preserved() {
+        let mut standard = serde_json::json!({"template_id": 1, "image_id": 1, "ssh_key_id": 1});
+        let mut custom = serde_json::json!({
+            "pricing_id": 1, "cpu": 2, "memory": 2147483648_u64, "disk": 21474836480_u64,
+            "disk_type": "ssd", "disk_interface": "pcie", "image_id": 1, "ssh_key_id": 1
+        });
+        assert!(
+            serde_json::from_value::<CreateVmRequest>(standard.clone())
+                .unwrap()
+                .user_data
+                .is_none()
+        );
+        assert!(
+            serde_json::from_value::<ApiCustomVmOrder>(custom.clone())
+                .unwrap()
+                .user_data
+                .is_none()
+        );
+        for value in [&mut standard, &mut custom] {
+            value["user_data"] = "#!/bin/sh\necho order".into();
+        }
+        assert_eq!(
+            serde_json::from_value::<CreateVmRequest>(standard)
+                .unwrap()
+                .user_data
+                .as_deref(),
+            Some("#!/bin/sh\necho order")
+        );
+        assert_eq!(
+            serde_json::from_value::<ApiCustomVmOrder>(custom)
+                .unwrap()
+                .user_data
+                .as_deref(),
+            Some("#!/bin/sh\necho order")
+        );
+    }
+
+    async fn subscription_json(amount: u64, interval: lnvps_db::IntervalType) -> serde_json::Value {
+        use lnvps_db::LNVpsDbBase;
+        let db = lnvps_api_common::MockDb::default();
+        let mut sub = db.get_subscription(1).await.unwrap();
+        sub.interval_amount = amount;
+        sub.interval_type = interval;
+        let api = ApiSubscription::from_subscription(&db, sub).await.unwrap();
+        serde_json::to_value(&api).unwrap()
+    }
+
+    #[tokio::test]
+    async fn yearly_subscription_exposes_its_interval() {
+        let json = subscription_json(1, lnvps_db::IntervalType::Year).await;
+        assert_eq!(json["interval_type"], "year");
+        assert_eq!(json["interval_amount"], 1);
+    }
+
+    #[tokio::test]
+    async fn three_month_subscription_exposes_its_interval() {
+        let json = subscription_json(3, lnvps_db::IntervalType::Month).await;
+        assert_eq!(json["interval_type"], "month");
+        assert_eq!(json["interval_amount"], 3);
+    }
 
     #[test]
     fn snapshot_request_description_is_optional() {
@@ -1932,6 +2001,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
         let vm = ApiVmPayment::from_subscription_payment(payment.clone(), 1).unwrap();
@@ -1971,6 +2041,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         }
     }
@@ -2105,6 +2176,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
 

@@ -50,7 +50,7 @@ use crate::host::{
     FullVmInfo, TimeSeries, TimeSeriesData, check_new_snapshot, get_host_client,
     validate_snapshot_name,
 };
-use crate::provisioner::{HostCapacityService, PricingEngine};
+use crate::provisioner::{CustomOffer, HostCapacityService, PricingEngine, check_user_data_image};
 
 /// Attach the live-chat support agent websocket.
 ///
@@ -263,6 +263,26 @@ async fn flag_suspicious_order(
     }
 }
 
+fn trader_details(user: &lnvps_db::User) -> TraderDetails {
+    TraderDetails {
+        name: user.billing_name.as_ref().map(|v| v.as_str().to_string()),
+        street: match (&user.billing_address_1, &user.billing_address_2) {
+            (Some(a1), Some(a2)) if !a2.trim().is_empty() => {
+                Some(format!("{} {}", a1.as_str(), a2.as_str()))
+            }
+            (Some(a1), _) => Some(a1.as_str().to_string()),
+            (None, Some(a2)) => Some(a2.as_str().to_string()),
+            _ => None,
+        },
+        postal_code: user
+            .billing_postcode
+            .as_ref()
+            .map(|v| v.as_str().to_string()),
+        city: user.billing_city.as_ref().map(|v| v.as_str().to_string()),
+        company_type: None,
+    }
+}
+
 /// Update user account
 async fn v1_patch_account(
     auth: Nip98Auth,
@@ -388,21 +408,7 @@ async fn v1_patch_account(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let trader = TraderDetails {
-            name: user.billing_name.as_ref().map(|v| v.as_str().to_string()),
-            street: match (&user.billing_address_1, &user.billing_address_2) {
-                (Some(a1), Some(a2)) if !a2.trim().is_empty() => Some(format!("{} {}", a1, a2)),
-                (Some(a1), _) => Some(a1.as_str().to_string()),
-                (None, Some(a2)) => Some(a2.as_str().to_string()),
-                _ => None,
-            },
-            postal_code: user
-                .billing_postcode
-                .as_ref()
-                .map(|v| v.as_str().to_string()),
-            city: user.billing_city.as_ref().map(|v| v.as_str().to_string()),
-            company_type: None,
-        };
+        let trader = trader_details(&user);
         let result = VatClient::new()
             .validate_vat_number_with_trader(tax_id, None, Some(&trader))
             .await
@@ -1277,6 +1283,16 @@ async fn v1_exchange_rate(
 }
 
 /// List available VM templates (Offers)
+fn sold_out_flag(result: anyhow::Result<bool>, kind: &str, id: u64) -> bool {
+    match result {
+        Ok(flag) => flag,
+        Err(e) => {
+            warn!("Failed to compute almost_sold_out for {kind} {id}: {e}");
+            false
+        }
+    }
+}
+
 async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiTemplatesResponse> {
     let hc = HostCapacityService::new(this.db.clone());
     let templates = hc.list_available_vm_templates().await?;
@@ -1304,14 +1320,25 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         })
         .collect();
 
-    let ret = templates
-        .iter()
-        .filter_map(|i| {
-            let cp = cost_plans.get(&i.cost_plan_id)?;
-            let hr = regions.get(&i.region_id)?;
-            ApiVmTemplate::from_standard_data(i, cp, hr).ok()
-        })
-        .collect();
+    let host_capacities = hc.host_capacities().await?;
+    let mut ret: Vec<ApiVmTemplate> = Vec::new();
+    for i in &templates {
+        let Some(cp) = cost_plans.get(&i.cost_plan_id) else {
+            continue;
+        };
+        let Some(hr) = regions.get(&i.region_id) else {
+            continue;
+        };
+        let Ok(mut t) = ApiVmTemplate::from_standard_data(i, cp, hr) else {
+            continue;
+        };
+        t.almost_sold_out = sold_out_flag(
+            hc.almost_sold_out(&host_capacities, i.region_id, i).await,
+            "template",
+            i.id,
+        );
+        ret.push(t);
+    }
     let custom_templates: Vec<VmCustomPricing> =
         join_all(regions.keys().map(|k| this.db.list_custom_pricing(*k)))
             .await
@@ -1337,17 +1364,24 @@ async fn v1_list_vm_templates(State(this): State<RouterState>) -> ApiResult<ApiT
         custom_template: if custom_templates.is_empty() {
             None
         } else {
-            let api_templates: Vec<ApiCustomTemplateParams> = custom_templates
-                .into_iter()
-                .filter_map(|t| {
-                    let region = regions.get(&t.region_id)?;
-                    Some(ApiCustomTemplateParams::from(
-                        &t,
-                        &custom_template_disks,
-                        region,
-                    ))
-                })
-                .collect();
+            let mut api_templates: Vec<ApiCustomTemplateParams> = Vec::new();
+            for t in &custom_templates {
+                let Some(region) = regions.get(&t.region_id) else {
+                    continue;
+                };
+                let mut p = ApiCustomTemplateParams::from(t, &custom_template_disks, region);
+                let offer = CustomOffer {
+                    pricing: t,
+                    disks: &custom_template_disks,
+                };
+                p.almost_sold_out = sold_out_flag(
+                    hc.almost_sold_out(&host_capacities, t.region_id, &offer)
+                        .await,
+                    "custom template",
+                    t.id,
+                );
+                api_templates.push(p);
+            }
 
             Some(hc.apply_host_capacity_limits(&api_templates).await?)
         },
@@ -1375,6 +1409,22 @@ async fn v1_custom_template_calc(
     ApiData::ok(ApiCustomVmPrice::from_price(&price, &this.rates).await?)
 }
 
+fn validate_user_data(user_data: Option<&str>) -> Result<(), ApiError> {
+    let Some(script) = user_data else {
+        return Ok(());
+    };
+    if script.len() > 16384 {
+        return Err(ApiError::new("user_data must be at most 16384 bytes"));
+    }
+    if !script.starts_with("#!") {
+        return Err(ApiError::new("user_data must start with #!"));
+    }
+    if script.contains('\0') {
+        return Err(ApiError::new("user_data must not contain NUL bytes"));
+    }
+    Ok(())
+}
+
 /// Create a new VM order
 ///
 /// After order is created please use /api/v1/vm/{id}/renew to pay for VM,
@@ -1390,6 +1440,7 @@ async fn v1_create_custom_vm_order(
     State(this): State<RouterState>,
     Json(req): Json<ApiCustomVmOrder>,
 ) -> ApiResult<ApiVmStatus> {
+    validate_user_data(req.user_data.as_deref())?;
     let pubkey = auth.pubkey();
     let uid = this.db.upsert_user(&pubkey).await?;
     enforce_account_limit(AccountAction::VmOrder, uid).await?;
@@ -1407,7 +1458,14 @@ async fn v1_create_custom_vm_order(
     let rsp = this
         .sub_handler
         .vm_provisioner()
-        .provision_custom(uid, template, req.image_id, req.ssh_key_id, req.ref_code)
+        .provision_custom(
+            uid,
+            template,
+            req.image_id,
+            req.ssh_key_id,
+            req.ref_code,
+            req.user_data,
+        )
         .await?;
     flag_suspicious_order(&this, &user, rsp.id, spec_cpu, spec_memory).await;
 
@@ -1540,6 +1598,7 @@ async fn v1_create_vm_order(
     State(this): State<RouterState>,
     Json(req): Json<CreateVmRequest>,
 ) -> ApiResult<ApiVmStatus> {
+    validate_user_data(req.user_data.as_deref())?;
     let pubkey = auth.pubkey();
     let uid = this.db.upsert_user(&pubkey).await?;
     enforce_account_limit(AccountAction::VmOrder, uid).await?;
@@ -1560,6 +1619,7 @@ async fn v1_create_vm_order(
             req.image_id,
             req.ssh_key_id,
             req.ref_code,
+            req.user_data,
         )
         .await?;
     flag_suspicious_order(&this, &user, rsp.id, template.cpu, template.memory).await;
@@ -1833,6 +1893,7 @@ async fn v1_start_vm(
     let host = this.db.get_host(vm.host_id).await?;
     let client = get_host_client(&this.db, &host, &this.settings.provisioner).await?;
     client.start_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, true).await?;
 
     // Log VM start
     this.history.log_vm_started(id, Some(uid), None).await.ok();
@@ -1853,6 +1914,7 @@ async fn v1_stop_vm(
     let host = this.db.get_host(vm.host_id).await?;
     let client = get_host_client(&this.db, &host, &this.settings.provisioner).await?;
     client.stop_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, false).await?;
 
     // Log VM stop
     this.history.log_vm_stopped(id, Some(uid), None).await.ok();
@@ -1937,6 +1999,7 @@ async fn v1_restart_vm(
     // Hard reset (restart) the VM — previously this only issued a stop, leaving
     // the VM powered off.
     client.reset_vm(&vm).await?;
+    lnvps_api_common::host::record_desired_running(&this.db, client.as_ref(), &vm, true).await?;
 
     // Log VM restart
     this.history
@@ -1996,20 +2059,22 @@ async fn v1_reinstall_vm(
     }
 
     let old_image_id = vm.image_id;
+    let new_image_id = req.image_id.unwrap_or(old_image_id);
+    let changing_image = new_image_id != old_image_id;
 
     // Optionally switch to a different OS image. Persist the change before
     // loading FullVmInfo so the reinstall pipeline provisions the new image.
-    if let Some(new_image_id) = req.image_id
-        && new_image_id != old_image_id
-    {
+    if changing_image || vm.user_data.is_some() {
         let image = this.db.get_os_image(new_image_id).await?;
-        if !image.enabled {
+        if changing_image && !image.enabled {
             return Err(ApiError::forbidden("OS image is not available"));
         }
+        check_user_data_image(&image, vm.user_data.as_ref().map(|script| script.as_str()))?;
+    }
+    if changing_image {
         vm.image_id = new_image_id;
         this.db.update_vm(&vm).await?;
     }
-    let new_image_id = vm.image_id;
 
     // Without a real job-feedback service (dev/tests without Redis) run the
     // reinstall pipeline inline so behaviour is unchanged. In production the
@@ -3304,6 +3369,78 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn both_order_handlers_reject_invalid_scripts_before_writing() {
+        use base64::Engine;
+        use nostr_sdk::prelude::{EventBuilder, Keys, Kind};
+        for custom in [false, true] {
+            let db = Arc::new(lnvps_api_common::MockDb::default());
+            let state = mock_router_state(db.clone()).await;
+            let users = db.users.lock().await.len();
+            let vms = db.vms.lock().await.len();
+            let subscriptions = db.subscriptions.lock().await.len();
+            let event = EventBuilder::new(Kind::HttpAuth, "")
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&event).unwrap());
+            let auth = Nip98Auth::from_base64(&encoded).unwrap();
+            let error = if custom {
+                let req = serde_json::from_value(serde_json::json!({
+                    "pricing_id": 1, "cpu": 2, "memory": 2147483648_u64, "disk": 21474836480_u64,
+                    "disk_type": "ssd", "disk_interface": "pcie", "image_id": 1, "ssh_key_id": 1,
+                    "user_data": ""
+                }))
+                .unwrap();
+                v1_create_custom_vm_order(auth, ClientIp(None), State(state), Json(req))
+                    .await
+                    .err()
+                    .unwrap()
+            } else {
+                v1_create_vm_order(
+                    auth,
+                    ClientIp(None),
+                    State(state),
+                    Json(CreateVmRequest {
+                        template_id: 1,
+                        image_id: 1,
+                        ssh_key_id: 1,
+                        ref_code: None,
+                        user_data: Some(String::new()),
+                    }),
+                )
+                .await
+                .err()
+                .unwrap()
+            };
+            assert_eq!(error.code, axum::http::StatusCode::BAD_REQUEST);
+            assert!(error.error.contains("#!"));
+            assert_eq!(db.users.lock().await.len(), users);
+            assert_eq!(db.vms.lock().await.len(), vms);
+            assert_eq!(db.subscriptions.lock().await.len(), subscriptions);
+        }
+    }
+
+    #[test]
+    fn user_data_validation_checks_script_bytes() {
+        assert!(validate_user_data(None).is_ok());
+        assert!(validate_user_data(Some("#!/bin/sh\necho ok")).is_ok());
+        let limit = format!("#!{}", "x".repeat(16382));
+        assert!(validate_user_data(Some(&limit)).is_ok());
+        for (script, message) in [
+            (String::new(), "start with #!"),
+            ("#cloud-config\n{}".into(), "start with #!"),
+            ("Content-Type: multipart/mixed".into(), "start with #!"),
+            ("#!/bin/sh\n\0".into(), "NUL"),
+            (format!("#!{}", "é".repeat(8192)), "16384 bytes"),
+            (format!("{limit}x"), "16384 bytes"),
+        ] {
+            let err = validate_user_data(Some(&script)).unwrap_err();
+            assert_eq!(err.code, axum::http::StatusCode::BAD_REQUEST);
+            assert!(err.error.contains(message));
+        }
+    }
+
     use lnvps_db::LNVpsDbBase;
 
     async fn mock_router_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
@@ -3365,7 +3502,7 @@ mod tests {
         let vm = state
             .sub_handler
             .vm_provisioner()
-            .provision(uid, 1, 1, key, None)
+            .provision(uid, 1, 1, key, None, None)
             .await
             .unwrap();
         assert!(
@@ -3449,7 +3586,7 @@ mod tests {
         state
             .sub_handler
             .vm_provisioner()
-            .provision(uid, 1, 1, key, None)
+            .provision(uid, 1, 1, key, None, None)
             .await
             .map_err(ApiError::from)
     }
@@ -3914,6 +4051,51 @@ mod tests {
         assert_eq!(err.code, axum::http::StatusCode::PAYMENT_REQUIRED);
     }
 
+    #[tokio::test]
+    async fn reinstall_with_user_data_refuses_an_incompatible_effective_image() {
+        let seed = 37;
+        let (db, state, uid, key) = smtp_state_with_user(seed, "", false).await;
+        let vm = state
+            .sub_handler
+            .vm_provisioner()
+            .provision(uid, 1, 1, key, None, None)
+            .await
+            .unwrap();
+        db.vms.lock().await.get_mut(&vm.id).unwrap().user_data =
+            Some("#!/bin/sh\necho boot".into());
+        let mut image = db.get_os_image(vm.image_id).await.unwrap();
+        image.distribution = lnvps_db::OsDistribution::FreeBSD;
+        {
+            let mut images = db.os_images.lock().await;
+            images.insert(image.id, image.clone());
+            image.id = 42;
+            images.insert(image.id, image);
+        }
+
+        for request in [
+            None,
+            Some(Json(ReinstallRequest::default())),
+            Some(Json(ReinstallRequest {
+                image_id: Some(vm.image_id),
+            })),
+            Some(Json(ReinstallRequest { image_id: Some(42) })),
+        ] {
+            let err = v1_reinstall_vm(
+                nostr_auth(seed),
+                ClientInfo::default(),
+                State(state.clone()),
+                Path(vm.id),
+                request,
+            )
+            .await
+            .err()
+            .expect("reinstall should refuse the incompatible image");
+            assert_eq!(err.code, axum::http::StatusCode::BAD_REQUEST);
+            assert!(err.error.contains("OS image"));
+            assert_eq!(db.get_vm(vm.id).await.unwrap().image_id, vm.image_id);
+        }
+    }
+
     #[test]
     fn invoice_vat_display_domestic_shows_rate_line() {
         let (label, rc, oos, note) =
@@ -3971,6 +4153,25 @@ mod tests {
         // Mixed payment: summary rate/country are null but tax was charged.
         let (label, _rc, _oos, _note) = invoice_vat_display(None, 500, None, None, true);
         assert_eq!(label.as_deref(), Some("VAT"));
+    }
+
+    #[test]
+    fn trader_details_reads_decrypted_billing_fields() {
+        let user = lnvps_db::User {
+            billing_name: Some("Alice Example".into()),
+            billing_address_1: Some("1 Main St".into()),
+            billing_address_2: Some("Suite 2".into()),
+            billing_city: Some("Dublin".into()),
+            billing_postcode: Some("D01".into()),
+            ..Default::default()
+        };
+        let trader = trader_details(&user);
+        assert_eq!(trader.name.as_deref(), Some("Alice Example"));
+        assert_eq!(trader.street.as_deref(), Some("1 Main St Suite 2"));
+        assert_eq!(trader.city.as_deref(), Some("Dublin"));
+        assert_eq!(trader.postal_code.as_deref(), Some("D01"));
+        let all = format!("{trader:?}");
+        assert!(!all.contains("[ENCRYPTED]"), "placeholder leaked: {all}");
     }
 
     #[test]
@@ -4082,12 +4283,15 @@ mod tests {
                     disk_id: 1,
                     mac_address: "ff:ff:ff:ff:ff:ff".to_string(),
                     ssh_host_keys: None,
+                    user_data: None,
+                    user_data_cleared: false,
                     deleted: false,
                     ref_code: None,
                     disabled: false,
                     fw_policy_in: None,
                     fw_policy_out: None,
                     admin_notes: None,
+                    desired_running: false,
                 },
             );
         }
@@ -4179,6 +4383,7 @@ mod tests {
                 image_id: 1,
                 ssh_key_id: key,
                 ref_code: None,
+                user_data: None,
             }),
         )
         .await
@@ -4247,6 +4452,7 @@ mod tests {
                 image_id: 1,
                 ssh_key_id: key,
                 ref_code: None,
+                user_data: None,
             }),
         )
         .await

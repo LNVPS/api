@@ -26,6 +26,15 @@ read-only: false
 # Global cap on how far in advance a subscription may be renewed/prepaid.
 # Overridden per company (max_prepay_days); 0 there inherits this. Default: 365.
 max-prepay-days: 365
+
+# Window (seconds) in which the worker drops a repeated reminder with the same
+# title for the same user. Only the repeatable reminder kinds are guarded:
+# Expired, Expires in, Expiring Soon and Deletion in. Payment receipts, renewal
+# confirmations, security and verification mail are never dropped. Default: 3600.
+notification-window-secs: 3600
+
+# Most guarded reminders queued for one user inside that window. Default: 30.
+notification-max-per-user: 30
 ```
 
 Optional `gateway` section (legacy way to use the payment gateway, see
@@ -109,6 +118,43 @@ provisioner:
     # force (default: 60). Without the forced stop, a guest that ignores ACPI
     # would leave `stop_vm` reporting success while it keeps running.
     shutdown-timeout-secs: 60
+```
+
+#### Restoring VMs after a host restart
+
+The API remembers which VMs should be running (`vm.desired_running`) and the
+hypervisor's own autostart flag follows it: libvirt `autostart`, Proxmox
+`onboot=1` with `startup=up=15` (Proxmox waits 15 seconds between boot-time
+starts). On top of that the 30 second VM sweep starts a VM only when its host
+booted after the VM was last seen running or last started by the API. A guest
+that powers itself off on a host that stayed up is never restarted by the API.
+A host whose boot time cannot be read is left alone.
+
+Every number is a setting under `provisioner.autostart`. Defaults and where
+they come from:
+
+```yaml
+provisioner:
+  autostart:
+    # Sweeps (30 s each) to wait before retrying a start for the same VM.
+    # Default 10 sweeps = 300 s, which is the 5 minute cap `wait_for_task` gives
+    # a Proxmox start task, so a retry never overlaps a start still in flight.
+    retry-sweeps: 10
+    # Failed starts in a row before the long wait below applies. CHOSEN VALUE,
+    # change freely (default: 2).
+    backoff-after-failures: 2
+    # Sweeps to wait after that many failures. Default 120 sweeps = 1 hour, the
+    # same cadence as the host key scan retry and the transfer quota check.
+    backoff-sweeps: 120
+    # Reconcile starts per host per sweep. CHOSEN VALUE (default: 1), so boot
+    # time starts are at least one sweep (30 s) apart. Proxmox spaces its own
+    # boot starts 15 s apart.
+    starts-per-sweep: 1
+    # Hypervisor autostart flag corrections per host per sweep. CHOSEN VALUE
+    # (default: 1).
+    syncs-per-sweep: 1
+    # Sweeps between re-checks of one VM's autostart flag (default 120 = 1 hour).
+    sync-sweeps: 120
 ```
 
 ### Session tokens (required for OAuth / passkey login)

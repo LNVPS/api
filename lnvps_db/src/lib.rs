@@ -679,8 +679,12 @@ pub trait LNVpsDbBase: Send + Sync {
     /// any caller holding a VM loaded before the capture wipe them.
     async fn set_vm_ssh_host_keys(&self, vm_id: u64, keys: Option<&str>) -> DbResult<()>;
 
+    async fn set_vm_desired_running(&self, vm_id: u64, desired: bool) -> DbResult<()>;
+
     /// Get a VM by its subscription line item ID
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm>;
+
+    async fn get_vm_by_line_item_including_deleted(&self, line_item_id: u64) -> DbResult<Vm>;
 
     /// The (non-deleted) VMs attached to any of the given line items, in one
     /// query. Rows carry `subscription_line_item_id` for grouping.
@@ -1252,6 +1256,7 @@ pub trait LNVpsDbBase: Send + Sync {
         now: DateTime<Utc>,
     ) -> DbResult<Vec<SubscriptionPayment>>;
     async fn update_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()>;
+    async fn delete_collecting_subscription_payment(&self, id: &Vec<u8>) -> DbResult<()>;
     async fn gateway_payment_stats(
         &self,
         company_id: u64,

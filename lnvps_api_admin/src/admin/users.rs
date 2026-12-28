@@ -1,6 +1,7 @@
 use crate::admin::RouterState;
 use crate::admin::auth::AdminAuth;
-use crate::admin::model::{AdminUserInfo, AdminUserRole, AdminUserUpdateRequest};
+use crate::admin::model::{AdminUserInfo, AdminUserRole, AdminUserUpdateRequest, Permission};
+use crate::admin::roles::{check_role_assignment, check_role_revocation};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -11,6 +12,7 @@ use lnvps_api_common::{
 };
 use lnvps_db::{AdminAction, AdminResource, UserFilters, email_hash};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub fn router() -> Router<RouterState> {
     Router::new()
@@ -155,6 +157,7 @@ async fn admin_find_user_by_email(
 /// Update user account information
 async fn admin_update_user(
     auth: AdminAuth,
+    client: lnvps_api_common::ClientInfo,
     State(this): State<RouterState>,
     Path(id): Path<u64>,
     Json(req): Json<AdminUserUpdateRequest>,
@@ -163,6 +166,15 @@ async fn admin_update_user(
     auth.require_permission(AdminResource::Users, AdminAction::Update)?;
 
     let mut user = this.db.get_user(id).await?;
+
+    let role_change = match &req.admin_role {
+        Some(admin_role) => {
+            auth.require_permission(AdminResource::Roles, AdminAction::Update)?;
+            auth.require_step_up()?;
+            Some(plan_role_change(&auth, &this, id, admin_role.role_name()).await?)
+        }
+        None => None,
+    };
 
     // Update user fields if provided
     if let Some(email) = &req.email {
@@ -241,34 +253,98 @@ async fn admin_update_user(
         log::warn!("Sanctions screening of user {} failed: {}", user.id, e);
     }
 
-    // Handle admin role changes if requested
-    if let Some(admin_role) = &req.admin_role {
-        match admin_role {
-            AdminUserRole::SuperAdmin | AdminUserRole::Admin | AdminUserRole::ReadOnly => {
-                let role_name = admin_role.role_name();
-
-                // Get the role by name
-                if let Ok(role) = this.db.get_role_by_name(role_name).await {
-                    // First revoke any existing roles for this user
-                    let current_roles = this.db.get_user_roles(user.id).await.unwrap_or_default();
-                    for role_id in current_roles {
-                        let _ = this.db.revoke_user_role(user.id, role_id).await;
-                    }
-                    // Assign the new role
-                    this.db
-                        .assign_user_role(user.id, role.id, auth.user_id)
-                        .await?;
-                } else {
-                    return ApiData::err("Invalid admin role specified");
-                }
-            }
+    if let Some(plan) = role_change {
+        lnvps_api_common::record_audit(
+            this.db.as_ref(),
+            lnvps_api_common::with_client(
+                lnvps_db::NewAuditEntry::new("admin", Some(auth.user_id), "admin.role.assign")
+                    .auth("nip98", None)
+                    .target("user", user.id)
+                    .change(
+                        Some(format!("roles [{}]", plan.old_roles.join(", "))),
+                        Some(format!("role {} ({})", plan.role.name, plan.role.id)),
+                    ),
+                &client,
+            ),
+        )
+        .await?;
+        for role_id in plan.revoke {
+            this.db.revoke_user_role(user.id, role_id).await?;
+        }
+        if plan.assign {
+            this.db
+                .assign_user_role(user.id, plan.role.id, auth.user_id)
+                .await?;
         }
     }
 
-    // TODO: Log admin action for audit trail
-    // audit_log.log_user_update(auth.user_id, id, old_values, new_values).await?;
-
     ApiData::ok(())
+}
+
+struct RoleChangePlan {
+    role: lnvps_db::AdminRole,
+    old_roles: Vec<String>,
+    revoke: Vec<u64>,
+    assign: bool,
+}
+
+async fn plan_role_change(
+    auth: &AdminAuth,
+    this: &RouterState,
+    target_user_id: u64,
+    role_name: &str,
+) -> Result<RoleChangePlan, ApiError> {
+    let role = this
+        .db
+        .get_role_by_name(role_name)
+        .await
+        .map_err(|_| ApiError::bad_request("Invalid admin role specified"))?;
+    let role_permissions: HashSet<Permission> = this
+        .db
+        .get_role_permissions(role.id)
+        .await?
+        .into_iter()
+        .filter_map(|(resource, action)| {
+            Some(Permission {
+                resource: AdminResource::try_from(resource).ok()?,
+                action: AdminAction::try_from(action).ok()?,
+            })
+        })
+        .collect();
+    let caller_is_super_admin = auth.is_super_admin(&this.db).await?;
+    check_role_assignment(
+        auth.user_id,
+        target_user_id,
+        caller_is_super_admin,
+        &role.name,
+        &auth.permissions,
+        &role_permissions,
+    )?;
+
+    let current = this.db.get_user_roles(target_user_id).await?;
+    let mut old_roles = Vec::new();
+    let mut revoke = Vec::new();
+    for role_id in &current {
+        let held = this.db.get_role(*role_id).await?;
+        old_roles.push(held.name.clone());
+        if held.id == role.id {
+            continue;
+        }
+        check_role_revocation(
+            auth.user_id,
+            target_user_id,
+            caller_is_super_admin,
+            &held.name,
+            this.db.count_role_users(held.id).await?,
+        )?;
+        revoke.push(held.id);
+    }
+    Ok(RoleChangePlan {
+        assign: !current.contains(&role.id),
+        role,
+        old_roles,
+        revoke,
+    })
 }
 
 /// What a user would be charged by one seller company, and why.
@@ -554,6 +630,133 @@ mod tax_tests {
             )
             .await
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod role_change_tests {
+    use super::*;
+    use crate::admin::test_support::{admin, fixture};
+    use lnvps_api_common::{
+        MOCK_ADMIN_ROLE, MOCK_READ_ONLY_ROLE, MOCK_SUPER_ADMIN_ROLE, MOCK_SUPER_ADMIN_USER,
+    };
+    use lnvps_db::LNVpsDbBase;
+
+    const MANAGER: u64 = 77;
+
+    fn request(role: &str) -> Json<AdminUserUpdateRequest> {
+        Json(serde_json::from_value(serde_json::json!({ "admin_role": role })).unwrap())
+    }
+
+    fn manager() -> AdminAuth {
+        admin(
+            MANAGER,
+            &[
+                (AdminResource::Users, AdminAction::Update),
+                (AdminResource::Roles, AdminAction::Update),
+            ],
+        )
+    }
+
+    fn super_admin() -> AdminAuth {
+        admin(
+            MOCK_SUPER_ADMIN_USER,
+            &[
+                (AdminResource::Users, AdminAction::Update),
+                (AdminResource::Roles, AdminAction::Update),
+            ],
+        )
+    }
+
+    async fn patch(
+        f: &crate::admin::test_support::Fixture,
+        caller: AdminAuth,
+        target: u64,
+        role: &str,
+    ) -> ApiResult<()> {
+        admin_update_user(
+            caller,
+            lnvps_api_common::ClientInfo::default(),
+            State(f.state.clone()),
+            Path(target),
+            request(role),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_non_super_admin_cannot_grant_super_admin_to_anyone() {
+        let f = fixture().await;
+        let res = patch(&f, manager(), f.owner_id, "super_admin").await;
+        assert!(res.is_err());
+        assert!(f.mock.role_assignments.lock().await.is_empty());
+        assert!(f.audit_actions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nobody_can_assign_a_role_to_themselves() {
+        let f = fixture().await;
+        f.mock.upsert_user(&[9u8; 32]).await.unwrap();
+        assert!(patch(&f, manager(), MANAGER, "read_only").await.is_err());
+        assert!(
+            patch(&f, super_admin(), MOCK_SUPER_ADMIN_USER, "admin")
+                .await
+                .is_err()
+        );
+        assert!(f.mock.role_assignments.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn users_update_alone_cannot_change_roles() {
+        let f = fixture().await;
+        let caller = admin(MANAGER, &[(AdminResource::Users, AdminAction::Update)]);
+        assert!(patch(&f, caller, f.owner_id, "read_only").await.is_err());
+        assert!(f.mock.role_assignments.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_super_admin_can_assign_admin_and_it_is_audited() {
+        let f = fixture().await;
+        patch(&f, super_admin(), f.owner_id, "admin").await.unwrap();
+        assert_eq!(
+            *f.mock.role_assignments.lock().await,
+            vec![(f.owner_id, MOCK_ADMIN_ROLE)]
+        );
+        assert_eq!(f.audit_actions().await, vec!["admin.role.assign"]);
+        let log = f.mock.audit_log.lock().await;
+        assert_eq!(log[0].actor_id, Some(MOCK_SUPER_ADMIN_USER));
+        assert_eq!(log[0].target_id, Some(f.owner_id.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_audit_write_leaves_existing_roles_intact() {
+        let f = fixture().await;
+        f.mock
+            .role_assignments
+            .lock()
+            .await
+            .push((f.owner_id, MOCK_READ_ONLY_ROLE));
+        f.break_audit_log();
+        assert!(patch(&f, super_admin(), f.owner_id, "admin").await.is_err());
+        assert_eq!(
+            *f.mock.role_assignments.lock().await,
+            vec![(f.owner_id, MOCK_READ_ONLY_ROLE)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_super_admin_cannot_strip_a_super_admin() {
+        let f = fixture().await;
+        f.mock
+            .role_assignments
+            .lock()
+            .await
+            .push((f.owner_id, MOCK_SUPER_ADMIN_ROLE));
+        assert!(patch(&f, manager(), f.owner_id, "read_only").await.is_err());
+        assert_eq!(
+            *f.mock.role_assignments.lock().await,
+            vec![(f.owner_id, MOCK_SUPER_ADMIN_ROLE)]
         );
     }
 }

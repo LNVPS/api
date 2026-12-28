@@ -750,7 +750,7 @@ fails the render loudly.
   <https://github.com/HolgerHatGarKeineNode/haven-docker>). Workdir `/app`.
 - **Repo:** <https://github.com/barrydeen/haven> — configured entirely by env
   vars; listens on `RELAY_PORT` (default `3355`), `RELAY_BIND_ADDRESS` must be
-  `0.0.0.0`. Databases (badger) live under `/app/db`, Blossom media under
+  `0.0.0.0`. Databases (LMDB, 768 MiB map each, five of them) live under `/app/db`, Blossom media under
   `/app/blossom`. It **fatally requires** the two relay-list files
   `relays_import.json` and `relays_blastr.json` at startup (provided via
   `files:`); the whitelist/blacklist files are optional and disabled by setting
@@ -767,7 +767,7 @@ fails the render loudly.
   level are fields. The lists are JSON written into the files HAVEN reads, and
   a list that does not parse is `log.Fatalf` at startup, so each has a pattern.
   The 32 rate limiter variables and the import timeouts go through `extra_env`.
-  `DB_ENGINE` and `BACKUP_PROVIDER` stay fixed: changing the engine orphans the
+  `DB_ENGINE` and `LMDB_MAPSIZE` and `BACKUP_PROVIDER` stay fixed: changing the engine orphans the
   existing data, and backups are the platform's.
 
 **Document:** [`catalog/haven.yaml`](../catalog/haven.yaml) —
@@ -953,3 +953,36 @@ typed fields with a strict `pattern`; any logic is fixed and baked into the imag
 `catalog_never_takes_customer_code` in `lnvps_compose` enforces the parts that can
 be checked on the document (no `content_from`, no script paths, no config in a
 backup or init command, every `file` field is a checked override or a plain env value).
+
+---
+
+## deadhop relay — private ContextVM relay
+
+- **Image:** `ghcr.io/deadhop/relay` (official, multi-arch, published with each
+  release; the release notes end with the pinned `image:` line) —
+  <https://github.com/deadhop/relay/pkgs/container/relay>.
+- **Repo:** <https://github.com/deadhop/relay> — a small Nostr relay for
+  [deadhop](https://deadhop.run) services, which open no port at home: a
+  service, its gateway and its dashboard meet on relays over ContextVM (MCP
+  over Nostr). Only whitelisted keys may publish (NIP-42 AUTH); it carries
+  ContextVM requests and gift-wrapped replies (kinds 25910 and 21059) and keeps
+  them in memory only briefly (NIP-11 `retention`: 30 seconds).
+  One static binary on a `scratch` base, `USER 10001:10001`, configured
+  entirely by `DEADHOP_RELAY_*` env vars; listens on `7447`. No volume and
+  nothing to back up.
+- **Notes:** the operator page (`DEADHOP_RELAY_STATS_LISTEN`, `7448`) has no
+  sign-in, so it is turned off rather than left unexposed.
+  `DEADHOP_RELAY_PUBLIC_URLS` is `wss://${HOSTNAME}`, the URL NIP-42 AUTH
+  checks. `DEADHOP_RELAY_TRUSTED_PROXIES` takes single addresses, not
+  networks, so it is left unset: every client then shares the ingress's
+  address, and a connection over the per-address limit stays only if it
+  authenticates as a whitelisted key, which deadhop clients do.
+
+- **Config:** the whitelist is required: the relay refuses to start without
+  one, and on any entry that is not a key, so the pattern checks the shape
+  (`label=npub1…`, `npub1…` or 64-hex, comma-separated). Name and description
+  are optional; empty means the relay's own.
+
+**Document:** [`catalog/deadhop-relay.yaml`](../catalog/deadhop-relay.yaml) —
+`scripts/app-catalog-test.sh catalog/deadhop-relay.yaml` starts it locally;
+`catalog/tests/deadhop-relay/check.sh` checks NIP-11 for whitelist mode.

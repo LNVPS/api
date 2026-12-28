@@ -1528,6 +1528,7 @@ mod tests {
                 tax_evidence: None,
                 tax_breakdown: None,
                 refunded_payment_id: None,
+                status: Default::default(),
                 renewal_source: None,
             });
     }
@@ -1624,6 +1625,7 @@ mod tests {
             created: Utc::now() + chrono::Duration::seconds(1),
             payment_type: lnvps_db::SubscriptionPaymentType::Refund,
             refunded_payment_id: Some(payments[0].id.clone()),
+            status: Default::default(),
             ..payments[0].clone()
         };
         payments.push(refund);

@@ -33,6 +33,7 @@ use tokio::time::sleep;
 /// Comment prefix used to tag user-defined firewall rules (#36) on Proxmox so
 /// they can be identified and re-synced without disturbing system rules.
 const USER_FW_MARKER: &str = "lnvps-fw";
+const PROXMOX_STARTUP_SPACING: &str = "up=15";
 const ISO_DIR: &str = "/var/lib/vz/template/iso";
 
 pub type SshExecFn = Arc<dyn Fn(&str) -> Result<(i32, String)> + Send + Sync>;
@@ -47,8 +48,20 @@ fn migration_staging_path(vm_id: u64, format: DiskFormat) -> String {
     format!("{ISO_DIR}/lnvps-migrate-vm{vm_id}.{}", format.extension())
 }
 
-fn receive_disk_command(staging: &str) -> String {
-    format!("set -o pipefail; tee '{staging}' | sha256sum | cut -d' ' -f1; stat -c %s '{staging}'")
+fn receive_disk_command(staging: &str, logical_size: u64) -> String {
+    format!(
+        "set -o pipefail; : > '{staging}' && truncate -s {logical_size} '{staging}' || exit 1; \
+         data=0; done_size=''; \
+         while IFS=' ' read -r kind a b; do \
+           case \"$kind\" in \
+             D) dd of='{staging}' oflag=seek_bytes seek=\"$a\" conv=notrunc iflag=fullblock,count_bytes count=\"$b\" bs=1M status=none || exit 1; data=$((data+b));; \
+             E) [ \"$a\" = {logical_size} ] && [ \"$b\" = \"$data\" ] || {{ echo \"bad trailer $a $b (received $data)\" >&2; exit 1; }}; done_size=$a; break;; \
+             *) echo \"bad record $kind\" >&2; exit 1;; \
+           esac; \
+         done; \
+         [ -n \"$done_size\" ] || {{ echo 'stream ended without a trailer' >&2; exit 1; }}; \
+         sha256sum < '{staging}' | cut -d' ' -f1; stat -c %s '{staging}'"
+    )
 }
 
 fn parse_received_disk(out: &str) -> Result<ImportedDisk> {
@@ -62,7 +75,11 @@ fn parse_received_disk(out: &str) -> Result<ImportedDisk> {
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("no size in receiver output: {out}"))?;
-    Ok(ImportedDisk { bytes, sha256 })
+    Ok(ImportedDisk {
+        bytes,
+        data_bytes: 0,
+        sha256,
+    })
 }
 
 fn staged_import_command(req: &FullVmInfo, staging: &str) -> String {
@@ -91,6 +108,25 @@ fn staged_import_command(req: &FullVmInfo, staging: &str) -> String {
         ProxmoxVmId::from(req.vm.id),
         args.join(",")
     )
+}
+
+fn is_sys_modify_denied(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    s.contains("403") && s.contains("Sys.Modify")
+}
+
+fn startup_denial_is_new(node: &str, vm_id: u64) -> bool {
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, u64), i64>>> =
+        std::sync::LazyLock::new(Default::default);
+    let now = Utc::now().timestamp();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match seen.get(&(node.to_string(), vm_id)) {
+        Some(at) if now - at < 86_400 => false,
+        _ => {
+            seen.insert((node.to_string(), vm_id), now);
+            true
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -245,12 +281,30 @@ impl ProxmoxClient {
     /// Create a new VM
     ///
     /// https://pve.proxmox.com/pve-docs/api-viewer/?ref=public_apis#/nodes/{node}/qemu
-    pub async fn create_vm(&self, req: CreateVm) -> OpResult<TaskId> {
+    pub async fn create_vm(&self, mut req: CreateVm) -> OpResult<TaskId> {
+        match self.post_create_vm(&req).await {
+            Err(e) if req.config.startup.is_some() && is_sys_modify_denied(e.inner()) => {
+                if startup_denial_is_new(&req.node, req.vm_id.0) {
+                    warn!(
+                        "Proxmox API user lacks Sys.Modify on / for host {}: creating VM {} without startup (boot spacing), onboot only: {}",
+                        req.node,
+                        req.vm_id,
+                        e.inner()
+                    );
+                }
+                req.config.startup = None;
+                self.post_create_vm(&req).await
+            }
+            other => other,
+        }
+    }
+
+    async fn post_create_vm(&self, req: &CreateVm) -> OpResult<TaskId> {
         let api = &self.api;
         let node_clone = req.node.clone();
 
         let rsp: ResponseBase<Option<String>> = api
-            .post(&format!("/api2/json/nodes/{}/qemu", req.node), &req)
+            .post(&format!("/api2/json/nodes/{}/qemu", req.node), req)
             .await?;
 
         if let Some(id) = rsp.data {
@@ -356,14 +410,32 @@ impl ProxmoxClient {
     /// Configure a VM
     ///
     /// https://pve.proxmox.com/pve-docs/api-viewer/?ref=public_apis#/nodes/{node}/qemu/{vmid}/config
-    pub async fn configure_vm(&self, req: ConfigureVm) -> OpResult<TaskId> {
+    pub async fn configure_vm(&self, mut req: ConfigureVm) -> OpResult<TaskId> {
+        match self.post_vm_config(&req).await {
+            Err(e) if req.config.startup.is_some() && is_sys_modify_denied(e.inner()) => {
+                if startup_denial_is_new(&req.node, req.vm_id.0) {
+                    warn!(
+                        "Proxmox API user lacks Sys.Modify on / for host {}: not writing startup (boot spacing) for VM {}, sending onboot only: {}",
+                        req.node,
+                        req.vm_id,
+                        e.inner()
+                    );
+                }
+                req.config.startup = None;
+                self.post_vm_config(&req).await
+            }
+            other => other,
+        }
+    }
+
+    async fn post_vm_config(&self, req: &ConfigureVm) -> OpResult<TaskId> {
         let api = &self.api;
         let node_clone = req.node.clone();
 
         let rsp: ResponseBase<Option<String>> = api
             .post(
                 &format!("/api2/json/nodes/{}/qemu/{}/config", req.node, req.vm_id),
-                &req,
+                req,
             )
             .await?;
 
@@ -532,6 +604,7 @@ impl ProxmoxClient {
         self.write_snippet(
             "lnvps-vendor.yaml",
             &build_vendor_snippet(GUEST_DNS_SERVERS),
+            0o644,
         )
         .await
     }
@@ -573,7 +646,12 @@ impl ProxmoxClient {
 
     /// Resolve the on-disk path of a snippet volume, writing it only when the
     /// content differs. Returns the volume reference to put in `cicustom`.
-    async fn write_snippet(&self, filename: &str, content: &str) -> OpResult<Option<String>> {
+    async fn write_snippet(
+        &self,
+        filename: &str,
+        content: &str,
+        mode: i32,
+    ) -> OpResult<Option<String>> {
         let ssh_config = match &self.ssh {
             Some(s) => s,
             None => return Ok(None),
@@ -632,11 +710,21 @@ impl ProxmoxClient {
             ssh.scp_upload(
                 content.as_bytes(),
                 std::path::Path::new(&snippet_path),
-                0o644,
+                mode,
             )
             .await
             .map_err(OpError::Transient)?;
             info!("Wrote cloud-init snippet to {}", snippet_path);
+        } else if mode == 0o600 {
+            let (exit_code, _) = ssh
+                .execute(&format!("chmod 600 '{snippet_path}'"))
+                .await
+                .map_err(OpError::Transient)?;
+            if exit_code != 0 {
+                return Err(OpError::Transient(anyhow::anyhow!(
+                    "Cannot restrict user snippet permissions: {snippet_path}"
+                )));
+            }
         }
 
         // Recorded only once the host is known to hold this exact content, so a
@@ -662,7 +750,7 @@ impl ProxmoxClient {
             None => return Ok(None),
         };
         match self
-            .write_snippet(&Self::network_snippet_filename(cfg.vm.id), &content)
+            .write_snippet(&Self::network_snippet_filename(cfg.vm.id), &content, 0o644)
             .await?
         {
             Some(vol_ref) => Ok(Some(vol_ref)),
@@ -675,6 +763,29 @@ impl ProxmoxClient {
         }
     }
 
+    async fn ensure_user_snippet(&self, cfg: &FullVmInfo) -> OpResult<Option<String>> {
+        if cfg.vm.user_data.is_none() {
+            return Ok(None);
+        }
+        let content = crate::host::cloud_init::user_data_with_package_upgrade(cfg, true)
+            .map_err(OpError::Fatal)?;
+        match self
+            .write_snippet(&format!("lnvps-user-{}.yaml", cfg.vm.id), &content, 0o600)
+            .await?
+        {
+            Some(volume) => Ok(Some(volume)),
+            None => op_fatal!(
+                "VM {} needs a cloud-init user snippet but none could be written; snippet storage and SSH access are required",
+                cfg.vm.id
+            ),
+        }
+    }
+
+    async fn remove_user_snippet(&self, vm_id: u64) -> OpResult<()> {
+        self.remove_snippet(&format!("lnvps-user-{vm_id}.yaml"))
+            .await
+    }
+
     /// Remove a VM's network snippet, if one was ever written.
     ///
     /// A VM cannot start when a `cicustom` volume it references is missing, so
@@ -683,39 +794,51 @@ impl ProxmoxClient {
         // Drop any memo first: the file is about to stop existing, so a cached
         // "already reconciled" entry would let a later write_snippet hand back a
         // vol_ref for a snippet that is no longer on the host.
-        self.forget_snippet(&Self::network_snippet_filename(vm_id))
-            .await;
-
-        let ssh_config = match &self.ssh {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let storage_name = match self.snippet_storage().await? {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let host = self.api.base().host().unwrap().to_string();
-        let mut ssh = SshClient::new();
-        ssh.connect((host, 22), &ssh_config.user, &ssh_config.key)
+        self.remove_snippet(&Self::network_snippet_filename(vm_id))
             .await
-            .map_err(OpError::Transient)?;
+    }
 
-        let vol_ref = format!(
-            "{storage_name}:snippets/{}",
-            Self::network_snippet_filename(vm_id)
-        );
-        let (exit_code, path_output) = ssh
-            .execute(&format!("pvesm path '{vol_ref}'"))
-            .await
-            .map_err(OpError::Transient)?;
-        if exit_code != 0 {
+    /// Shell command that deletes a snippet volume. It fails when Proxmox can't
+    /// resolve the volume, and succeeds when the file is already gone.
+    fn remove_snippet_command(vol_ref: &str) -> String {
+        format!("path=$(pvesm path '{vol_ref}') && rm -f -- \"$path\"")
+    }
+
+    /// Delete a snippet from every snippet storage, as the configured storage may
+    /// have changed since the file was written. A failure doesn't stop the others,
+    /// and the first one is returned. An offline storage is an error, as its file
+    /// would look absent and come back with the storage.
+    async fn remove_snippet(&self, filename: &str) -> OpResult<()> {
+        self.forget_snippet(filename).await;
+
+        if self.ssh.is_none() {
             return Ok(());
         }
-        let snippet_path = path_output.trim();
-        ssh.execute(&format!("rm -f '{snippet_path}'"))
-            .await
-            .map_err(OpError::Transient)?;
-        Ok(())
+        let (storages, offline): (Vec<_>, Vec<_>) = self
+            .list_storage(&self.node)
+            .await?
+            .into_iter()
+            .filter(|s| s.contents().contains(&StorageContent::Snippets) && s.enabled != Some(0))
+            .partition(|s| s.active != Some(0));
+        let mut result = Ok(());
+        for storage in storages {
+            let vol_ref = format!("{}:snippets/{filename}", storage.storage);
+            let reason = match self.ssh_run(Self::remove_snippet_command(&vol_ref)).await {
+                Ok((0, _)) => continue,
+                Ok((_, output)) => output.trim().to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            result = result.and(Err(OpError::Transient(anyhow::anyhow!(
+                "Failed to remove snippet {vol_ref}: {reason}"
+            ))));
+        }
+        if let Some(s) = offline.first() {
+            result = result.and(Err(OpError::Transient(anyhow::anyhow!(
+                "Can't remove snippet {filename}: storage {} is offline",
+                s.storage
+            ))));
+        }
+        result
     }
 
     pub async fn import_disk_image(&self, req: ImportDiskImageRequest) -> OpResult<()> {
@@ -1504,7 +1627,12 @@ impl ProxmoxClient {
         value: &FullVmInfo,
         vendor_snippet: Option<&str>,
         network_snippet: Option<&str>,
+        user_snippet: Option<&str>,
     ) -> Result<VmConfig> {
+        anyhow::ensure!(
+            value.vm.user_data.is_none() || user_snippet.is_some(),
+            "VM script requires a user snippet"
+        );
         // `ipconfig[n]` holds at most one address per family; repeating a key
         // produces something the guest cannot act on. Any address beyond the
         // first of each family is carried by the network snippet instead.
@@ -1567,6 +1695,11 @@ impl ProxmoxClient {
         };
 
         let cicustom = CiCustom {
+            user: if value.vm.user_data.is_some() {
+                user_snippet.map(str::parse).transpose()?
+            } else {
+                None
+            },
             vendor: vendor_snippet.and_then(|v| v.parse().ok()),
             network: network_snippet.and_then(|n| n.parse().ok()),
             ..Default::default()
@@ -1581,7 +1714,8 @@ impl ProxmoxClient {
             machine: Some(self.config.machine.clone()),
             net: Some(net),
             os_type: Some(self.config.os_type.clone()),
-            on_boot: Some(true),
+            on_boot: Some(value.vm.desired_running),
+            startup: Some(PROXMOX_STARTUP_SPACING.to_string()),
             bios: Some(VmBios::OVMF),
             boot: Some("order=scsi0".to_string()),
             cores: Some(vm_resources.cpu as i32),
@@ -1632,7 +1766,6 @@ impl ProxmoxClient {
         cmp!(balloon);
         cmp!(cpu);
         cmp!(cpu_limit);
-        cmp!(on_boot);
         cmp!(machine);
         cmp!(os_type);
         cmp!(bios);
@@ -1908,6 +2041,10 @@ struct CreateVmContext<'a> {
 
 #[async_trait]
 impl VmHostClient for ProxmoxClient {
+    async fn supports_user_data(&self) -> OpResult<bool> {
+        Ok(self.ssh.is_some() && self.snippet_storage().await?.is_some())
+    }
+
     async fn get_info(&self) -> OpResult<VmHostInfo> {
         use anyhow::Context;
         let nodes = self.list_nodes().await?;
@@ -2314,8 +2451,14 @@ impl VmHostClient for ProxmoxClient {
         }
         let vendor_snippet = self.ensure_vendor_snippet().await?;
         let network_snippet = self.ensure_network_snippet(req).await?;
+        let user_snippet = self.ensure_user_snippet(req).await?;
         let config = self
-            .make_config(req, vendor_snippet.as_deref(), network_snippet.as_deref())
+            .make_config(
+                req,
+                vendor_snippet.as_deref(),
+                network_snippet.as_deref(),
+                user_snippet.as_deref(),
+            )
             .map_err(OpError::Fatal)?;
         let task = self
             .create_vm(CreateVm {
@@ -2341,14 +2484,35 @@ impl VmHostClient for ProxmoxClient {
             );
         }
         let result = async {
+            let (code, block_out) = self
+                .ssh_run(format!("stat -f -c %S '{ISO_DIR}'"))
+                .await
+                .map_err(OpError::Transient)?;
+            let destination_fs_block: u64 = block_out.trim().parse().unwrap_or(0);
+            let block = crate::host::sparse::larger_of_destination_fs_block_and_source_sector(
+                destination_fs_block,
+                disk.sector_size,
+            );
+            if code != 0 {
+                op_fatal!("reading the block size of {ISO_DIR} failed (exit {code}): {block_out}");
+            }
+            let logical_size = disk.size;
+            let (reader, probe) = crate::host::sparse::encode_sparse(disk.reader, block);
+            let wire = DiskStream {
+                size: disk.size,
+                format: disk.format,
+                sector_size: disk.sector_size,
+                reader,
+            };
             let (code, out) = self
-                .ssh_stream(&receive_disk_command(&staging), disk)
+                .ssh_stream(&receive_disk_command(&staging, logical_size), wire)
                 .await
                 .map_err(OpError::Transient)?;
             if code != 0 {
                 op_fatal!("receiving the disk failed (exit {code}): {out}");
             }
-            let imported = parse_received_disk(&out).map_err(OpError::Fatal)?;
+            let mut imported = parse_received_disk(&out).map_err(OpError::Fatal)?;
+            imported.data_bytes = probe.data_bytes();
             self.import_staged_disk(req, &staging).await?;
             self.resize_main_disk(req).await?;
             Ok(imported)
@@ -2363,6 +2527,39 @@ impl VmHostClient for ProxmoxClient {
             warn!("Failed to remove half-imported VM {vm_id}: {e}");
         }
         result
+    }
+
+    async fn boot_time(&self) -> OpResult<Option<i64>> {
+        let nodes = self.list_nodes().await?;
+        Ok(nodes
+            .iter()
+            .find(|n| n.name == self.node)
+            .and_then(|n| n.uptime)
+            .map(|up| chrono::Utc::now().timestamp() - up as i64))
+    }
+
+    async fn set_autostart(&self, vm: &Vm, enabled: bool) -> OpResult<()> {
+        let want_startup = enabled.then(|| PROXMOX_STARTUP_SPACING.to_string());
+        let current = self.get_vm_config(&self.node, vm.id.into()).await?;
+        let on_boot_matches = current.config.on_boot.unwrap_or(false) == enabled;
+        let startup_matches = !enabled || current.config.startup == want_startup;
+        if on_boot_matches && startup_matches {
+            return Ok(());
+        }
+        let task = self
+            .configure_vm(ConfigureVm {
+                node: self.node.clone(),
+                vm_id: vm.id.into(),
+                config: VmConfig {
+                    on_boot: Some(enabled),
+                    startup: want_startup,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await?;
+        self.wait_for_task(&task).await?;
+        Ok(())
     }
 
     async fn retire_vm(&self, vm: &Vm) -> OpResult<()> {
@@ -2425,8 +2622,13 @@ impl VmHostClient for ProxmoxClient {
     async fn create_vm(&self, req: &FullVmInfo) -> OpResult<()> {
         let vendor_snippet = self.ensure_vendor_snippet().await?;
         let network_snippet = self.ensure_network_snippet(req).await?;
-        let config =
-            self.make_config(req, vendor_snippet.as_deref(), network_snippet.as_deref())?;
+        let user_snippet = self.ensure_user_snippet(req).await?;
+        let config = self.make_config(
+            req,
+            vendor_snippet.as_deref(),
+            network_snippet.as_deref(),
+            user_snippet.as_deref(),
+        )?;
         let vm_id: ProxmoxVmId = req.vm.id.into();
 
         let ctx = CreateVmContext {
@@ -2537,6 +2739,9 @@ impl VmHostClient for ProxmoxClient {
         if let Err(e) = self.remove_network_snippet(vm.id).await {
             warn!("Failed to remove network snippet for VM {}: {}", vm.id, e);
         }
+        if let Err(e) = self.remove_user_snippet(vm.id).await {
+            warn!("Failed to remove user snippet for VM {}: {}", vm.id, e);
+        }
         Ok(())
     }
 
@@ -2553,6 +2758,59 @@ impl VmHostClient for ProxmoxClient {
 
     async fn import_template_disk(&self, req: &FullVmInfo) -> OpResult<()> {
         self.import_template_disk(req).await
+    }
+
+    async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+        let vm_id = cfg.vm.id.into();
+        let current = self.get_vm_config(&self.node, vm_id).await?;
+        let mut custom = current.config.cicustom.clone().unwrap_or_default();
+        custom.user = self
+            .ensure_user_snippet(cfg)
+            .await?
+            .map(|volume| volume.parse())
+            .transpose()
+            .map_err(anyhow::Error::from)?;
+        let custom = (!custom.is_empty()).then_some(custom);
+        let ssh_keys = SshKeys::maybe_one(&cfg.ssh_key.key_data)
+            .ok_or_else(|| anyhow::anyhow!("VM {} has an empty SSH key", cfg.vm.id))?;
+        let task = self
+            .configure_vm(ConfigureVm {
+                node: self.node.clone(),
+                vm_id,
+                current: None,
+                snapshot: None,
+                digest: Some(current.digest),
+                delete: custom.is_none().then(|| "cicustom".to_string()),
+                config: VmConfig {
+                    cicustom: custom,
+                    ssh_keys: Some(ssh_keys),
+                    ..Default::default()
+                },
+            })
+            .await?;
+        self.wait_for_task(&task).await?;
+
+        let _: ResponseBase<()> = self
+            .api
+            .put(
+                &format!("/api2/json/nodes/{}/qemu/{vm_id}/cloudinit", self.node),
+                serde_json::json!({}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn remove_cleared_user_data(&self, vm: &Vm) -> OpResult<()> {
+        if !vm.user_data_cleared {
+            return Ok(());
+        }
+        if self.ssh.is_none() {
+            op_fatal!(
+                "Can't remove the erased script of VM {} without SSH access",
+                vm.id
+            );
+        }
+        self.remove_user_snippet(vm.id).await
     }
 
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
@@ -2596,8 +2854,13 @@ impl VmHostClient for ProxmoxClient {
         // Rewrites the file when the assignments changed, so the volume ref can
         // compare equal while the config behind it is new.
         let network_snippet = self.ensure_network_snippet(cfg).await?;
-        let mut config =
-            self.make_config(cfg, vendor_snippet.as_deref(), network_snippet.as_deref())?;
+        let user_snippet = self.ensure_user_snippet(cfg).await?;
+        let mut config = self.make_config(
+            cfg,
+            vendor_snippet.as_deref(),
+            network_snippet.as_deref(),
+            user_snippet.as_deref(),
+        )?;
 
         // Work out which keys must be *removed* from the host config before the
         // resend-suppression below rewrites `config` — Proxmox leaves a key at
@@ -2648,8 +2911,13 @@ impl VmHostClient for ProxmoxClient {
 
         let vendor_snippet = self.ensure_vendor_snippet().await?;
         let network_snippet = self.ensure_network_snippet(cfg).await?;
-        let expected =
-            self.make_config(cfg, vendor_snippet.as_deref(), network_snippet.as_deref())?;
+        let user_snippet = self.ensure_user_snippet(cfg).await?;
+        let expected = self.make_config(
+            cfg,
+            vendor_snippet.as_deref(),
+            network_snippet.as_deref(),
+            user_snippet.as_deref(),
+        )?;
 
         let mut drift = Self::config_drift(&current.config, &expected);
 
@@ -2682,7 +2950,13 @@ impl VmHostClient for ProxmoxClient {
         // Check and fix cloud-init IP config if it doesn't match expected
         let current_config = self.get_vm_config(&self.node, vm_id).await?;
         let network_snippet = self.ensure_network_snippet(cfg).await?;
-        let expected_config = self.make_config(cfg, None, network_snippet.as_deref())?;
+        let user_snippet = self.ensure_user_snippet(cfg).await?;
+        let expected_config = self.make_config(
+            cfg,
+            None,
+            network_snippet.as_deref(),
+            user_snippet.as_deref(),
+        )?;
         if current_config.config.ip_config != expected_config.ip_config {
             info!(
                 "IP config mismatch for VM {}: current={:?}, expected={:?}",
@@ -3443,6 +3717,10 @@ pub struct NodeStorage {
     pub total: Option<u64>,
     /// Used storage space in bytes
     pub used: Option<u64>,
+    /// 0 when the storage is disabled in the config
+    pub enabled: Option<u8>,
+    /// 0 when the storage isn't accessible, such as an unmounted disk
+    pub active: Option<u8>,
 }
 
 impl NodeStorage {
@@ -3616,6 +3894,8 @@ pub struct VmConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, deserialize_with = "crate::deserialize_int_to_bool")]
     pub on_boot: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3889,6 +4169,314 @@ mod tests {
     use lnvps_db::IpRange;
     use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn user_data_client() -> ProxmoxClient {
+        ProxmoxClient::new(
+            "http://localhost:8006".parse().unwrap(),
+            "pve",
+            "",
+            None,
+            QemuConfig {
+                machine: "q35".into(),
+                os_type: "l26".into(),
+                bridge: "vmbr0".into(),
+                cpu: "kvm64".into(),
+                kvm: true,
+                arch: "x86_64".into(),
+                balloon_min_pct: None,
+                firewall_config: None,
+            },
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn refresh_cloud_init_detaches_old_user_snippet_and_regenerates_seed() -> Result<()> {
+        for (old_custom, retained_vendor) in [
+            ("user=local:snippets/lnvps-user-1.yaml", None),
+            (
+                "user=local:snippets/lnvps-user-1.yaml,vendor=local:snippets/vendor.yaml",
+                Some("vendor=local:snippets/vendor.yaml"),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r".*/qemu/101/config$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": {"digest": "current", "cicustom": old_custom}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r".*/qemu/101/config$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": "UPID:node:0:0:task"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            mock_finished_task(&server).await;
+            Mock::given(method("PUT"))
+                .and(path_regex(r".*/qemu/101/cloudinit$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut client = user_data_client();
+            client.api = JsonApi::token(&server.uri(), "", true)?;
+            let mut cfg = mock_full_vm();
+            cfg.ssh_key.key_data = "ssh-ed25519 AAAAtest new-owner".into();
+
+            client.refresh_cloud_init(&cfg).await?;
+
+            let requests = server.received_requests().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&requests[1].body)?;
+            assert_eq!(body["digest"], "current");
+            assert_eq!(body["sshkeys"], "ssh-ed25519%20AAAAtest%20new-owner");
+            assert_eq!(body["cicustom"].as_str(), retained_vendor);
+            assert_eq!(
+                body["delete"].as_str(),
+                retained_vendor.is_none().then_some("cicustom")
+            );
+            assert!(requests[2].url.path().ends_with("/status"));
+            assert!(requests[3].url.path().ends_with("/cloudinit"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_of_an_erased_script_needs_ssh() -> Result<()> {
+        let client = user_data_client();
+        let mut vm = mock_full_vm().vm;
+        client.remove_cleared_user_data(&vm).await?;
+
+        vm.user_data_cleared = true;
+        assert!(matches!(
+            client.remove_cleared_user_data(&vm).await,
+            Err(OpError::Fatal(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_offline_storage_blocks_only_the_cleanup_of_an_erased_script() -> Result<()> {
+        // (script erased, storage enabled, storage lookups, cleanup succeeds)
+        for (cleared, enabled, lookups, succeeds) in
+            [(true, 1, 1, false), (true, 0, 1, true), (false, 1, 0, true)]
+        {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r".*/nodes/pve/storage$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{
+                        "storage": "extra", "content": "snippets", "type": "dir",
+                        "enabled": enabled, "active": 0
+                    }]
+                })))
+                .expect(lookups)
+                .mount(&server)
+                .await;
+            let mut client = user_data_client();
+            client.api = JsonApi::token(&server.uri(), "", true)?;
+            client.ssh = Some(SshConfig {
+                key: "unused-test-key".into(),
+                user: "root".into(),
+            });
+            let mut vm = mock_full_vm().vm;
+            vm.user_data_cleared = cleared;
+            let result = client.remove_cleared_user_data(&vm).await;
+            assert_eq!(result.is_ok(), succeeds);
+            assert!(succeeds || matches!(result, Err(OpError::Transient(_))));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failing_storage_does_not_stop_the_snippet_cleanup() -> Result<()> {
+        let server = MockServer::start().await;
+        let storages = [("offline", 0), ("broken", 1), ("stuck", 1), ("good", 1)];
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/nodes/pve/storage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": storages.map(|(name, active)| serde_json::json!({
+                    "storage": name, "content": "snippets", "type": "dir",
+                    "enabled": 1, "active": active
+                }))
+            })))
+            .mount(&server)
+            .await;
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut client = user_data_client().with_ssh_exec(Arc::new({
+            let commands = commands.clone();
+            move |command: &str| {
+                let mut commands = commands.lock().unwrap();
+                commands.push(command.to_string());
+                match commands.len() {
+                    1 => Ok((1, "no such storage\n".to_string())),
+                    2 => Err(anyhow::anyhow!("timed out")),
+                    _ => Ok((0, String::new())),
+                }
+            }
+        }));
+        client.api = JsonApi::token(&server.uri(), "", true)?;
+        client.ssh = Some(SshConfig {
+            key: "unused-test-key".into(),
+            user: "root".into(),
+        });
+        let mut vm = mock_full_vm().vm;
+        vm.user_data_cleared = true;
+
+        let Err(OpError::Transient(error)) = client.remove_cleared_user_data(&vm).await else {
+            panic!("the failure must be reported as transient");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Failed to remove snippet broken:snippets/lnvps-user-1.yaml: no such storage"
+        );
+        assert_eq!(
+            *commands.lock().unwrap(),
+            ["broken", "stuck", "good"].map(|s| ProxmoxClient::remove_snippet_command(&format!(
+                "{s}:snippets/lnvps-user-1.yaml"
+            )))
+        );
+        Ok(())
+    }
+
+    /// Runs the real command against a stand-in `pvesm`.
+    #[cfg(unix)]
+    #[test]
+    fn remove_snippet_command_deletes_the_file_and_reports_failures() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let pvesm = dir.path().join("pvesm");
+        std::fs::write(
+            &pvesm,
+            "#!/bin/sh\n[ \"$1 $2\" = 'path local:snippets/a.yaml' ] || exit 2\necho \"$SNIPPETS/a.yaml\"\n",
+        )?;
+        std::fs::set_permissions(&pvesm, std::fs::Permissions::from_mode(0o755))?;
+        let snippets = dir.path().join("snippet files");
+        std::fs::create_dir(&snippets)?;
+        let file = snippets.join("a.yaml");
+        std::fs::write(&file, "script")?;
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH")?);
+        let run = |vol_ref: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(ProxmoxClient::remove_snippet_command(vol_ref))
+                .env("PATH", &path)
+                .env("SNIPPETS", &snippets)
+                .status()
+        };
+
+        assert!(!run("missing:snippets/a.yaml")?.success());
+        assert!(file.exists());
+        assert!(run("local:snippets/a.yaml")?.success());
+        assert!(!file.exists());
+        assert!(run("local:snippets/a.yaml")?.success());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn user_snippet_is_required_only_for_a_script() -> Result<()> {
+        let mut client = user_data_client();
+        let mut cfg = mock_full_vm();
+        cfg.image.release_date = chrono::DateTime::UNIX_EPOCH;
+        cfg.ssh_key.key_data = "ssh-ed25519 AAAAtest user@host".into();
+        assert_eq!(client.ensure_user_snippet(&cfg).await?, None);
+        assert!(!client.supports_user_data().await?);
+        let original = client.make_config(&cfg, None, None, None)?;
+        assert!(original.cicustom.is_none());
+        let baseline: VmConfig = serde_json::from_str(
+            r#"{
+  "onboot": false,
+  "startup": "up=15",
+  "bios": "ovmf",
+  "boot": "order=scsi0",
+  "cores": 2,
+  "cpu": "kvm64",
+  "ipconfig0": "ip=192.168.1.2/16,gw=192.168.1.1,ip6=auto",
+  "machine": "q35",
+  "memory": "2048",
+  "name": "VM1",
+  "net0": "virtio=FF:FF:FF:FF:FF:FE,bridge=vmbr0,firewall=1,tag=100",
+  "ostype": "l26",
+  "scsi1": "ssd:cloudinit",
+  "scsihw": "virtio-scsi-single",
+  "sshkeys": "ssh-ed25519%20AAAAtest%20user%40host",
+  "efidisk0": "ssd:0,efitype=4m",
+  "kvm": true,
+  "serial0": "socket"
+}"#,
+        )?;
+        assert_eq!(original, baseline);
+        assert!(ProxmoxClient::config_drift(&baseline, &original).is_empty());
+        cfg.vm.user_data = Some("#!/bin/sh\necho snippet".into());
+        assert!(matches!(
+            client.ensure_user_snippet(&cfg).await,
+            Err(OpError::Fatal(_))
+        ));
+        assert!(client.make_config(&cfg, None, None, None).is_err());
+        client.ssh = Some(SshConfig {
+            key: "unused-test-key".into(),
+            user: "root".into(),
+        });
+        client.snippet_storage.set(Some("local".into())).unwrap();
+        assert!(client.supports_user_data().await?);
+        let content = crate::host::cloud_init::user_data_with_package_upgrade(&cfg, true)?;
+        let filename = format!("lnvps-user-{}.yaml", cfg.vm.id);
+        client.mark_snippet_written(&filename, &content).await;
+        let volume = client.ensure_user_snippet(&cfg).await?.unwrap();
+        assert_eq!(volume, "local:snippets/lnvps-user-1.yaml");
+        let config = client.make_config(&cfg, None, None, Some(&volume))?;
+        assert_eq!(
+            config
+                .cicustom
+                .as_ref()
+                .unwrap()
+                .user
+                .as_ref()
+                .unwrap()
+                .to_string(),
+            volume
+        );
+        assert!(config.cicustom.as_ref().unwrap().meta.is_none());
+        assert_eq!(config.ssh_keys, original.ssh_keys);
+        assert_eq!(config.ip_config, original.ip_config);
+        assert!(ProxmoxClient::config_drift(&original, &config).contains(&"cicustom".to_string()));
+        client.ssh = None;
+        client.remove_user_snippet(cfg.vm.id).await?;
+        assert!(!client.snippet_is_current(&filename, &content).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn user_data_capability_requires_storage_and_propagates_lookup_errors() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/storage$"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut client = user_data_client();
+        client.api = JsonApi::token(&server.uri(), "", true)?;
+        client.ssh = Some(SshConfig {
+            key: "unused-test-key".into(),
+            user: "root".into(),
+        });
+        assert!(client.supports_user_data().await.is_err());
+        client.snippet_storage.set(None).unwrap();
+        assert!(!client.supports_user_data().await?);
+        let mut cfg = mock_full_vm();
+        cfg.vm.user_data = Some("#!/bin/sh".into());
+        assert!(matches!(
+            client.ensure_user_snippet(&cfg).await,
+            Err(OpError::Fatal(_))
+        ));
+        Ok(())
+    }
 
     /// Regression test: a host whose `ip` points at a different node than its
     /// `name` must be rejected, not worked around.
@@ -4329,31 +4917,222 @@ mod tests {
     /// The snippet storage lookup must survive exactly one round-trip per
     /// client, no matter how many VMs the sweep walks — `write_snippet` used to
     /// re-issue it on every call.
-    #[test]
-    fn migrated_disk_receiver_writes_and_hashes_exactly_what_it_was_sent() -> Result<()> {
-        use sha2::Digest;
+    async fn run_receiver(
+        staging: &str,
+        logical_size: u64,
+        wire: Vec<u8>,
+    ) -> Result<(std::process::ExitStatus, String)> {
         use std::io::Write;
-        let dir = tempfile::TempDir::new()?;
-        let staging = dir.path().join("vm7.raw").display().to_string();
-        let bytes: Vec<u8> = (0..2_500_000u32).map(|i| (i % 241) as u8).collect();
-
         let mut child = std::process::Command::new("bash")
             .arg("-c")
-            .arg(receive_disk_command(&staging))
+            .arg(receive_disk_command(staging, logical_size))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .spawn()?;
         let mut stdin = child.stdin.take().unwrap();
-        let payload = bytes.clone();
-        let writer = std::thread::spawn(move || stdin.write_all(&payload));
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&wire);
+        });
         let out = child.wait_with_output()?;
-        writer.join().unwrap()?;
-        assert!(out.status.success());
+        writer.join().unwrap();
+        Ok((out.status, String::from_utf8_lossy(&out.stdout).to_string()))
+    }
 
-        let got = parse_received_disk(&String::from_utf8_lossy(&out.stdout))?;
-        assert_eq!(got.bytes, bytes.len() as u64);
-        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(&bytes)));
-        assert_eq!(std::fs::read(&staging)?, bytes);
+    async fn encode_image(image: &[u8], block: u64) -> (Vec<u8>, u64) {
+        use tokio::io::AsyncReadExt;
+        let (mut reader, probe) = crate::host::sparse::encode_sparse(
+            Box::pin(std::io::Cursor::new(image.to_vec())),
+            block,
+        );
+        let mut wire = Vec::new();
+        reader.read_to_end(&mut wire).await.unwrap();
+        (wire, probe.data_bytes())
+    }
+
+    fn allocated_bytes(path: &str) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    async fn receive_image(image: &[u8]) -> Result<(ImportedDisk, u64)> {
+        use sha2::Digest;
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, data) = encode_image(image, 4096).await;
+        let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(image)));
+        assert_eq!(got.bytes, image.len() as u64);
+        assert_eq!(std::fs::read(&staging)?, image);
+        Ok((got, data))
+    }
+
+    fn layout_image(parts: &[(bool, usize)]) -> Vec<u8> {
+        let mut image = Vec::new();
+        for (i, (data, len)) in parts.iter().enumerate() {
+            let fill = (i as u8 % 250) + 1;
+            image.extend((0..*len).map(|j| {
+                if *data {
+                    fill.wrapping_add((j % 7) as u8)
+                } else {
+                    0
+                }
+            }));
+        }
+        image
+    }
+
+    #[tokio::test]
+    async fn reference_layouts_land_with_the_source_hash_and_real_holes() -> Result<()> {
+        const MB: usize = 1024 * 1024;
+        let layouts: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "mixed",
+                layout_image(&[
+                    (false, 8 * MB),
+                    (true, 64 * 1024),
+                    (false, 16 * MB),
+                    (true, 100_000),
+                    (false, 8 * MB),
+                ]),
+            ),
+            ("all data", layout_image(&[(true, 4 * MB + 123)])),
+            ("all zero", layout_image(&[(false, 8 * MB + 77)])),
+        ];
+        for (name, image) in layouts {
+            let source_sha = std::process::Command::new("sha256sum")
+                .stdin({
+                    let f = tempfile::NamedTempFile::new()?;
+                    std::fs::write(f.path(), &image)?;
+                    std::fs::File::open(f.keep()?.1)?
+                })
+                .output()?;
+            let source_sha = String::from_utf8(source_sha.stdout)?
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+
+            let dir = tempfile::TempDir::new()?;
+            let staging = dir.path().join("vm7.raw").display().to_string();
+            let (wire, _) = encode_image(&image, 4096).await;
+            let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+            assert!(status.success(), "{name}");
+            let got = parse_received_disk(&out)?;
+            assert_eq!(got.sha256, source_sha, "{name}");
+            let file_sha = std::process::Command::new("sha256sum")
+                .arg(&staging)
+                .output()?;
+            assert!(String::from_utf8(file_sha.stdout)?.starts_with(&source_sha));
+            let allocated = allocated_bytes(&staging);
+            eprintln!("{name}: logical {} allocated {allocated}", image.len());
+            if name == "all data" {
+                assert!(allocated.abs_diff(image.len() as u64) <= 4096, "{name}");
+            } else {
+                assert!(allocated < image.len() as u64, "{name}");
+            }
+            if name == "mixed" {
+                assert!(allocated < image.len() as u64 / 10, "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_all_zero_disk_sends_no_data_and_lands_as_a_hole() -> Result<()> {
+        use sha2::Digest;
+        let image = vec![0u8; 64 * 1024 * 1024];
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, data) = encode_image(&image, 4096).await;
+        assert_eq!(data, 0);
+        let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_eq!(got.bytes, image.len() as u64);
+        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(&image)));
+        assert!(allocated_bytes(&staging) < image.len() as u64 / 100);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn data_at_the_start_middle_and_end_sends_only_those_ranges() -> Result<()> {
+        use sha2::Digest;
+        let mut image = vec![0u8; 32 * 1024 * 1024];
+        let len = image.len();
+        for (i, b) in image[..8192].iter_mut().enumerate() {
+            *b = (i % 251) as u8 + 1;
+        }
+        for b in image[len / 2..len / 2 + 5000].iter_mut() {
+            *b = 7;
+        }
+        for b in image[len - 4096..].iter_mut() {
+            *b = 9;
+        }
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, data) = encode_image(&image, 4096).await;
+        assert_eq!(data, 8192 + 8192 + 4096);
+        assert!(wire.len() < 64 * 1024);
+        let (status, out) = run_receiver(&staging, len as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_eq!(got.sha256, hex::encode(sha2::Sha256::digest(&image)));
+        assert_eq!(std::fs::read(&staging)?, image);
+        assert!(allocated_bytes(&staging) < len as u64 / 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_partial_last_block_of_zeros_still_lands_at_the_full_size() -> Result<()> {
+        let mut image = vec![0u8; 3 * 4096 + 1000];
+        image[10] = 1;
+        let (got, data) = receive_image(&image).await?;
+        assert_eq!(got.bytes, image.len() as u64);
+        assert_eq!(data, 4096);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_partial_last_block_with_data_is_written() -> Result<()> {
+        let mut image = vec![0u8; 3 * 4096 + 1000];
+        image[3 * 4096 + 999] = 5;
+        let (_, data) = receive_image(&image).await?;
+        assert_eq!(data, 1000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_corrupted_data_record_changes_the_received_hash() -> Result<()> {
+        use sha2::Digest;
+        let mut image = vec![0u8; 1024 * 1024];
+        image[5000..9000].fill(3);
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (mut wire, _) = encode_image(&image, 4096).await;
+        let at = wire.iter().position(|b| *b == 3).unwrap();
+        wire[at] ^= 0xff;
+        let (status, out) = run_receiver(&staging, image.len() as u64, wire).await?;
+        assert!(status.success());
+        let got = parse_received_disk(&out)?;
+        assert_ne!(got.sha256, hex::encode(sha2::Sha256::digest(&image)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_its_trailer_or_with_a_wrong_trailer_fails() -> Result<()> {
+        let mut image = vec![0u8; 100_000];
+        image[0] = 1;
+        let dir = tempfile::TempDir::new()?;
+        let staging = dir.path().join("vm7.raw").display().to_string();
+        let (wire, _) = encode_image(&image, 4096).await;
+        let cut = wire.len() - 4;
+        let (status, _) = run_receiver(&staging, image.len() as u64, wire[..cut].to_vec()).await?;
+        assert!(!status.success());
+        let (status, _) = run_receiver(&staging, image.len() as u64 + 1, wire).await?;
+        assert!(!status.success());
         Ok(())
     }
 
@@ -4364,6 +5143,7 @@ mod tests {
             parse_received_disk(&format!("{sha}\n123\n")).unwrap(),
             ImportedDisk {
                 bytes: 123,
+                data_bytes: 0,
                 sha256: sha.clone()
             }
         );
@@ -4461,6 +5241,8 @@ mod tests {
                 log.lock().unwrap().push(cmd.to_string());
                 if cmd.starts_with("df ") {
                     Ok((0, "999999999999\n".to_string()))
+                } else if cmd.starts_with("stat -f") {
+                    Ok((0, "4096\n".to_string()))
                 } else {
                     Ok((0, String::new()))
                 }
@@ -4471,13 +5253,16 @@ mod tests {
                 Box::pin(async move {
                     use sha2::Digest;
                     use tokio::io::AsyncReadExt;
-                    assert!(cmd.contains("tee '/var/lib/vz/template/iso/lnvps-migrate-vm7.raw'"));
+                    assert!(cmd.contains(
+                        "truncate -s 123457 '/var/lib/vz/template/iso/lnvps-migrate-vm7.raw'"
+                    ));
+                    let logical_size = disk.size;
                     let mut got = Vec::new();
                     disk.reader.read_to_end(&mut got).await?;
                     let out = format!(
                         "{}\n{}\n",
                         hex::encode(sha2::Sha256::digest(&got)),
-                        got.len()
+                        logical_size
                     );
                     *sink.lock().unwrap() = got;
                     Ok((0, out))
@@ -4495,13 +5280,21 @@ mod tests {
                 DiskStream {
                     size: bytes.len() as u64,
                     format: DiskFormat::Raw,
+                    sector_size: None,
                     reader: Box::pin(std::io::Cursor::new(bytes.clone())),
                 },
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-        assert_eq!(*streamed.lock().unwrap(), bytes);
+        assert!(
+            streamed
+                .lock()
+                .unwrap()
+                .windows(bytes.len())
+                .any(|w| w == bytes.as_slice())
+        );
+        assert_eq!(imported.data_bytes, bytes.len() as u64);
         assert_eq!(imported.bytes, bytes.len() as u64);
         let ran = ran.lock().unwrap().clone();
         assert!(
@@ -4523,6 +5316,7 @@ mod tests {
                     DiskStream {
                         size: 1,
                         format: DiskFormat::Raw,
+                        sector_size: None,
                         reader: Box::pin(std::io::Cursor::new(vec![0u8])),
                     },
                 )
@@ -4662,7 +5456,10 @@ mod tests {
             None,
         );
 
-        assert_eq!(p.write_snippet("lnvps-vendor.yaml", "body").await?, None);
+        assert_eq!(
+            p.write_snippet("lnvps-vendor.yaml", "body", 0o644).await?,
+            None
+        );
         // Nothing was written, so a later call with real SSH must still do the work.
         assert!(!p.snippet_is_current("lnvps-vendor.yaml", "body").await);
 
@@ -4779,7 +5576,8 @@ mod tests {
 
     #[test]
     fn test_config() -> Result<()> {
-        let cfg = mock_full_vm();
+        let mut cfg = mock_full_vm();
+        cfg.vm.desired_running = true;
         let template = cfg.template.clone().unwrap();
 
         let q_cfg = QemuConfig {
@@ -4802,13 +5600,18 @@ mod tests {
             None,
         );
 
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         assert_eq!(vm.cpu, Some(q_cfg.cpu));
         assert_eq!(vm.cores, Some(template.cpu as i32));
         assert_eq!(vm.memory, Some((template.memory / MB).to_string()));
         // No balloon floor configured => no balloon key
         assert_eq!(vm.balloon, None);
         assert_eq!(vm.on_boot, Some(true));
+        assert_eq!(vm.startup.as_deref(), Some(PROXMOX_STARTUP_SPACING));
+        let mut stopped = mock_full_vm();
+        stopped.vm.desired_running = false;
+        let off = p.make_config(&stopped, None, None, None)?;
+        assert_eq!(off.on_boot, Some(false));
         let net = vm.net.as_ref().unwrap();
         assert_eq!(net.tag, Some(100));
         assert!(net.firewall);
@@ -4839,7 +5642,7 @@ mod tests {
         };
         let p = ProxmoxClient::new("http://localhost:8006".parse()?, "", "", None, q_cfg, None);
 
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         // Full memory is still the sold amount; balloon is the 90% floor.
         assert_eq!(vm.memory, Some(memory_mb.to_string()));
         assert_eq!(vm.balloon, Some((memory_mb * 90 / 100) as i32));
@@ -4876,7 +5679,7 @@ mod tests {
         };
         let p = ProxmoxClient::new("http://localhost:8006".parse()?, "", "", None, q_cfg, None);
 
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         let ip_config = vm.ip_config.unwrap();
         // The IP should use /24 (gateway prefix), not /26 (range prefix),
         // so the gateway 185.18.221.1 is inside the VM's subnet.
@@ -4963,7 +5766,7 @@ mod tests {
 
         let p = ProxmoxClient::new("http://localhost:8006".parse()?, "", "", None, q_cfg, None);
 
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         // 800 Mbit/s ÷ 8 = 100 MB/s
         assert_eq!(vm.net.unwrap().rate, Some(100.0));
         Ok(())
@@ -4986,25 +5789,28 @@ mod tests {
 
         cfg.transfer_throttled = true;
         assert_eq!(
-            p.make_config(&cfg, None, None)?.net.unwrap().rate,
+            p.make_config(&cfg, None, None, None)?.net.unwrap().rate,
             Some(1.25)
         );
 
         cfg.template.as_mut().unwrap().network_mbps = Some(800);
         assert_eq!(
-            p.make_config(&cfg, None, None)?.net.unwrap().rate,
+            p.make_config(&cfg, None, None, None)?.net.unwrap().rate,
             Some(1.25)
         );
 
         cfg.template.as_mut().unwrap().network_mbps = Some(4);
         assert_eq!(
-            p.make_config(&cfg, None, None)?.net.unwrap().rate,
+            p.make_config(&cfg, None, None, None)?.net.unwrap().rate,
             Some(0.5)
         );
 
         cfg.transfer_throttled = false;
         cfg.template.as_mut().unwrap().network_mbps = None;
-        assert_eq!(p.make_config(&cfg, None, None)?.net.unwrap().rate, None);
+        assert_eq!(
+            p.make_config(&cfg, None, None, None)?.net.unwrap().rate,
+            None
+        );
         Ok(())
     }
 
@@ -5026,7 +5832,7 @@ mod tests {
 
         let p = ProxmoxClient::new("http://localhost:8006".parse()?, "", "", None, q_cfg, None);
 
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         assert_eq!(vm.cpu_limit, Some(0.5));
         Ok(())
     }
@@ -5215,7 +6021,7 @@ mod tests {
 
         let p = ProxmoxClient::new("http://localhost:8006".parse()?, "", "", None, q_cfg, None);
 
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         assert_eq!(
             vm.net.unwrap().rate,
             None,
@@ -5259,14 +6065,14 @@ mod tests {
         let p = ProxmoxClient::new("http://localhost:8006".parse()?, "", "", None, q_cfg, None);
 
         // With vendor snippet
-        let vm = p.make_config(&cfg, Some("local:snippets/lnvps-vendor.yaml"), None)?;
+        let vm = p.make_config(&cfg, Some("local:snippets/lnvps-vendor.yaml"), None, None)?;
         assert_eq!(
             vm.cicustom,
             Some("vendor=local:snippets/lnvps-vendor.yaml".parse().unwrap())
         );
 
         // Without vendor snippet
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         assert_eq!(vm.cicustom, None);
 
         // Both snippets
@@ -5274,6 +6080,7 @@ mod tests {
             &cfg,
             Some("local:snippets/lnvps-vendor.yaml"),
             Some("local:snippets/lnvps-net-1.yaml"),
+            None,
         )?;
         assert_eq!(
             vm.cicustom,
@@ -5386,7 +6193,7 @@ mod tests {
             firewall_config: None,
         };
         let p = ProxmoxClient::new("http://localhost:8006".parse()?, "", "", None, q_cfg, None);
-        let vm = p.make_config(&cfg, None, Some("local:snippets/lnvps-net-1.yaml"))?;
+        let vm = p.make_config(&cfg, None, Some("local:snippets/lnvps-net-1.yaml"), None)?;
         let ip_config = vm.ip_config.unwrap();
 
         // One address per family — the first assignment of each, matching what
@@ -5508,6 +6315,199 @@ mod tests {
             {"name": "first", "snaptime": 1700000100, "description": ""},
             {"name": "current", "description": "You are here!"}
         ]})
+    }
+
+    #[tokio::test]
+    async fn test_set_autostart_updates_boot_flags_in_place_without_touching_power() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"digest": "d", "name": "VM101", "onboot": 0}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": "UPID:node:0:0:task"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for power in ["start", "stop", "shutdown", "reset", "reboot"] {
+            Mock::given(method("POST"))
+                .and(path_regex(format!(r".*/qemu/201/status/{power}$")))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        mock_finished_task(&server).await;
+        let client = snapshot_test_client(&server.uri())?;
+        let mut vm = mock_full_vm().vm;
+        vm.id = 101;
+
+        VmHostClient::set_autostart(&client, &vm, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let posts: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .collect();
+        assert_eq!(posts.len(), 1);
+        let body = String::from_utf8_lossy(&posts[0].body).to_string();
+        assert!(body.contains("onboot"), "{body}");
+        assert!(body.contains("startup"), "{body}");
+        assert!(!body.contains("cores") && !body.contains("memory") && !body.contains("net0"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_startup_denied_falls_back_to_onboot_and_warns_once() -> Result<()> {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"digest": "d", "onboot": 0}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .and(body_string_contains("startup"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("Permission check failed (/, Sys.Modify)"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": "UPID:node:0:0:task"})),
+            )
+            .mount(&server)
+            .await;
+        mock_finished_task(&server).await;
+        let client = snapshot_test_client(&server.uri())?;
+        let mut vm = mock_full_vm().vm;
+        vm.id = 101;
+
+        VmHostClient::set_autostart(&client, &vm, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let posts: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .collect();
+        let last = posts.last().expect("a config write");
+        assert!(last.contains("onboot"), "{last}");
+        assert!(!last.contains("startup"), "{last}");
+        assert!(!startup_denial_is_new("pve", 101));
+        assert!(startup_denial_is_new("pve", 9_999_999));
+        assert!(!startup_denial_is_new("pve", 9_999_999));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_set_autostart_sends_nothing_when_flags_already_match() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/qemu/201/config$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "digest": "d",
+                    "onboot": 1,
+                    "startup": PROXMOX_STARTUP_SPACING
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = snapshot_test_client(&server.uri())?;
+        let mut vm = mock_full_vm().vm;
+        vm.id = 101;
+        VmHostClient::set_autostart(&client, &vm, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_create_vm_startup_denied_retries_without_startup() -> Result<()> {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/nodes/pve2/qemu$"))
+            .and(body_string_contains("startup"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("Permission check failed (/, Sys.Modify)"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r".*/nodes/pve2/qemu$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": "UPID:pve2:0:0:task"})),
+            )
+            .mount(&server)
+            .await;
+        let client = snapshot_test_client(&server.uri())?;
+        let task = client
+            .create_vm(CreateVm {
+                node: "pve2".to_string(),
+                vm_id: ProxmoxVmId(2370),
+                config: VmConfig {
+                    on_boot: Some(true),
+                    startup: Some(PROXMOX_STARTUP_SPACING.to_string()),
+                    ..Default::default()
+                },
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(task.id, "UPID:pve2:0:0:task");
+        let last = server.received_requests().await.unwrap().pop().unwrap();
+        let body = String::from_utf8_lossy(&last.body).to_string();
+        assert!(
+            body.contains("onboot") && !body.contains("startup"),
+            "{body}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_boot_flags_alone_never_count_as_config_drift() {
+        let expected = VmConfig {
+            name: Some("VM100".to_string()),
+            on_boot: Some(true),
+            startup: Some(PROXMOX_STARTUP_SPACING.to_string()),
+            ..Default::default()
+        };
+        let current = VmConfig {
+            name: Some("VM100".to_string()),
+            on_boot: Some(false),
+            ..Default::default()
+        };
+        assert!(ProxmoxClient::config_drift(&current, &expected).is_empty());
     }
 
     #[tokio::test]
@@ -6131,7 +7131,7 @@ mod tests {
             None,
         );
 
-        let vm = p.make_config(&cfg, None, None)?;
+        let vm = p.make_config(&cfg, None, None, None)?;
         assert_eq!(vm.scsi_hw.as_deref(), Some("virtio-scsi-single"));
 
         Ok(())

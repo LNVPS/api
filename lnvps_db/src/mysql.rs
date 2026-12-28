@@ -125,7 +125,7 @@ async fn insert_subscription_payment_with<'e, E: sqlx::MySqlExecutor<'e>>(
     payment: &SubscriptionPayment,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO subscription_payment (id, subscription_id, user_id, created, expires, amount, currency, payment_method, payment_type, external_data, external_id, is_paid, rate, tax, processing_fee, time_value, metadata, paid_at, tax_rate, tax_country_code, tax_treatment, tax_evidence, tax_breakdown, refunded_payment_id, renewal_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO subscription_payment (id, subscription_id, user_id, created, expires, amount, currency, payment_method, payment_type, external_data, external_id, is_paid, rate, tax, processing_fee, time_value, metadata, paid_at, tax_rate, tax_country_code, tax_treatment, tax_evidence, tax_breakdown, refunded_payment_id, renewal_source, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&payment.id)
     .bind(payment.subscription_id)
@@ -152,6 +152,7 @@ async fn insert_subscription_payment_with<'e, E: sqlx::MySqlExecutor<'e>>(
     .bind(&payment.tax_breakdown)
     .bind(&payment.refunded_payment_id)
     .bind(payment.renewal_source)
+    .bind(payment.status)
     .execute(ex)
     .await?;
 
@@ -1951,8 +1952,8 @@ impl LNVpsDbBase for LNVpsDbMysql {
         let res = sqlx::query(
             "INSERT INTO vm_migration (vm_id, source_host_id, source_disk_id, target_host_id, \
              target_disk_id, state, phase, options, old_ips, source_retained, needs_attention, \
-             source_was_running, flipped, bytes_copied, checksum, error, initiated_by) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             source_was_running, flipped, bytes_copied, bytes_sent, checksum, error, initiated_by) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(m.vm_id)
         .bind(m.source_host_id)
@@ -1968,6 +1969,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(m.source_was_running)
         .bind(m.flipped)
         .bind(m.bytes_copied)
+        .bind(m.bytes_sent)
         .bind(&m.checksum)
         .bind(&m.error)
         .bind(m.initiated_by)
@@ -1980,7 +1982,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         sqlx::query(
             "UPDATE vm_migration SET target_disk_id = ?, state = ?, phase = ?, old_ips = ?, \
              source_retained = ?, needs_attention = ?, source_was_running = ?, flipped = ?, \
-             bytes_copied = ?, checksum = ?, error = ?, \
+             bytes_copied = ?, bytes_sent = ?, checksum = ?, error = ?, \
              finished = ? WHERE id = ?",
         )
         .bind(m.target_disk_id)
@@ -1992,6 +1994,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(m.source_was_running)
         .bind(m.flipped)
         .bind(m.bytes_copied)
+        .bind(m.bytes_sent)
         .bind(&m.checksum)
         .bind(&m.error)
         .bind(m.finished)
@@ -2809,7 +2812,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn insert_vm(&self, vm: &Vm) -> DbResult<u64> {
-        Ok(sqlx::query("insert into vm(host_id,user_id,image_id,template_id,custom_template_id,subscription_line_item_id,ssh_key_id,disk_id,mac_address,ref_code) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id")
+        Ok(sqlx::query("insert into vm(host_id,user_id,image_id,template_id,custom_template_id,subscription_line_item_id,ssh_key_id,disk_id,mac_address,ref_code,user_data) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id")
             .bind(vm.host_id)
             .bind(vm.user_id)
             .bind(vm.image_id)
@@ -2820,13 +2823,14 @@ impl LNVpsDbBase for LNVpsDbMysql {
             .bind(vm.disk_id)
             .bind(&vm.mac_address)
             .bind(&vm.ref_code)
+            .bind(&vm.user_data)
             .fetch_one(&self.db)
             .await?
             .try_get(0)?)
     }
 
     async fn insert_vm_with_id(&self, vm: &Vm) -> DbResult<u64> {
-        sqlx::query("insert into vm(id,host_id,user_id,image_id,template_id,custom_template_id,subscription_line_item_id,ssh_key_id,disk_id,mac_address,ref_code) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        sqlx::query("insert into vm(id,host_id,user_id,image_id,template_id,custom_template_id,subscription_line_item_id,ssh_key_id,disk_id,mac_address,ref_code,user_data) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(vm.id)
             .bind(vm.host_id)
             .bind(vm.user_id)
@@ -2838,13 +2842,15 @@ impl LNVpsDbBase for LNVpsDbMysql {
             .bind(vm.disk_id)
             .bind(&vm.mac_address)
             .bind(&vm.ref_code)
+            .bind(&vm.user_data)
             .execute(&self.db)
             .await?;
         Ok(vm.id)
     }
 
     async fn delete_vm(&self, vm_id: u64) -> DbResult<()> {
-        sqlx::query("update vm set deleted = 1, ssh_key_id = null where id = ?")
+        sqlx::query("update vm set deleted = 1, ssh_key_id = null, user_data = case when user_data is null then null else ? end where id = ?")
+            .bind(EncryptedString::new(String::new()))
             .bind(vm_id)
             .execute(&self.db)
             .await?;
@@ -2957,6 +2963,15 @@ impl LNVpsDbBase for LNVpsDbMysql {
         Ok(())
     }
 
+    async fn set_vm_desired_running(&self, vm_id: u64, desired: bool) -> DbResult<()> {
+        sqlx::query("update vm set desired_running=? where id=?")
+            .bind(desired)
+            .bind(vm_id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     async fn get_vm_by_line_item(&self, line_item_id: u64) -> DbResult<Vm> {
         Ok(
             sqlx::query_as("SELECT * FROM vm WHERE subscription_line_item_id = ? AND deleted = 0")
@@ -2964,6 +2979,15 @@ impl LNVpsDbBase for LNVpsDbMysql {
                 .fetch_one(&self.db)
                 .await?,
         )
+    }
+
+    async fn get_vm_by_line_item_including_deleted(&self, line_item_id: u64) -> DbResult<Vm> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM vm WHERE subscription_line_item_id = ? ORDER BY deleted ASC, id DESC LIMIT 1",
+        )
+        .bind(line_item_id)
+        .fetch_one(&self.db)
+        .await?)
     }
 
     async fn list_vms_by_line_items(&self, line_item_ids: &[u64]) -> DbResult<Vec<Vm>> {
@@ -4879,10 +4903,11 @@ impl LNVpsDbBase for LNVpsDbMysql {
         now: DateTime<Utc>,
     ) -> DbResult<Vec<SubscriptionPayment>> {
         Ok(sqlx::query_as(
-            "SELECT * FROM subscription_payment WHERE is_paid = 0 AND expires < ? AND external_id LIKE 'pgw:%' AND payment_type != ? ORDER BY expires LIMIT 500",
+            "SELECT * FROM subscription_payment WHERE is_paid = 0 AND expires < ? AND external_id LIKE 'pgw:%' AND payment_type != ? AND status != ? ORDER BY expires LIMIT 500",
         )
         .bind(now)
         .bind(crate::SubscriptionPaymentType::Refund)
+        .bind(crate::PaymentStatus::Collecting)
         .fetch_all(&self.db)
         .await?)
     }
@@ -4948,9 +4973,18 @@ impl LNVpsDbBase for LNVpsDbMysql {
         Ok(())
     }
 
+    async fn delete_collecting_subscription_payment(&self, id: &Vec<u8>) -> DbResult<()> {
+        sqlx::query("DELETE FROM subscription_payment WHERE id = ? AND is_paid = 0 AND status = ?")
+            .bind(id)
+            .bind(crate::PaymentStatus::Collecting)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     async fn update_subscription_payment(&self, payment: &SubscriptionPayment) -> DbResult<()> {
         sqlx::query(
-            "UPDATE subscription_payment SET subscription_id = ?, user_id = ?, created = ?, expires = ?, amount = ?, currency = ?, payment_method = ?, payment_type = ?, external_data = ?, external_id = ?, is_paid = ?, rate = ?, tax = ?, processing_fee = ?, time_value = ?, metadata = ? WHERE id = ?"
+            "UPDATE subscription_payment SET subscription_id = ?, user_id = ?, created = ?, expires = ?, amount = ?, currency = ?, payment_method = ?, payment_type = ?, external_data = ?, external_id = ?, is_paid = ?, rate = ?, tax = ?, processing_fee = ?, time_value = ?, metadata = ?, status = ? WHERE id = ?"
         )
         .bind(payment.subscription_id)
         .bind(payment.user_id)
@@ -4968,6 +5002,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(payment.processing_fee)
         .bind(payment.time_value)
         .bind(&payment.metadata)
+        .bind(payment.status)
         .bind(&payment.id)
         .execute(&self.db)
         .await?;
@@ -4998,7 +5033,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         // Un-delete any VM linked to this subscription (e.g. auto-cleaned up before
         // payment arrived). This handles payment methods with longer timeouts.
         sqlx::query(
-            "UPDATE vm SET deleted = 0 WHERE subscription_line_item_id IN (SELECT id FROM subscription_line_item WHERE subscription_id = ?)",
+            "UPDATE vm SET user_data_cleared = user_data_cleared OR (deleted = 1 AND user_data IS NOT NULL), user_data = CASE WHEN deleted = 1 THEN NULL ELSE user_data END, deleted = 0 WHERE subscription_line_item_id IN (SELECT id FROM subscription_line_item WHERE subscription_id = ?)",
         )
         .bind(payment.subscription_id)
         .execute(tx.as_mut())
@@ -9930,7 +9965,7 @@ impl AdminDb for LNVpsDbMysql {
         .await?;
 
         // Move VM ownership and drop the old owner's ssh key reference
-        sqlx::query("UPDATE vm SET user_id = ?, ssh_key_id = NULL WHERE id = ?")
+        sqlx::query("UPDATE vm SET user_id = ?, ssh_key_id = NULL, user_data_cleared = user_data_cleared OR user_data IS NOT NULL, user_data = NULL WHERE id = ?")
             .bind(new_user_id)
             .bind(vm_id)
             .execute(&mut *tx)
@@ -10605,6 +10640,7 @@ impl AdminDb for LNVpsDbMysql {
         end_date: chrono::DateTime<chrono::Utc>,
         company_id: u64,
         currency: Option<&str>,
+        payment_methods: &[PaymentMethod],
     ) -> DbResult<Vec<SubscriptionPaymentWithCompany>> {
         let mut query = QueryBuilder::new(
             "SELECT sp.*,
@@ -10637,6 +10673,15 @@ impl AdminDb for LNVpsDbMysql {
         if let Some(currency) = currency {
             query.push(" AND sp.currency = ");
             query.push_bind(currency);
+        }
+
+        if !payment_methods.is_empty() {
+            query.push(" AND sp.payment_method IN (");
+            let mut methods = query.separated(", ");
+            for method in payment_methods {
+                methods.push_bind(*method as u16);
+            }
+            query.push(")");
         }
 
         query.push(" ORDER BY sp.created");

@@ -11,7 +11,7 @@ const SRC: u64 = 21;
 const DST: u64 = 22;
 const DST_DISK: u64 = 32;
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+use crate::provisioner::migrate::DUMMY_HOST_LOCK as SERIAL;
 
 struct World {
     db: Arc<MockDb>,
@@ -218,6 +218,49 @@ async fn marketplace_vm_is_copied_byte_for_byte_and_adopted_on_proxmox() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mostly_empty_disk_records_logical_and_sent_bytes_separately() {
+    let _s = SERIAL.lock().await;
+    let w = world(1).await;
+    let mut disk = vec![0u8; 1_000_000];
+    disk[0..4096].fill(1);
+    disk[500_000..504_096].fill(2);
+    DummyVmHost::set_disk(SRC, w.vm_id, disk.clone()).await;
+    w.provisioner
+        .migrate_vm_with(w.vm_id, DST, false, &MigrationOptions::default(), Some(3))
+        .await
+        .expect("migration");
+    assert_eq!(DummyVmHost::disk(DST, w.vm_id).await, Some(disk));
+    let m = &w.db.list_vm_migrations(w.vm_id).await.unwrap()[0];
+    assert_eq!(m.bytes_copied, 1_000_000);
+    assert_eq!(m.bytes_sent, Some(8192 + 4096));
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_libvirt_source_without_a_sector_size_still_copies_densely_to_proxmox() {
+    let _s = SERIAL.lock().await;
+    let w = world(1).await;
+    w.db.hosts
+        .lock()
+        .await
+        .insert(SRC, host(SRC, VmHostKind::LibVirt, 1));
+    let out = w
+        .provisioner
+        .migrate_vm_with(w.vm_id, DST, false, &MigrationOptions::default(), None)
+        .await
+        .expect("migration");
+    assert_eq!(out.method, MigrationMethod::CopyAndAdopt);
+    assert_eq!(DummyVmHost::disk(DST, w.vm_id).await, Some(w.disk.clone()));
+    let m = &w.db.list_vm_migrations(w.vm_id).await.unwrap()[0];
+    assert_eq!(m.bytes_copied, w.disk.len() as u64);
+    assert_eq!(m.bytes_sent, Some(w.disk.len() as u64));
+}
+
+#[tokio::test(start_paused = true)]
 async fn keep_source_false_deletes_the_source_copy_after_success() {
     let _s = SERIAL.lock().await;
     let w = world(1).await;
@@ -249,6 +292,11 @@ async fn checksum_mismatch_rolls_back_and_restarts_the_source() {
 
     let vm = w.db.get_vm(w.vm_id).await.unwrap();
     assert_eq!((vm.host_id, vm.disk_id), (SRC, 31));
+    assert_eq!(
+        sha256_hex(&DummyVmHost::disk(SRC, w.vm_id).await.unwrap()),
+        sha256_hex(&w.disk),
+        "the source disk is untouched"
+    );
     assert_eq!(state_on(&w, SRC).await, Some(VmRunningStates::Running));
     assert_eq!(state_on(&w, DST).await, None, "half-made copy removed");
     assert!(DummyVmHost::disk(DST, w.vm_id).await.is_none());
@@ -651,4 +699,78 @@ async fn dry_run_plan_changes_nothing() {
     assert!(w.db.list_vm_history(w.vm_id).await.unwrap().is_empty());
     assert_eq!(state_on(&w, SRC).await, Some(VmRunningStates::Running));
     assert!(DummyVmHost::disk(DST, w.vm_id).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn adopt_checks_target_script_support_before_source_calls_or_migration_records() {
+    let _s = SERIAL.lock().await;
+    for script in [None, Some(""), Some("#!/bin/sh\necho once")] {
+        for capability in [0, 1, 2] {
+            let mut w = world(1).await;
+            w.db.vms.lock().await.get_mut(&w.vm_id).unwrap().user_data = script.map(Into::into);
+            let mut source = crate::mocks::UserDataHost::new(0);
+            source.inner = DummyVmHost::new().with_host_id(SRC);
+            let mut target = crate::mocks::UserDataHost::new(capability);
+            target.inner = DummyVmHost::new().with_host_id(DST);
+            let source_calls = source.calls.clone();
+            let target_calls = target.calls.clone();
+            w.provisioner = w.provisioner.with_host_clients(move |h| {
+                Arc::new(if h.id == SRC {
+                    source.clone()
+                } else {
+                    target.clone()
+                })
+            });
+            let plan = w
+                .provisioner
+                .plan_vm_migration(w.vm_id, DST, &Default::default())
+                .await
+                .unwrap();
+            let refused = script.is_some_and(|s| !s.is_empty()) && capability != 1;
+            assert_eq!(plan.allowed(), !refused, "{:?}", plan.refusals);
+            if !refused {
+                assert_eq!(plan.method, Some(MigrationMethod::CopyAndAdopt));
+                assert_eq!(plan.target_disk_id, Some(DST_DISK));
+                if script.is_none_or(|s| s.is_empty()) {
+                    assert!(target_calls.lock().unwrap().is_empty());
+                }
+                continue;
+            }
+            let result = w
+                .provisioner
+                .migrate_vm_with(w.vm_id, DST, false, &Default::default(), None)
+                .await;
+            if refused {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(if capability == 0 {
+                    "cannot deliver user_data"
+                } else {
+                    "capability lookup failed"
+                }));
+                assert!(source_calls.lock().unwrap().is_empty());
+                assert_eq!(w.db.get_vm(w.vm_id).await.unwrap().host_id, SRC);
+                assert!(w.db.list_vm_migrations(w.vm_id).await.unwrap().is_empty());
+                assert!(phases(&w).await.is_empty());
+                let db: Arc<dyn lnvps_db::LNVpsDb> = w.db.clone();
+                let stale_plan = load_migration_plan(&db, w.vm_id, DST, &Default::default())
+                    .await
+                    .unwrap();
+                assert!(
+                    w.provisioner
+                        .copy_and_adopt(stale_plan, Default::default(), None, false)
+                        .await
+                        .is_err()
+                );
+                assert!(source_calls.lock().unwrap().is_empty());
+                assert!(w.db.list_vm_migrations(w.vm_id).await.unwrap().is_empty());
+                assert!(
+                    target_calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|c| *c == "supports_user_data")
+                );
+            }
+        }
+    }
 }

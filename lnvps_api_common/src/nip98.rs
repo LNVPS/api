@@ -38,6 +38,51 @@ static SEEN_EVENTS: LazyLock<SingleUseGuard<EventId>> = LazyLock::new(|| {
     )
 });
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedHost {
+    host: String,
+    port: Option<u16>,
+}
+
+impl AllowedHost {
+    pub fn parse(entry: &str) -> anyhow::Result<Self> {
+        let trimmed = entry.trim();
+        let without_scheme = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        let authority = without_scheme.split('/').next().unwrap_or_default();
+        let parsed = authority
+            .parse::<axum::http::uri::Authority>()
+            .map_err(|_| anyhow::anyhow!("Invalid allowed host: {entry}"))?;
+        if parsed.host().is_empty() {
+            bail!("Invalid allowed host: {entry}");
+        }
+        Ok(Self {
+            host: parsed.host().to_ascii_lowercase(),
+            port: parsed.port_u16(),
+        })
+    }
+}
+
+fn host_allowed(allowed: &[AllowedHost], host: &str, port: Option<u16>) -> bool {
+    let host = host.to_ascii_lowercase();
+    allowed
+        .iter()
+        .any(|a| a.host == host && a.port.is_none_or(|p| Some(p) == port))
+}
+
+static ALLOWED_HOSTS: std::sync::RwLock<Option<Vec<AllowedHost>>> = std::sync::RwLock::new(None);
+
+pub fn set_nip98_allowed_hosts(hosts: &[String]) -> anyhow::Result<()> {
+    let parsed = hosts
+        .iter()
+        .map(|h| AllowedHost::parse(h))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    *ALLOWED_HOSTS.write().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
+    Ok(())
+}
+
 /// SHA-256 of a request body, lowercase hex — the value a NIP-98 `payload` tag
 /// carries.
 pub fn payload_hash(body: &[u8]) -> String {
@@ -140,6 +185,19 @@ impl Nip98Auth {
     /// only consumed once it is known to be otherwise valid. A forged or
     /// mistargeted event cannot burn a legitimate event's id.
     pub fn check(&self, path: &str, method: &str) -> anyhow::Result<()> {
+        let hosts = ALLOWED_HOSTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.check_with_hosts(path, method, hosts.as_deref())
+    }
+
+    fn check_with_hosts(
+        &self,
+        path: &str,
+        method: &str,
+        allowed_hosts: Option<&[AllowedHost]>,
+    ) -> anyhow::Result<()> {
         let event = match &self.kind {
             AuthKind::Nostr(ev) => ev,
             AuthKind::Session(_) | AuthKind::ApiToken { .. } => return Ok(()),
@@ -156,25 +214,23 @@ impl Nip98Auth {
             bail!("Created timestamp is out of range");
         }
 
-        // Check the u tag's PATH only. NIP-98 says the tag carries the full
-        // URL and this check once compared the host too, but it was dropped
-        // deliberately (commit 0448d16): this deployment answers on several
-        // hostnames — clearnet, a Tor onion address and UAT — and no single
-        // configured value covers them, so valid clients were rejected with
-        // "U tag host does not match this server". The tradeoff: an event
-        // signed for ANY host with a matching path authenticates here. That
-        // window is bounded by the 60-second timestamp check, the single-use
-        // event cache, and the optional payload binding — but a phishing
-        // flow that obtains an event signed for an attacker-controlled host
-        // with a colliding path is NOT defended against. If that threat
-        // model matters, restore a host check against a configurable
-        // allowlist (several entries, not one value).
         let url = Self::tag_value(event, "u").ok_or_else(|| anyhow::anyhow!("Missing url tag"))?;
         let parsed_uri = url
             .parse::<Uri>()
             .map_err(|_| anyhow::anyhow!("Invalid U tag"))?;
         if path != parsed_uri.path() {
             bail!("U tag does not match");
+        }
+        if let Some(allowed) = allowed_hosts {
+            let authority = parsed_uri
+                .authority()
+                .ok_or_else(|| anyhow::anyhow!("U tag has no host"))?;
+            if !host_allowed(allowed, authority.host(), authority.port_u16()) {
+                bail!(
+                    "U tag host {} is not an allowed host for this server",
+                    authority.host()
+                );
+            }
         }
         // check method tag
         match Self::tag_value(event, "method") {
@@ -366,6 +422,79 @@ mod tests {
             auth.check("/api/admin/v1/jobs/feedback", "GET").is_err(),
             "path binding must be enforced"
         );
+    }
+
+    fn hosts(list: &[&str]) -> Vec<AllowedHost> {
+        list.iter()
+            .map(|h| AllowedHost::parse(h).unwrap())
+            .collect()
+    }
+
+    fn auth_for_url(url: &str) -> Nip98Auth {
+        signed_auth(vec![
+            Tag::parse(["u", url]).unwrap(),
+            Tag::parse(["method", "GET"]).unwrap(),
+        ])
+    }
+
+    #[test]
+    fn event_signed_for_a_foreign_host_is_refused() {
+        let allowed = hosts(&["https://admin-api.lnvps.net"]);
+        let auth = auth_for_url("https://evil.example/api/admin/v1/payment_methods");
+        let err = auth
+            .check_with_hosts("/api/admin/v1/payment_methods", "GET", Some(&allowed))
+            .unwrap_err();
+        assert!(err.to_string().contains("evil.example"), "{err}");
+    }
+
+    #[test]
+    fn every_allowlisted_host_is_accepted() {
+        let allowed = hosts(&[
+            "https://admin-api.lnvps.net",
+            "https://api.lnvps.net",
+            "https://api-uat-admin.lnvps.net",
+            "localhost",
+            "127.0.0.1",
+            "abcdef.onion",
+        ]);
+        for url in [
+            "https://admin-api.lnvps.net/api/admin/v1/me",
+            "https://API.lnvps.net/api/admin/v1/me",
+            "https://api-uat-admin.lnvps.net/api/admin/v1/me",
+            "http://localhost:3000/api/admin/v1/me",
+            "http://127.0.0.1:8001/api/admin/v1/me",
+            "http://abcdef.onion/api/admin/v1/me",
+        ] {
+            auth_for_url(url)
+                .check_with_hosts("/api/admin/v1/me", "GET", Some(&allowed))
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_host_with_a_port_entry_needs_that_port() {
+        let allowed = hosts(&["localhost:3000"]);
+        assert!(host_allowed(&allowed, "localhost", Some(3000)));
+        assert!(!host_allowed(&allowed, "localhost", Some(4000)));
+        assert!(!host_allowed(&allowed, "localhost", None));
+    }
+
+    #[test]
+    fn lookalike_hosts_are_refused() {
+        let allowed = hosts(&["api.lnvps.net"]);
+        assert!(!host_allowed(&allowed, "api.lnvps.net.evil.example", None));
+        assert!(!host_allowed(&allowed, "evilapi.lnvps.net", None));
+    }
+
+    #[test]
+    fn no_allowlist_means_no_host_check() {
+        let auth = auth_for_url("https://anything.example/p");
+        assert!(auth.check_with_hosts("/p", "GET", None).is_ok());
+    }
+
+    #[test]
+    fn set_nip98_allowed_hosts_rejects_garbage() {
+        assert!(AllowedHost::parse("").is_err());
     }
 
     /// A well-formed auth event still validates successfully.

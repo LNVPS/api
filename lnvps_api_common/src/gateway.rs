@@ -168,6 +168,17 @@ pub struct GatewayEvent {
     pub deposit: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct ChargeRejected(pub String);
+
+impl std::fmt::Display for ChargeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "charge rejected: {}", self.0)
+    }
+}
+
+impl std::error::Error for ChargeRejected {}
+
 pub const GATEWAY_DEPOSIT_KEY: &str = "gateway_deposit";
 
 #[async_trait]
@@ -391,7 +402,14 @@ impl PaymentGateway for GatewayClient {
             .client
             .charge_saved_method_with_key(req.gateway_method_id, &input, &reference)
             .await
-            .context("gateway charge_saved_method failed")?;
+            .map_err(|e| match e {
+                payment_gateway_client::Error::Api {
+                    status, message, ..
+                } if (400..500).contains(&status) && status != 409 && status != 429 => {
+                    anyhow::Error::from(ChargeRejected(message))
+                }
+                e => anyhow::Error::from(e).context("gateway charge_saved_method failed"),
+            })?;
         Ok(GatewayCharge {
             external_id: format!("{GATEWAY_EXTERNAL_ID_PREFIX}{}", payment.id),
             paid: payment.status == "paid",
@@ -588,6 +606,7 @@ pub struct FakeGateway {
     pub refunds: Mutex<Vec<(String, Option<u64>, Option<String>)>>,
     pub fail_refunds: Mutex<bool>,
     pub charge_leaves_pending: Mutex<bool>,
+    pub crash_after_charge: Mutex<bool>,
     pub cards: Mutex<Vec<GatewayCardRequest>>,
     ids: Mutex<HashMap<Vec<u8>, String>>,
 }
@@ -662,7 +681,7 @@ impl PaymentGateway for FakeGateway {
 
     async fn charge_saved_method(&self, req: GatewaySavedCharge) -> Result<GatewayCharge> {
         if *self.fail_charges.lock().unwrap() {
-            bail!("card declined");
+            return Err(ChargeRejected("card declined".to_string()).into());
         }
         let gateway_id = format!(
             "gw{}",
@@ -673,6 +692,9 @@ impl PaymentGateway for FakeGateway {
             .unwrap()
             .insert(req.payment_id.clone(), gateway_id.clone());
         self.charges.lock().unwrap().push(req);
+        if *self.crash_after_charge.lock().unwrap() {
+            bail!("connection lost after the charge was accepted");
+        }
         Ok(GatewayCharge {
             external_id: format!("{GATEWAY_EXTERNAL_ID_PREFIX}{gateway_id}"),
             paid: !*self.charge_leaves_pending.lock().unwrap(),

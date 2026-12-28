@@ -193,6 +193,7 @@ async fn admin_get_payment_method(
 /// Create a new payment method configuration
 async fn admin_create_payment_method(
     auth: AdminAuth,
+    client: lnvps_api_common::ClientInfo,
     State(this): State<RouterState>,
     Json(request): Json<CreatePaymentMethodConfigRequest>,
 ) -> ApiResult<AdminPaymentMethodConfigInfo> {
@@ -203,6 +204,19 @@ async fn admin_create_payment_method(
     validate_gateway_row(&this, &config).await?;
 
     let config_id = this.db.insert_payment_method_config(&config).await?;
+    audit_payment_method(
+        &this,
+        &auth,
+        &client,
+        "admin.payment_method.create",
+        config_id,
+        None,
+        Some(format!(
+            "{} ({}) enabled={}",
+            config.name, config.provider_type, config.enabled
+        )),
+    )
+    .await?;
 
     let created_config = this.db.get_payment_method_config(config_id).await?;
 
@@ -212,6 +226,7 @@ async fn admin_create_payment_method(
 /// Update an existing payment method configuration
 async fn admin_update_payment_method(
     auth: AdminAuth,
+    client: lnvps_api_common::ClientInfo,
     State(this): State<RouterState>,
     Path(id): Path<u64>,
     Json(request): Json<UpdatePaymentMethodConfigRequest>,
@@ -219,6 +234,7 @@ async fn admin_update_payment_method(
     auth.require_permission(AdminResource::PaymentMethodConfig, AdminAction::Update)?;
 
     let mut config = this.db.get_payment_method_config(id).await?;
+    let changed_fields = changed_fields(&request);
 
     // Update fields if provided
     if let Some(name) = &request.name {
@@ -311,6 +327,16 @@ async fn admin_update_payment_method(
     validate_gateway_row(&this, &config).await?;
 
     this.db.update_payment_method_config(&config).await?;
+    audit_payment_method(
+        &this,
+        &auth,
+        &client,
+        "admin.payment_method.update",
+        id,
+        None,
+        Some(format!("fields: {}", changed_fields.join(", "))),
+    )
+    .await?;
 
     let updated_config = this.db.get_payment_method_config(id).await?;
 
@@ -320,20 +346,76 @@ async fn admin_update_payment_method(
 /// Delete a payment method configuration
 async fn admin_delete_payment_method(
     auth: AdminAuth,
+    client: lnvps_api_common::ClientInfo,
     State(this): State<RouterState>,
     Path(id): Path<u64>,
 ) -> ApiResult<serde_json::Value> {
     auth.require_permission(AdminResource::PaymentMethodConfig, AdminAction::Delete)?;
 
     // Verify the config exists
-    let _config = this.db.get_payment_method_config(id).await?;
+    let config = this.db.get_payment_method_config(id).await?;
 
     this.db.delete_payment_method_config(id).await?;
+    audit_payment_method(
+        &this,
+        &auth,
+        &client,
+        "admin.payment_method.delete",
+        id,
+        Some(format!("{} ({})", config.name, config.provider_type)),
+        None,
+    )
+    .await?;
 
     ApiData::ok(serde_json::json!({
         "success": true,
         "message": "Payment method configuration deleted successfully"
     }))
+}
+
+fn changed_fields(request: &UpdatePaymentMethodConfigRequest) -> Vec<&'static str> {
+    [
+        ("name", request.name.is_some()),
+        ("enabled", request.enabled.is_some()),
+        ("config", request.config.is_some()),
+        ("processing_fee_rate", request.processing_fee_rate.is_some()),
+        ("processing_fee_base", request.processing_fee_base.is_some()),
+        (
+            "processing_fee_currency",
+            request.processing_fee_currency.is_some(),
+        ),
+        ("min_amount", request.min_amount.is_some()),
+        ("min_amount_currency", request.min_amount_currency.is_some()),
+        (
+            "supported_currencies",
+            request.supported_currencies.is_some(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
+async fn audit_payment_method(
+    this: &RouterState,
+    auth: &AdminAuth,
+    client: &lnvps_api_common::ClientInfo,
+    action: &str,
+    id: u64,
+    before: Option<String>,
+    after: Option<String>,
+) -> Result<(), ApiError> {
+    lnvps_api_common::record_audit(
+        this.db.as_ref(),
+        lnvps_api_common::with_client(
+            lnvps_db::NewAuditEntry::new("admin", Some(auth.user_id), action)
+                .auth("nip98", None)
+                .target("payment_method_config", id)
+                .change(before, after),
+            client,
+        ),
+    )
+    .await
 }
 
 async fn require_onchain_for_fixedfloat(
@@ -386,13 +468,18 @@ mod tests {
         AdminAuth {
             user_id: 1,
             pubkey: vec![1u8; 32],
-            permissions: [AdminAction::View, AdminAction::Create, AdminAction::Update]
-                .into_iter()
-                .map(|action| Permission {
-                    resource: AdminResource::PaymentMethodConfig,
-                    action,
-                })
-                .collect(),
+            permissions: [
+                AdminAction::View,
+                AdminAction::Create,
+                AdminAction::Update,
+                AdminAction::Delete,
+            ]
+            .into_iter()
+            .map(|action| Permission {
+                resource: AdminResource::PaymentMethodConfig,
+                action,
+            })
+            .collect(),
             nip98_auth: None,
             step_up: false,
         }
@@ -501,9 +588,13 @@ mod tests {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
         let this = state(&db);
 
-        let res =
-            admin_create_payment_method(auth(), State(this.clone()), Json(create_request(None)))
-                .await;
+        let res = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(this.clone()),
+            Json(create_request(None)),
+        )
+        .await;
         assert!(res.is_err());
         assert!(
             db.get_payment_method_config_for_company(1, PaymentMethod::FixedFloat)
@@ -514,8 +605,13 @@ mod tests {
         db.insert_payment_method_config(&onchain(true))
             .await
             .unwrap();
-        let res =
-            admin_create_payment_method(auth(), State(this), Json(create_request(None))).await;
+        let res = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(this),
+            Json(create_request(None)),
+        )
+        .await;
         assert!(res.is_ok());
         assert!(
             db.get_payment_method_config_for_company(1, PaymentMethod::FixedFloat)
@@ -529,6 +625,7 @@ mod tests {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
         let res = admin_create_payment_method(
             auth(),
+            lnvps_api_common::ClientInfo::default(),
             State(state(&db)),
             Json(create_request(Some(false))),
         )
@@ -555,16 +652,28 @@ mod tests {
             supported_currencies: None,
         };
 
-        let res =
-            admin_update_payment_method(auth(), State(state(&db)), Path(id), Json(enable())).await;
+        let res = admin_update_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Path(id),
+            Json(enable()),
+        )
+        .await;
         assert!(res.is_err());
         assert!(!db.get_payment_method_config(id).await.unwrap().enabled);
 
         db.insert_payment_method_config(&onchain(true))
             .await
             .unwrap();
-        let res =
-            admin_update_payment_method(auth(), State(state(&db)), Path(id), Json(enable())).await;
+        let res = admin_update_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Path(id),
+            Json(enable()),
+        )
+        .await;
         assert!(res.is_ok());
         assert!(db.get_payment_method_config(id).await.unwrap().enabled);
     }
@@ -594,10 +703,14 @@ mod tests {
     #[tokio::test]
     async fn gateway_secrets_are_masked_in_the_admin_response() {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
-        let res =
-            admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, true)))
-                .await
-                .unwrap();
+        let res = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, true)),
+        )
+        .await
+        .unwrap();
         let json = serde_json::to_string(&res.0).unwrap();
 
         assert!(!json.contains("super-secret-key"));
@@ -617,13 +730,22 @@ mod tests {
     #[tokio::test]
     async fn a_second_enabled_gateway_row_for_a_company_is_refused() {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
-        admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, true)))
-            .await
-            .unwrap();
+        admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, true)),
+        )
+        .await
+        .unwrap();
 
-        let second =
-            admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, true)))
-                .await;
+        let second = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, true)),
+        )
+        .await;
 
         assert!(second.is_err());
         let rows = db.list_payment_method_configs_for_company(1).await.unwrap();
@@ -633,35 +755,134 @@ mod tests {
     #[tokio::test]
     async fn a_second_gateway_row_is_allowed_when_disabled_or_for_another_company() {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
-        admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, true)))
-            .await
-            .unwrap();
+        admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, true)),
+        )
+        .await
+        .unwrap();
 
         assert!(
-            admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, false)))
-                .await
-                .is_ok()
+            admin_create_payment_method(
+                auth(),
+                lnvps_api_common::ClientInfo::default(),
+                State(state(&db)),
+                Json(gateway_request(1, false))
+            )
+            .await
+            .is_ok()
         );
         assert!(
-            admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(2, true)))
-                .await
-                .is_ok()
+            admin_create_payment_method(
+                auth(),
+                lnvps_api_common::ClientInfo::default(),
+                State(state(&db)),
+                Json(gateway_request(2, true))
+            )
+            .await
+            .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn payment_method_writes_are_audited_without_secrets() {
+        let mock = Arc::new(MockDb::default());
+        let db: Arc<dyn LNVpsDb> = mock.clone();
+        let id = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, false)),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .id;
+        let rename = UpdatePaymentMethodConfigRequest {
+            name: Some("Renamed".to_string()),
+            enabled: None,
+            config: None,
+            processing_fee_rate: None,
+            processing_fee_base: None,
+            processing_fee_currency: None,
+            min_amount: None,
+            min_amount_currency: None,
+            supported_currencies: None,
+        };
+        admin_update_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Path(id),
+            Json(rename),
+        )
+        .await
+        .unwrap();
+        admin_delete_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Path(id),
+        )
+        .await
+        .unwrap();
+
+        let log = mock.audit_log.lock().await;
+        let actions: Vec<_> = log.iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            [
+                "admin.payment_method.create",
+                "admin.payment_method.update",
+                "admin.payment_method.delete"
+            ]
+        );
+        assert_eq!(log[1].after_summary.as_deref(), Some("fields: name"));
+        let dump = format!("{log:?}");
+        assert!(!dump.contains("super-secret"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_audit_write_is_surfaced_on_payment_method_create() {
+        let mock = Arc::new(MockDb::default());
+        mock.fail_audit_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let db: Arc<dyn LNVpsDb> = mock.clone();
+        let res = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, false)),
+        )
+        .await;
+        assert!(res.is_err());
     }
 
     #[tokio::test]
     async fn enabling_a_second_gateway_row_is_refused() {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
-        admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, true)))
-            .await
-            .unwrap();
-        let spare =
-            admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, false)))
-                .await
-                .unwrap()
-                .0
-                .data
-                .id;
+        admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, true)),
+        )
+        .await
+        .unwrap();
+        let spare = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, false)),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .id;
         let enable = UpdatePaymentMethodConfigRequest {
             name: None,
             enabled: Some(true),
@@ -674,8 +895,14 @@ mod tests {
             supported_currencies: None,
         };
 
-        let res =
-            admin_update_payment_method(auth(), State(state(&db)), Path(spare), Json(enable)).await;
+        let res = admin_update_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Path(spare),
+            Json(enable),
+        )
+        .await;
 
         assert!(res.is_err());
         assert!(!db.get_payment_method_config(spare).await.unwrap().enabled);
@@ -689,7 +916,13 @@ mod tests {
             g.handles = vec![PaymentMethod::Paypal];
         }
 
-        let res = admin_create_payment_method(auth(), State(state(&db)), Json(req)).await;
+        let res = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(req),
+        )
+        .await;
 
         assert!(res.is_err());
     }
@@ -697,21 +930,31 @@ mod tests {
     #[tokio::test]
     async fn patching_a_gateway_row_keeps_its_secrets() {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
-        let id =
-            admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, false)))
-                .await
-                .unwrap()
-                .0
-                .data
-                .id;
+        let id = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, false)),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .id;
         let patch: UpdatePaymentMethodConfigRequest = serde_json::from_value(serde_json::json!({
             "config": {"type": "gateway", "handles": ["lightning", "onchain"]}
         }))
         .unwrap();
 
-        admin_update_payment_method(auth(), State(state(&db)), Path(id), Json(patch))
-            .await
-            .unwrap();
+        admin_update_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Path(id),
+            Json(patch),
+        )
+        .await
+        .unwrap();
 
         let stored = db.get_payment_method_config(id).await.unwrap();
         let gw = stored.get_provider_config().unwrap();
@@ -726,13 +969,17 @@ mod tests {
     #[tokio::test]
     async fn gateway_status_counts_only_this_companys_gateway_payments() {
         let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
-        let id =
-            admin_create_payment_method(auth(), State(state(&db)), Json(gateway_request(1, true)))
-                .await
-                .unwrap()
-                .0
-                .data
-                .id;
+        let id = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(gateway_request(1, true)),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .id;
 
         let status = admin_gateway_status(auth(), State(state(&db)), Path(id))
             .await
@@ -766,12 +1013,17 @@ mod tests {
         if let ProviderConfig::Gateway(g) = &mut req.config {
             g.url = "http://127.0.0.1:1".to_string();
         }
-        let id = admin_create_payment_method(auth(), State(state(&db)), Json(req))
-            .await
-            .unwrap()
-            .0
-            .data
-            .id;
+        let id = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(req),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .id;
 
         let res = admin_test_gateway(auth(), State(state(&db)), Path(id))
             .await
@@ -804,12 +1056,17 @@ mod tests {
         if let ProviderConfig::Gateway(g) = &mut req.config {
             g.url = server.uri();
         }
-        let id = admin_create_payment_method(auth(), State(state(&db)), Json(req))
-            .await
-            .unwrap()
-            .0
-            .data
-            .id;
+        let id = admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(state(&db)),
+            Json(req),
+        )
+        .await
+        .unwrap()
+        .0
+        .data
+        .id;
         admin_test_gateway(auth(), State(state(&db)), Path(id))
             .await
             .unwrap()

@@ -998,12 +998,15 @@ mod tests {
             disk_id: 1,
             mac_address: "aa:bb:cc:dd:ee:ff".to_string(),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         let ip_assigned = logger
@@ -1157,12 +1160,15 @@ mod tests {
             disk_id: 0,
             mac_address: "aa:bb:cc:dd:ee:ff".to_string(),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
         logger.log_vm_created(&vm, Some(1), None).await.unwrap();
         let history = logger.db.list_vm_history(42).await.unwrap();
@@ -1426,12 +1432,15 @@ mod tests {
             disk_id: 1,
             mac_address: "aa:bb:cc:dd:ee:ff".to_string(),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
         let mut new_vm = old_vm.clone();
         new_vm.image_id = 2;

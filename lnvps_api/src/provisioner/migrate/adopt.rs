@@ -3,7 +3,7 @@ use crate::provisioner::VmProvisioner;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use lnvps_api_common::{
-    IpPolicy, MigrationMethod, MigrationOptions, MigrationPlan, NetworkProvisioner,
+    GB, IpPolicy, MigrationMethod, MigrationOptions, MigrationPlan, NetworkProvisioner,
     VmHistoryLogger, VmRunningStates, load_migration_plan,
 };
 use lnvps_db::{Vm, VmHost, VmIpAssignment, VmMigration, VmMigrationState};
@@ -47,6 +47,10 @@ struct Ctx {
     target_created: bool,
 }
 
+fn human_bytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GB as f64)
+}
+
 impl VmProvisioner {
     pub async fn plan_vm_migration(
         &self,
@@ -54,7 +58,13 @@ impl VmProvisioner {
         target_host_id: u64,
         options: &MigrationOptions,
     ) -> Result<MigrationPlan> {
-        load_migration_plan(self.db(), vm_id, target_host_id, options).await
+        let mut plan = load_migration_plan(self.db(), vm_id, target_host_id, options).await?;
+        let vm = self.db().get_vm(vm_id).await?;
+        let target = self.db().get_host(target_host_id).await?;
+        if let Err(e) = self.ensure_migration_user_data(&vm, &target).await {
+            plan.refusals.push(e.to_string());
+        }
+        Ok(plan)
     }
 
     pub async fn migrate_vm_with(
@@ -68,6 +78,9 @@ impl VmProvisioner {
         if self.read_only() {
             bail!("Cant migrate VM's in read-only mode");
         }
+        let vm = self.db().get_vm(vm_id).await?;
+        let target = self.db().get_host(target_host_id).await?;
+        self.ensure_migration_user_data(&vm, &target).await?;
         let inherited_running = self.expire_stale_migration(vm_id).await?;
         let plan = self
             .plan_vm_migration(vm_id, target_host_id, options)
@@ -166,6 +179,7 @@ impl VmProvisioner {
         let vm = db.get_vm(plan.vm_id).await?;
         let source_host = db.get_host(plan.source_host_id).await?;
         let target_host = db.get_host(plan.target_host_id).await?;
+        self.ensure_migration_user_data(&vm, &target_host).await?;
         let target_disk_id = plan
             .target_disk_id
             .ok_or_else(|| anyhow!("plan has no target disk"))?;
@@ -252,6 +266,7 @@ impl VmProvisioner {
                     "source_host_id": ctx.source_host.id,
                     "target_host_id": ctx.target_host.id,
                     "bytes_copied": ctx.migration.bytes_copied,
+                    "bytes_sent": ctx.migration.bytes_sent,
                 })),
             )
             .await
@@ -344,6 +359,7 @@ impl VmProvisioner {
         let stream = DiskStream {
             size: expected,
             format: export.format,
+            sector_size: export.sector_size,
             reader,
         };
         let timeout = Duration::from_secs(ctx.options.transfer_timeout_secs(expected));
@@ -353,6 +369,7 @@ impl VmProvisioner {
             .map_err(|_| anyhow!("disk copy did not finish within {}s", timeout.as_secs()))??;
         let (sent, sent_sha) = probe.finish();
         ctx.migration.bytes_copied = sent;
+        ctx.migration.bytes_sent = Some(imported.data_bytes);
         ctx.migration.checksum = Some(sent_sha.clone());
         if sent != expected {
             bail!("source sent {sent} bytes, expected {expected}");
@@ -376,7 +393,11 @@ impl VmProvisioner {
         self.phase(
             ctx,
             "verified",
-            format!("Disk copied and verified ({sent} bytes, sha256 {sent_sha})"),
+            format!(
+                "Disk copied and verified ({} logical, {} sent, sha256 {sent_sha})",
+                human_bytes(sent),
+                human_bytes(imported.data_bytes)
+            ),
         )
         .await;
         Ok(())
@@ -517,6 +538,7 @@ impl VmProvisioner {
                     "ip_policy": ctx.options.ip_policy,
                     "reassigned": reassigned,
                     "bytes": ctx.migration.bytes_copied,
+                    "bytes_sent": ctx.migration.bytes_sent,
                     "sha256": ctx.migration.checksum,
                     "source_retained": ctx.migration.source_retained,
                 })),

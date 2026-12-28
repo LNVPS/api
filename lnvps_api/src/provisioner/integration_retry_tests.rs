@@ -223,12 +223,15 @@ mod tests {
             disk_id: 1,
             mac_address: "bc:24:11:00:00:01".to_string(),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         assert_eq!(failing_host.start_failures_remaining(), 2);
@@ -271,12 +274,15 @@ mod tests {
             disk_id: 1,
             mac_address: "bc:24:11:00:00:01".to_string(),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         assert_eq!(failing_host.stop_failures_remaining(), 1);
@@ -314,12 +320,15 @@ mod tests {
             disk_id: 1,
             mac_address: "bc:24:11:00:00:01".to_string(),
             ssh_host_keys: None,
+            user_data: None,
+            user_data_cleared: false,
             deleted: false,
             ref_code: None,
             disabled: false,
             fw_policy_in: None,
             fw_policy_out: None,
             admin_notes: None,
+            desired_running: false,
         };
 
         assert_eq!(failing_host.delete_failures_remaining(), 1);

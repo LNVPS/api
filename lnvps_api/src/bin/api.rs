@@ -429,8 +429,10 @@ async fn main() -> Result<(), Error> {
         );
         if settings.sanctions.enabled {
             tasks.push(
-                worker
-                    .spawn_job_interval(WorkJob::RefreshSanctionsLists, Duration::from_secs(86400)),
+                worker.spawn_job_interval(
+                    WorkJob::RefreshSanctionsLists,
+                    lnvps_api_common::sanctions::REFRESH_PERIOD,
+                ),
             );
             tasks.push(
                 worker.spawn_job_interval(WorkJob::RescreenHeldDeposits, Duration::from_secs(600)),
@@ -702,4 +704,25 @@ async fn bind_address(address: SocketAddr) -> std::io::Result<TcpListener> {
     socket.set_reuseaddr(true)?;
     socket.bind(address)?;
     socket.listen(1024)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sanctions_job_uses_the_shared_refresh_period() {
+        let source = include_str!("api.rs");
+        let wiring: Vec<&str> = source
+            .lines()
+            .skip_while(|l| !l.contains("WorkJob::RefreshSanctionsLists,"))
+            .take(2)
+            .collect();
+        assert!(!wiring.is_empty());
+        assert!(
+            wiring
+                .iter()
+                .any(|l| l.contains("sanctions::REFRESH_PERIOD")),
+            "{wiring:?}"
+        );
+        assert!(!wiring.iter().any(|l| l.contains("from_secs(86400)")));
+    }
 }

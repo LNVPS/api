@@ -21,6 +21,51 @@ pub struct ProvisionerConfig {
     /// address.
     #[serde(default)]
     pub marketplace: Option<MarketplaceLibvirtConfig>,
+    #[serde(default)]
+    pub autostart: AutostartConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct AutostartConfig {
+    pub retry_sweeps: u32,
+    pub backoff_after_failures: u32,
+    pub backoff_sweeps: u32,
+    pub starts_per_sweep: u32,
+    pub syncs_per_sweep: u32,
+    pub sync_sweeps: u32,
+}
+
+pub const VM_SWEEP_SECS: u64 = 30;
+pub const START_TASK_CAP_SECS: u64 = 300;
+pub const HOURLY_RETRY_SECS: u64 = 3600;
+
+impl Default for AutostartConfig {
+    fn default() -> Self {
+        Self {
+            retry_sweeps: (START_TASK_CAP_SECS / VM_SWEEP_SECS) as u32,
+            backoff_after_failures: 2,
+            backoff_sweeps: (HOURLY_RETRY_SECS / VM_SWEEP_SECS) as u32,
+            starts_per_sweep: 1,
+            syncs_per_sweep: 1,
+            sync_sweeps: (HOURLY_RETRY_SECS / VM_SWEEP_SECS) as u32,
+        }
+    }
+}
+
+impl AutostartConfig {
+    pub fn retry_secs(&self, failures: u32) -> u64 {
+        let sweeps = if failures >= self.backoff_after_failures {
+            self.backoff_sweeps
+        } else {
+            self.retry_sweeps
+        };
+        sweeps as u64 * VM_SWEEP_SECS
+    }
+
+    pub fn sync_secs(&self) -> u64 {
+        self.sync_sweeps as u64 * VM_SWEEP_SECS
+    }
 }
 
 /// LNVPS's client identity for marketplace nodes' libvirtd, and where the

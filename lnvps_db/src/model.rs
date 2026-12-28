@@ -1511,6 +1511,9 @@ pub struct Vm {
     pub subscription_line_item_id: u64,
     /// Users ssh-key assigned to this VM (None once the VM is deleted)
     pub ssh_key_id: Option<u64>,
+    pub user_data: Option<EncryptedString>,
+    /// This VM once had a script that was erased, so its host may still hold a copy.
+    pub user_data_cleared: bool,
     /// The [VmHostDisk] this VM is on
     pub disk_id: u64,
     /// Network MAC address
@@ -1530,6 +1533,7 @@ pub struct Vm {
     pub fw_policy_out: Option<VmFirewallPolicy>,
     /// Free-form admin-only notes about this VM (not exposed to the customer)
     pub admin_notes: Option<String>,
+    pub desired_running: bool,
 }
 
 #[derive(FromRow, Clone, Debug, Default)]
@@ -2049,6 +2053,10 @@ pub fn onchain_address_hash(address: &str) -> Vec<u8> {
 }
 
 impl SubscriptionPayment {
+    pub fn is_collecting(&self) -> bool {
+        !self.is_paid && self.status == PaymentStatus::Collecting
+    }
+
     pub fn onchain_receive_address(&self) -> Option<String> {
         match self.payment_method {
             PaymentMethod::OnChain => Some(self.external_data.as_str().to_string()),
@@ -2907,6 +2915,22 @@ pub enum PaymentMethod {
     Gateway,
 }
 
+impl PaymentMethod {
+    pub const ALL: [PaymentMethod; 7] = [
+        PaymentMethod::Lightning,
+        PaymentMethod::Revolut,
+        PaymentMethod::Paypal,
+        PaymentMethod::Stripe,
+        PaymentMethod::OnChain,
+        PaymentMethod::FixedFloat,
+        PaymentMethod::Gateway,
+    ];
+
+    pub fn api_name(&self) -> String {
+        self.to_string().to_lowercase()
+    }
+}
+
 #[derive(Type, Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u16)]
 pub enum PaymentType {
@@ -3542,6 +3566,14 @@ impl AdminAction {
 // Subscription Billing System - Recurring services (LIR, ASN, etc.)
 // ============================================================================
 
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PaymentStatus {
+    #[default]
+    Pending = 0,
+    Collecting = 1,
+}
+
 /// Subscription payment type (Purchase or Renewal)
 #[derive(Type, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[repr(u16)]
@@ -3856,6 +3888,8 @@ pub struct SubscriptionPayment {
     /// [`RenewalSource`].
     #[sqlx(default)]
     pub renewal_source: Option<RenewalSource>,
+    #[sqlx(default)]
+    pub status: PaymentStatus,
 }
 
 /// One subscription due to renew, with everything needed to say whether it
@@ -4070,6 +4104,7 @@ mod tests {
             tax_evidence: None,
             tax_breakdown: None,
             refunded_payment_id: None,
+            status: Default::default(),
             renewal_source: None,
         };
         assert_eq!(
@@ -4778,6 +4813,25 @@ mod tests {
         }
         assert_eq!(PaymentMethod::OnChain.to_string(), "OnChain");
         assert!(PaymentMethod::from_str("bogus").is_err());
+    }
+
+    #[test]
+    fn test_payment_method_all_lists_every_variant_with_a_parsable_name() {
+        fn slot(m: PaymentMethod) -> usize {
+            match m {
+                PaymentMethod::Lightning => 0,
+                PaymentMethod::Revolut => 1,
+                PaymentMethod::Paypal => 2,
+                PaymentMethod::Stripe => 3,
+                PaymentMethod::OnChain => 4,
+                PaymentMethod::FixedFloat => 5,
+                PaymentMethod::Gateway => 6,
+            }
+        }
+        for (i, m) in PaymentMethod::ALL.iter().enumerate() {
+            assert_eq!(slot(*m), i);
+            assert_eq!(PaymentMethod::from_str(&m.api_name()).unwrap(), *m);
+        }
     }
 
     #[test]
@@ -6442,6 +6496,7 @@ pub struct VmMigration {
     pub source_was_running: bool,
     pub flipped: bool,
     pub bytes_copied: u64,
+    pub bytes_sent: Option<u64>,
     pub checksum: Option<String>,
     pub error: Option<String>,
     pub initiated_by: Option<u64>,
