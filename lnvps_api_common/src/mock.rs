@@ -54,6 +54,7 @@ pub const MOCK_READ_ONLY_ROLE: u64 = 1001;
 pub struct MockDb {
     pub regions: Arc<Mutex<HashMap<u64, Region>>>,
     pub hosts: Arc<Mutex<HashMap<u64, VmHost>>>,
+    pub list_hosts_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub host_disks: Arc<Mutex<HashMap<u64, VmHostDisk>>>,
     pub users: Arc<Mutex<HashMap<u64, User>>>,
     pub user_ssh_keys: Arc<Mutex<HashMap<u64, UserSshKey>>>,
@@ -523,6 +524,7 @@ impl Default for MockDb {
             regions: Arc::new(Mutex::new(regions)),
             ip_range: Arc::new(Mutex::new(ip_ranges)),
             hosts: Arc::new(Mutex::new(hosts)),
+            list_hosts_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             host_disks: Arc::new(Mutex::new(host_disks)),
             cost_plans: Arc::new(Mutex::new(cost_plans)),
             templates: Arc::new(Mutex::new(templates)),
@@ -1665,6 +1667,8 @@ impl LNVpsDbBase for MockDb {
     }
 
     async fn list_hosts(&self) -> DbResult<Vec<VmHost>> {
+        self.list_hosts_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let hosts = self.hosts.lock().await;
         let regions = self.regions.lock().await;
         // Mirrors the SQL: a host in a disabled region is not a placement

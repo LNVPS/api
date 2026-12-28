@@ -3966,8 +3966,10 @@ POST /api/admin/v1/abuse/challenges/{id}/decision
 ```
 
 - **Open a case** (`abuse::create`): `vm_id`, `kind` (`abuse`, `illegal_content`, `copyright_ca`), `reported_ip`,
-  `incident_at`, `reporter_email`, `summary`, `proceedings_started`. The customer is taken from the VM. A reporter email
-  gets a receipt. Each case reports `report_count_for_service`, the number of cases on the same VM, so repeats count.
+  `incident_at`, `reporter_email`, `summary`, `proceedings_started`. The customer is taken from the VM and is emailed
+  (and messaged on their chosen channels) that a report was received, with the case number and `summary`, so write the
+  summary for the customer to read and leave reporter details out of it. A reporter email gets a receipt. Each case
+  reports `report_count_for_service`, the number of cases on the same VM, so repeats count.
 - **Record an action** (`abuse::update`): `kind`, `reason`, `facts`, `legal_basis`, `followed_report`,
   `notice_withheld`. `suspended` and `terminated` disable the VM and queue a reconfigure; `reinstated` re-enables it.
   Unless `notice_withheld` is set (text saying why the law requires it) or the kind is `no_action`, the customer is
