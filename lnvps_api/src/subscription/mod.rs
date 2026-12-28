@@ -6638,3 +6638,34 @@ mod credit_tests {
         assert!(sub.credit_covers_renewal(sub_id).await.unwrap());
     }
 }
+
+#[cfg(test)]
+mod customer_paid_tests {
+    use super::*;
+
+    #[test]
+    fn only_interactive_lightning_and_onchain_requests_are_customer_paid() {
+        let interactive = RenewMode::default();
+        let saved = RenewMode::Saved { method_id: None };
+        for (method, customer_paid) in [
+            (PaymentMethod::Lightning, true),
+            (PaymentMethod::OnChain, true),
+            (PaymentMethod::Revolut, false),
+            (PaymentMethod::Paypal, false),
+            (PaymentMethod::Stripe, false),
+            (PaymentMethod::FixedFloat, false),
+            (PaymentMethod::Gateway, false),
+        ] {
+            assert_eq!(
+                is_customer_paid_request(method, &interactive, None),
+                customer_paid
+            );
+            assert!(!is_customer_paid_request(method, &saved, None));
+            assert!(!is_customer_paid_request(
+                method,
+                &interactive,
+                Some("CODE")
+            ));
+        }
+    }
+}
