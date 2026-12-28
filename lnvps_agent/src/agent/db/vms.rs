@@ -514,7 +514,7 @@ mod tests {
         assert!(err.to_string().contains("not available in this session"));
     }
 
-    /// VM details name the host kind but must never expose its credentials.
+    /// VM details name the host but must never expose its credentials.
     ///
     /// The host is seeded with real secret values, so this fails on a value
     /// leak as well as on the whole struct being serialised.
@@ -534,7 +534,6 @@ mod tests {
             .await
             .unwrap();
 
-        // The host is identified by kind only; its name is internal.
         assert!(out.contains("\"host\""));
         for leaked in [
             "SECRET-HOST-API-TOKEN",

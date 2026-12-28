@@ -290,8 +290,6 @@ impl DbToolExecutor {
         })
     }
 
-    /// The largest custom spec the region's hosts can take right now, as
-    /// `(cpu cores, memory GB)`. `None` when the region has no room at all.
     async fn largest_available_custom(
         &self,
         pricing: &VmCustomPricing,
