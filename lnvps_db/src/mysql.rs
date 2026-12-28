@@ -27,7 +27,7 @@ use crate::{LNVPSNostrDb, NostrDomain, NostrDomainHandle};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
-use sqlx::{Executor, MySqlPool, QueryBuilder, Row};
+use sqlx::{Connection, Executor, MySqlPool, QueryBuilder, Row};
 
 /// Conversation row plus its message counters, shared by the by-id read and the
 /// listing so the two can never drift in what they report.
@@ -2202,14 +2202,15 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn append_audit(&self, entry: NewAuditEntry) -> DbResult<AuditEntry> {
-        let mut tx = self.db.begin().await?;
+        let mut conn = self.db.acquire().await?;
         let locked: Option<i64> = sqlx::query_scalar("select get_lock('lnvps_audit_log', 10)")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?;
         if locked != Some(1) {
             return Err(anyhow::anyhow!("could not lock the audit log").into());
         }
         let result = async {
+            let mut tx = conn.begin().await?;
             let tail: Option<(u64, String)> =
                 sqlx::query_as("select id, hash from audit_log order by id desc limit 1")
                     .fetch_optional(&mut *tx)
@@ -2243,15 +2244,16 @@ impl LNVpsDbBase for LNVpsDbMysql {
             .bind(&sealed.hash)
             .execute(&mut *tx)
             .await?;
+            // Commit before the lock is released, or the next writer still reads
+            // the old tail.
+            tx.commit().await?;
             Ok::<_, sqlx::Error>(sealed)
         }
         .await;
         let _ = sqlx::query("select release_lock('lnvps_audit_log')")
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await;
-        let sealed = result?;
-        tx.commit().await?;
-        Ok(sealed)
+        Ok(result?)
     }
 
     async fn list_audit(
