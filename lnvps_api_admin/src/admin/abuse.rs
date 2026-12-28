@@ -214,6 +214,18 @@ pub fn statement_of_reasons(action: &AbuseAction, kind_label: &str) -> String {
     )
 }
 
+pub fn abuse_case_opened(case: &AbuseCase) -> String {
+    let service = match case.vm_id {
+        Some(id) => format!("service VM {id}"),
+        None => "your service".to_string(),
+    };
+    format!(
+        "We have received a report about {service} and opened case {id}.\n\nSummary: {summary}\n\nNo decision has been made. If you want to tell us your side, reply to this email.\n\nLNVPS, Apex Strata Ltd",
+        id = case.id,
+        summary = case.summary,
+    )
+}
+
 async fn report_count(this: &RouterState, case: &AbuseCase) -> Result<u64, ApiError> {
     let Some(vm_id) = case.vm_id else {
         return Ok(0);
@@ -251,6 +263,17 @@ async fn admin_create_case(
     };
     let id = this.db.insert_abuse_case(&case).await?;
     let stored = this.db.get_abuse_case(id).await?;
+    if let Some(user_id) = stored.user_id {
+        this.work_commander
+            .send(WorkJob::SendAbuseNotice {
+                user_id,
+                subject: format!("An abuse case is open about your LNVPS service (case {id})"),
+                message: abuse_case_opened(&stored),
+                action_id: None,
+            })
+            .await
+            .map_err(|e| ApiError::new(format!("Recorded, but failed to queue notice: {e}")))?;
+    }
     if let Some(to) = stored
         .reporter_email
         .clone()
@@ -589,11 +612,22 @@ mod tests {
     }
 
     async fn open_case(f: &Fixture, reporter: Option<&str>, kind: AbuseCaseKind) -> u64 {
+        let id = create_case(f, Some(f.vm_id), reporter, kind).await;
+        drain(&f.jobs).await;
+        id
+    }
+
+    async fn create_case(
+        f: &Fixture,
+        vm_id: Option<u64>,
+        reporter: Option<&str>,
+        kind: AbuseCaseKind,
+    ) -> u64 {
         let Json(rsp) = admin_create_case(
             all(),
             State(f.this.clone()),
             Json(CreateCaseRequest {
-                vm_id: Some(f.vm_id),
+                vm_id,
                 kind,
                 reported_ip: Some("203.0.113.9".to_string()),
                 incident_at: None,
@@ -621,21 +655,76 @@ mod tests {
     #[tokio::test]
     async fn opening_a_case_links_the_customer_and_confirms_receipt() {
         let f = fixture().await;
-        let id = open_case(&f, Some("reporter@example.com"), AbuseCaseKind::Abuse).await;
+        let id = create_case(
+            &f,
+            Some(f.vm_id),
+            Some("reporter@example.com"),
+            AbuseCaseKind::Abuse,
+        )
+        .await;
         let case = f.db.get_abuse_case(id).await.unwrap();
         assert_eq!(case.user_id, Some(f.user_id));
-        let jobs = drain(&f.jobs).await;
-        assert!(matches!(
-            &jobs[0],
+        assert!(drain(&f.jobs).await.iter().any(|j| matches!(
+            j,
             WorkJob::SendAbuseReporterEmail { to, .. } if to == "reporter@example.com"
-        ));
+        )));
+    }
+
+    #[tokio::test]
+    async fn opening_a_case_notifies_the_vm_owner() {
+        let f = fixture().await;
+        let id = create_case(
+            &f,
+            Some(f.vm_id),
+            Some("reporter@example.com"),
+            AbuseCaseKind::Abuse,
+        )
+        .await;
+        let notices: Vec<_> = drain(&f.jobs)
+            .await
+            .into_iter()
+            .filter_map(|j| match j {
+                WorkJob::SendAbuseNotice {
+                    user_id,
+                    subject,
+                    message,
+                    action_id,
+                } => Some((user_id, subject, message, action_id)),
+                _ => None,
+            })
+            .collect();
+        let [(user_id, subject, message, action_id)] = notices.as_slice() else {
+            panic!("expected one notice, got {notices:?}");
+        };
+        assert_eq!(*user_id, f.user_id);
+        assert_eq!(*action_id, None);
+        assert!(subject.contains(&format!("case {id}")));
+        assert!(message.contains(&format!("service VM {}", f.vm_id)));
+        assert!(message.contains(&format!("case {id}")));
+        assert!(message.contains("port scanning"));
+        assert!(message.contains("No decision has been made"));
+        assert!(message.contains("reply to this email"));
+        assert!(!message.contains("reporter@example.com"));
+        assert!(!message.contains("203.0.113.9"));
+    }
+
+    #[tokio::test]
+    async fn a_case_with_no_vm_queues_no_notice() {
+        let f = fixture().await;
+        create_case(&f, None, None, AbuseCaseKind::Abuse).await;
+        assert!(drain(&f.jobs).await.is_empty());
     }
 
     #[tokio::test]
     async fn a_case_without_a_reporter_email_sends_no_receipt() {
         let f = fixture().await;
-        open_case(&f, None, AbuseCaseKind::Abuse).await;
-        assert!(drain(&f.jobs).await.is_empty());
+        create_case(&f, Some(f.vm_id), None, AbuseCaseKind::Abuse).await;
+        assert!(
+            !drain(&f.jobs)
+                .await
+                .iter()
+                .any(|j| matches!(j, WorkJob::SendAbuseReporterEmail { .. }))
+        );
     }
 
     #[tokio::test]
