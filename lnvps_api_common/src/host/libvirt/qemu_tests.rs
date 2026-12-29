@@ -1052,6 +1052,53 @@ async fn vlan_requires_an_explicitly_vlan_aware_bridge() -> Result<()> {
     Ok(())
 }
 
+/// Reinstall relies on this to drop an erased script and the old SSH key.
+#[tokio::test]
+#[ignore]
+async fn refresh_cloud_init_overwrites_the_existing_seed() -> Result<()> {
+    let host = host()?;
+    let mut info = vm_info(next_vm_id());
+    let name = seed_volume(info.vm.id);
+
+    let result = async {
+        let script = format!("#!/bin/sh\n# {}\n", "a".repeat(15 * 1024));
+        for user_data in [Some(script.into()), None] {
+            info.vm.user_data = user_data;
+            host.refresh_cloud_init(&info).await?;
+
+            let name = name.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let download = host.conn.run(move |c| {
+                let pool = storage::find_pool(c, &pool())?;
+                let volume = storage::find_volume(&pool, &name)?
+                    .ok_or_else(|| OpError::Fatal(anyhow!("seed volume {name} is missing")))?;
+                let size = volume
+                    .info()
+                    .map_err(|e| map_virt_error("storage_vol_info", e))?
+                    .capacity;
+                storage::download_volume(c, &volume, size, &tx)
+            });
+            let read = async {
+                let mut seed = Vec::new();
+                while let Some(chunk) = rx.recv().await {
+                    seed.extend(chunk?);
+                }
+                Ok::<_, std::io::Error>(seed)
+            };
+            let (downloaded, seed) = tokio::join!(download, read);
+            downloaded?;
+            anyhow::ensure!(
+                seed? == LibVirtHost::build_seed_image(&info)?,
+                "the stored seed doesn't match the current config"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    host.delete_volume_everywhere(name).await?;
+    result
+}
+
 #[tokio::test]
 #[ignore]
 async fn a_stopped_domain_disk_exports_byte_for_byte() -> Result<()> {

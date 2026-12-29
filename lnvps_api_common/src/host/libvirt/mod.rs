@@ -255,6 +255,10 @@ impl LibVirtHost {
 
 #[async_trait::async_trait]
 impl VmHostClient for LibVirtHost {
+    async fn supports_user_data(&self) -> OpResult<bool> {
+        Ok(true)
+    }
+
     async fn get_info(&self) -> OpResult<VmHostInfo> {
         self.conn
             .run(|c| {
@@ -839,6 +843,11 @@ impl VmHostClient for LibVirtHost {
             .await
     }
 
+    async fn refresh_cloud_init(&self, cfg: &FullVmInfo) -> OpResult<()> {
+        self.write_seed(cfg).await?;
+        Ok(())
+    }
+
     async fn resize_disk(&self, cfg: &FullVmInfo) -> OpResult<()> {
         let resources = cfg.resources().map_err(OpError::Fatal)?;
         let disk_pool = cfg.disk.name.clone();
@@ -1262,6 +1271,68 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn user_data_is_supported() -> Result<()> {
+        assert!(host()?.supports_user_data().await?);
+        Ok(())
+    }
+
+    #[test]
+    fn seed_image_carries_script_and_preserves_no_script_document() -> Result<()> {
+        let mut info = vm_info();
+        let original = LibVirtHost::build_seed_image(&info)?;
+        let config = cloud_init::user_data(&info)?;
+        assert!(
+            original
+                .windows(config.len())
+                .any(|bytes| bytes == config.as_bytes())
+        );
+        info.vm.user_data = Some("#!/bin/sh\necho seed-script".into());
+        let scripted = LibVirtHost::build_seed_image(&info)?;
+        let document = cloud_init::user_data(&info)?;
+        assert!(
+            scripted
+                .windows(document.len())
+                .any(|bytes| bytes == document.as_bytes())
+        );
+        assert!(document.contains("Content-Type: text/x-shellscript-per-once; charset=\"utf-8\""));
+        assert!(document.contains("Content-Transfer-Encoding: base64"));
+        info.vm.user_data = None;
+        assert_eq!(original, LibVirtHost::build_seed_image(&info)?);
+        Ok(())
+    }
+
+    /// The mock driver can't store the new seed. The old one, which may hold an
+    /// erased script, must be gone even then. `qemu_tests` checks the contents.
+    #[tokio::test]
+    async fn refresh_cloud_init_never_leaves_the_old_seed() -> Result<()> {
+        let host = host()?;
+        let mut info = vm_info();
+        info.vm.id = 424_247;
+        let volume = seed_volume(info.vm.id);
+        let old = xml::VolumeXML::new(&volume, 4096, VolumeFormat::Raw).to_xml()?;
+        host.conn
+            .run(move |c| {
+                let pool = storage::find_pool(c, "default-pool")?;
+                virt::storage_vol::StorageVol::create_xml(&pool, &old, 0)
+                    .map_err(|e| map_virt_error("create_storage_vol", e))?;
+                Ok(())
+            })
+            .await?;
+
+        assert!(host.refresh_cloud_init(&info).await.is_err());
+
+        let left = host
+            .conn
+            .run(move |c| {
+                let pool = storage::find_pool(c, "default-pool")?;
+                Ok(storage::find_volume(&pool, &volume)?.is_some())
+            })
+            .await?;
+        assert!(!left);
+        Ok(())
+    }
+
     #[test]
     fn seed_image_is_reproducible() -> Result<()> {
         let info = vm_info();
@@ -1381,7 +1452,9 @@ mod tests {
         }
     }
 
-    fn recording_host(fail_with: Option<virt::error::ErrorNumber>) -> Result<(LibVirtHost, Arc<RecordingNwFilters>)> {
+    fn recording_host(
+        fail_with: Option<virt::error::ErrorNumber>,
+    ) -> Result<(LibVirtHost, Arc<RecordingNwFilters>)> {
         let fake = Arc::new(RecordingNwFilters {
             fail_with,
             ..Default::default()
