@@ -194,9 +194,7 @@ impl Args {
         for row in rows {
             let config = scruple_config(&row).context("Invalid Scruple configuration")?;
             scruple_client_config(&config)?;
-            let (_, used) = db
-                .list_scruple_addresses(row.company_id, 1, 0)
-                .await?;
+            let (_, used) = db.list_scruple_addresses(row.company_id, 1, 0).await?;
             self.print(
                 "payment_method",
                 json!({

@@ -52,12 +52,8 @@ async fn scruple_wallet_addresses_and_deposits_round_trip() {
         .get(0);
     assert!(stored.starts_with("ENC1:") && !stored.contains("horse"));
 
-    let reserved =
-        futures::future::join_all((0..20).map(|_| db.reserve_scruple_index(1))).await;
-    let mut indexes: Vec<u32> = reserved
-        .into_iter()
-        .map(|i| i.unwrap().unwrap())
-        .collect();
+    let reserved = futures::future::join_all((0..20).map(|_| db.reserve_scruple_index(1))).await;
+    let mut indexes: Vec<u32> = reserved.into_iter().map(|i| i.unwrap().unwrap()).collect();
     indexes.sort();
     assert_eq!(indexes, (0..20).collect::<Vec<_>>());
 

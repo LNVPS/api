@@ -329,7 +329,14 @@ mod tests {
             assert!(out.status.success(), "scruple {} failed", args[1]);
             String::from_utf8_lossy(&out.stdout).to_string()
         };
-        run(&["wallet", "recover", "--wallet", wallet, "--mnemonic", mnemonic]);
+        run(&[
+            "wallet",
+            "recover",
+            "--wallet",
+            wallet,
+            "--mnemonic",
+            mnemonic,
+        ]);
         let network = env("SCRUPLE_E2E_NETWORK");
         let listed = run(&["wallet", "list", "--network", &network, "--wallet", wallet]);
         for address in paid {

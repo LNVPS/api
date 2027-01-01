@@ -553,10 +553,7 @@ mod tests {
             .unwrap()
             .next_index = SCRUPLE_ISSUE_WINDOW;
         assert_eq!(db.reserve_scruple_index(1).await.unwrap(), None);
-        let e = providers
-            .new_order(1, 9, &[2; 32], 1000)
-            .await
-            .unwrap_err();
+        let e = providers.new_order(1, 9, &[2; 32], 1000).await.unwrap_err();
         assert!(e.to_string().contains("No unused"), "{e}");
         db.insert_scruple_deposit(&ScrupleDeposit {
             scruple_address_id: 1,
