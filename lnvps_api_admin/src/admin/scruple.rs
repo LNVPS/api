@@ -5,19 +5,18 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use lnvps_api_common::{
-    ApiData, ApiError, ApiPaginatedData, ApiPaginatedResult, ApiResult, format_grains,
-    scruple_available, scruple_config, scruple_provider,
+    ApiData, ApiError, ApiPaginatedData, ApiPaginatedResult, ApiResult, ScrupleRestore,
+    format_grains, restore_scruple_wallet, scruple_addresses_left, scruple_available,
+    scruple_config, scruple_provider,
 };
 use lnvps_db::{
     AdminAction, AdminResource, PaymentMethodConfig, ScrupleAddress, ScrupleDeposit,
     ScrupleDepositStatus, ScrupleProviderConfig,
 };
-use payments_rs::onchain::{ScrupleAddress as ParsedAddress, ScrupleNetwork};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
-pub const MANUAL_REFUND_NOTICE: &str = "Scruple refunds are manual: the server only watches addresses and holds no key. \
-     Send the XSL from the offline wallet, then record the refund on the payment.";
+pub const MANUAL_REFUND_NOTICE: &str = "Scruple refunds are manual: the server never sends XSL. \
+     Send it from a Scruple wallet recovered with the recovery phrase, then record the refund on the payment.";
 
 pub fn router() -> Router<RouterState> {
     Router::new()
@@ -30,8 +29,12 @@ pub fn router() -> Router<RouterState> {
             get(admin_list_scruple_addresses),
         )
         .route(
-            "/api/admin/v1/payment_methods/{id}/scruple/addresses/import",
-            post(admin_import_scruple_addresses),
+            "/api/admin/v1/payment_methods/{id}/scruple/seed/backup",
+            post(admin_backup_scruple_seed),
+        )
+        .route(
+            "/api/admin/v1/payment_methods/{id}/scruple/seed/restore",
+            post(admin_restore_scruple_seed),
         )
         .route(
             "/api/admin/v1/payment_methods/{id}/scruple/deposits",
@@ -53,7 +56,9 @@ pub struct AdminScrupleStatus {
     pub available: bool,
     pub enabled: bool,
     pub price_msat: Option<u64>,
-    pub free_addresses: u64,
+    pub has_seed: bool,
+    pub addresses_left: Option<u32>,
+    pub next_index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<AdminScrupleServer>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,11 +68,11 @@ pub struct AdminScrupleStatus {
 
 #[derive(Serialize)]
 pub struct AdminScrupleAddress {
+    pub derivation_index: u32,
     pub address: String,
     pub created: DateTime<Utc>,
-    pub assigned: Option<DateTime<Utc>>,
     pub user_id: Option<u64>,
-    pub reference: Option<String>,
+    pub reference: String,
     pub price_msat: Option<u64>,
     pub quoted_grains: Option<u64>,
     pub quote_expires: Option<DateTime<Utc>>,
@@ -76,11 +81,11 @@ pub struct AdminScrupleAddress {
 impl From<ScrupleAddress> for AdminScrupleAddress {
     fn from(a: ScrupleAddress) -> Self {
         Self {
+            derivation_index: a.derivation_index,
             address: a.address,
             created: a.created,
-            assigned: a.assigned,
             user_id: a.user_id,
-            reference: a.reference.map(hex::encode),
+            reference: hex::encode(a.reference),
             price_msat: a.price_msat,
             quoted_grains: a.quoted_grains,
             quote_expires: a.quote_expires,
@@ -119,23 +124,21 @@ impl From<ScrupleDeposit> for AdminScrupleDeposit {
     }
 }
 
-#[derive(Deserialize)]
-pub struct ImportAddressesRequest {
-    pub addresses: Vec<String>,
+#[derive(Serialize)]
+pub struct ScrupleSeedBackup {
+    pub mnemonic: String,
+    pub next_index: u32,
 }
 
-#[derive(Serialize, Debug, PartialEq, Eq)]
-pub struct ImportAddressesResult {
-    pub imported: u64,
-    pub already_known: u64,
-    pub used_on_chain: Vec<String>,
+#[derive(Deserialize)]
+pub struct RestoreSeedRequest {
+    pub mnemonic: String,
 }
 
 #[derive(Deserialize)]
 struct AddressQuery {
     limit: Option<u64>,
     offset: Option<u64>,
-    assigned: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -155,25 +158,14 @@ async fn load(
     Ok((row, config))
 }
 
-pub fn parse_addresses(
-    addresses: &[String],
-    network: ScrupleNetwork,
-) -> anyhow::Result<Vec<ParsedAddress>> {
-    let mut seen = HashSet::new();
-    let mut ret = Vec::new();
-    for raw in addresses.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
-        let a: ParsedAddress = raw.parse()?;
-        anyhow::ensure!(
-            a.network() == network,
-            "{raw} is a {} address, this payment method is on {network}",
-            a.network()
-        );
-        if seen.insert(a.clone()) {
-            ret.push(a);
-        }
+async fn require_seed_access(auth: &AdminAuth, this: &RouterState) -> Result<(), ApiError> {
+    auth.require_permission(AdminResource::PaymentMethodConfig, AdminAction::Update)?;
+    if !auth.is_super_admin(&this.db).await? {
+        return Err(ApiError::forbidden(
+            "Only a super admin can handle the Scruple recovery phrase",
+        ));
     }
-    anyhow::ensure!(!ret.is_empty(), "No addresses given");
-    Ok(ret)
+    auth.require_step_up()
 }
 
 async fn admin_scruple_status(
@@ -197,54 +189,71 @@ async fn admin_scruple_status(
         ),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
+    let wallet = this.db.get_scruple_wallet(row.company_id).await?;
     ApiData::ok(AdminScrupleStatus {
         available: scruple_available(this.db.as_ref(), &row).await,
         enabled: row.enabled,
         price_msat: config.price_msat,
-        free_addresses: this.db.count_free_scruple_addresses(row.company_id).await?,
+        has_seed: wallet.is_some(),
+        addresses_left: scruple_addresses_left(this.db.as_ref(), row.company_id).await?,
+        next_index: wallet.map(|w| w.next_index),
         server,
         error,
         refunds: MANUAL_REFUND_NOTICE.to_string(),
     })
 }
 
-async fn admin_import_scruple_addresses(
+async fn admin_backup_scruple_seed(
     auth: AdminAuth,
     client: lnvps_api_common::ClientInfo,
     State(this): State<RouterState>,
     Path(id): Path<u64>,
-    Json(req): Json<ImportAddressesRequest>,
-) -> ApiResult<ImportAddressesResult> {
-    auth.require_permission(AdminResource::PaymentMethodConfig, AdminAction::Update)?;
-    let (row, config) = load(&this, id).await?;
-    let addresses = parse_addresses(&req.addresses, config.network.parse()?)?;
-    let used = scruple_provider(this.db.clone(), row.company_id, &config)?
-        .used_addresses(&addresses)
-        .await?;
-    let unused: Vec<String> = addresses
-        .iter()
-        .map(|a| a.to_string())
-        .filter(|a| !used.contains(a))
-        .collect();
-    let imported = this
+) -> ApiResult<ScrupleSeedBackup> {
+    require_seed_access(&auth, &this).await?;
+    let (row, _) = load(&this, id).await?;
+    let wallet = this
         .db
-        .insert_scruple_addresses(row.company_id, &unused)
-        .await?;
+        .get_scruple_wallet(row.company_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No Scruple seed has been generated yet"))?;
     super::payment_methods::audit_payment_method(
         &this,
         &auth,
         &client,
-        "admin.payment_method.scruple_import",
+        "admin.payment_method.scruple_seed_backup",
         id,
         None,
-        Some(format!("{imported} addresses")),
+        None,
     )
     .await?;
-    ApiData::ok(ImportAddressesResult {
-        imported,
-        already_known: unused.len() as u64 - imported,
-        used_on_chain: used,
+    ApiData::ok(ScrupleSeedBackup {
+        mnemonic: wallet.seed.as_str().to_string(),
+        next_index: wallet.next_index,
     })
+}
+
+async fn admin_restore_scruple_seed(
+    auth: AdminAuth,
+    client: lnvps_api_common::ClientInfo,
+    State(this): State<RouterState>,
+    Path(id): Path<u64>,
+    Json(req): Json<RestoreSeedRequest>,
+) -> ApiResult<ScrupleRestore> {
+    require_seed_access(&auth, &this).await?;
+    let (row, config) = load(&this, id).await?;
+    let restored =
+        restore_scruple_wallet(this.db.clone(), row.company_id, &config, &req.mnemonic).await?;
+    super::payment_methods::audit_payment_method(
+        &this,
+        &auth,
+        &client,
+        "admin.payment_method.scruple_seed_restore",
+        id,
+        None,
+        Some(format!("next index {}", restored.next_index)),
+    )
+    .await?;
+    ApiData::ok(restored)
 }
 
 async fn admin_list_scruple_addresses(
@@ -259,7 +268,7 @@ async fn admin_list_scruple_addresses(
     let offset = q.offset.unwrap_or(0);
     let (rows, total) = this
         .db
-        .list_scruple_addresses(row.company_id, q.assigned, limit, offset)
+        .list_scruple_addresses(row.company_id, limit, offset)
         .await?;
     ApiPaginatedData::ok(
         rows.into_iter().map(Into::into).collect(),
@@ -297,28 +306,6 @@ mod tests {
 
     const TESTNET: &str = "txsl1pcm9v2xan9ge4pra3c3gh5tvy9qf6776rns37vzvdkr9prxt47j2qau67fm";
 
-    fn list(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn addresses_are_trimmed_and_deduplicated() {
-        let padded = format!("  {TESTNET} ");
-        let got = parse_addresses(&list(&[&padded, "", TESTNET]), ScrupleNetwork::Testnet).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].to_string(), TESTNET);
-    }
-
-    #[test]
-    fn typos_other_networks_and_empty_lists_are_refused() {
-        let typo = TESTNET.replace("pcm9", "pcm8");
-        for bad in [list(&[&typo]), list(&["", " "]), vec![]] {
-            assert!(parse_addresses(&bad, ScrupleNetwork::Testnet).is_err());
-        }
-        let e = parse_addresses(&list(&[TESTNET]), ScrupleNetwork::Mainnet).unwrap_err();
-        assert!(e.to_string().contains("testnet"), "{e}");
-    }
-
     #[test]
     fn rows_are_shown_in_hex_and_decimals() {
         let d = AdminScrupleDeposit::from(ScrupleDeposit {
@@ -333,7 +320,7 @@ mod tests {
         assert_eq!(d.reference.as_deref(), Some("ffff"));
         let a = AdminScrupleAddress::from(ScrupleAddress {
             address: TESTNET.into(),
-            reference: Some(vec![1]),
+            reference: vec![1],
             ..Default::default()
         });
         assert_eq!(a.reference.as_deref(), Some("01"));

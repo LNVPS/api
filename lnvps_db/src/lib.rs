@@ -1746,28 +1746,42 @@ pub trait LNVpsDbBase: Send + Sync {
         note: &str,
     ) -> DbResult<Option<u64>>;
 
-    async fn insert_scruple_addresses(
+    async fn create_scruple_wallet(
         &self,
         company_id: u64,
-        addresses: &[String],
-    ) -> DbResult<u64>;
+        seed: &EncryptedString,
+        paid_index: u32,
+        floor_index: u32,
+    ) -> DbResult<bool>;
 
-    async fn assign_scruple_address(
+    async fn get_scruple_wallet(&self, company_id: u64) -> DbResult<Option<ScrupleWallet>>;
+
+    async fn advance_scruple_wallet(
         &self,
         company_id: u64,
+        paid_index: u32,
+        floor_index: u32,
+    ) -> DbResult<()>;
+
+    async fn last_paid_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>>;
+
+    async fn reserve_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>>;
+
+    async fn insert_scruple_address(
+        &self,
+        company_id: u64,
+        derivation_index: u32,
+        address: &str,
         reference: &[u8],
-    ) -> DbResult<Option<ScrupleAddress>>;
+    ) -> DbResult<()>;
 
     async fn set_scruple_quote(&self, address: &str, quote: &ScrupleQuote) -> DbResult<()>;
 
     async fn get_scruple_address(&self, address: &str) -> DbResult<Option<ScrupleAddress>>;
 
-    async fn count_free_scruple_addresses(&self, company_id: u64) -> DbResult<u64>;
-
     async fn list_scruple_addresses(
         &self,
         company_id: u64,
-        assigned: Option<bool>,
         limit: u64,
         offset: u64,
     ) -> DbResult<(Vec<ScrupleAddress>, u64)>;

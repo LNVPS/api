@@ -521,17 +521,17 @@ impl SubscriptionHandler {
         );
         if order.pool_needs_attention() {
             warn!(
-                "Company {company_id} has {} unused Scruple addresses left",
-                order.free_addresses
+                "Company {company_id} has {} Scruple addresses left to hand out",
+                order.addresses_left
             );
             if let Err(e) = self
                 .tx
                 .send(lnvps_api_common::WorkJob::SendAdminNotification {
                     title: Some("Scruple addresses are running out".to_string()),
                     message: format!(
-                        "Company {company_id} has {} unused Scruple addresses left. Generate more in \
-                         the offline wallet and import them, or the payment method stops being offered.",
-                        order.free_addresses
+                        "Company {company_id} can hand out {} more Scruple addresses until one of \
+                         the ones already given out is paid. The method stops being offered at 0.",
+                        order.addresses_left
                     ),
                 })
                 .await

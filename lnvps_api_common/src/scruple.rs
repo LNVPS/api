@@ -2,13 +2,14 @@ use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use lnvps_db::{
-    LNVpsDb, PaymentMethod, PaymentMethodConfig, ScrupleAddress, ScrupleDepositStatus,
-    ScrupleProviderConfig, ScrupleQuote,
+    EncryptedString, LNVpsDb, PaymentMethod, PaymentMethodConfig, SCRUPLE_ISSUE_WINDOW,
+    SCRUPLE_RECOVERY_GAP, ScrupleAddress, ScrupleDepositStatus, ScrupleProviderConfig,
+    ScrupleQuote,
 };
 use payments_rs::currency::{Currency, CurrencyAmount};
 use payments_rs::onchain::{
     KnownScrupleDeposit, NewAddressRequest, OnChainProvider, ScrupleAddressStore, ScrupleConfig,
-    ScrupleOnChainProvider, WatchedScrupleAddress,
+    ScrupleNetwork, ScrupleOnChainProvider, ScrupleSeed, WatchedScrupleAddress,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -90,13 +91,82 @@ pub fn scruple_config(config: &PaymentMethodConfig) -> Option<ScrupleProviderCon
     config.get_provider_config()?.as_scruple().cloned()
 }
 
+pub async fn scruple_addresses_left(db: &dyn LNVpsDb, company_id: u64) -> Result<Option<u32>> {
+    let Some(wallet) = db.get_scruple_wallet(company_id).await? else {
+        return Ok(None);
+    };
+    let last_paid = db.last_paid_scruple_index(company_id).await?;
+    Ok(Some(wallet.addresses_left(last_paid)))
+}
+
 pub async fn scruple_available(db: &dyn LNVpsDb, config: &PaymentMethodConfig) -> bool {
     config.enabled
         && scruple_config(config).is_some_and(|c| c.price_msat.is_some_and(|p| p > 0))
-        && db
-            .count_free_scruple_addresses(config.company_id)
+        && scruple_addresses_left(db, config.company_id)
             .await
-            .is_ok_and(|n| n > 0)
+            .is_ok_and(|n| n.is_some_and(|n| n > 0))
+}
+
+pub async fn ensure_scruple_wallet(db: &dyn LNVpsDb, company_id: u64) -> Result<bool> {
+    if db.get_scruple_wallet(company_id).await?.is_some() {
+        return Ok(false);
+    }
+    let words = ScrupleSeed::generate()?.words();
+    Ok(db
+        .create_scruple_wallet(company_id, &EncryptedString::from(words.as_str()), 0, 0)
+        .await?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ScrupleRestore {
+    pub paid_index: u32,
+    pub next_index: u32,
+}
+
+pub async fn restore_scruple_wallet(
+    db: Arc<dyn LNVpsDb>,
+    company_id: u64,
+    config: &ScrupleProviderConfig,
+    words: &str,
+) -> Result<ScrupleRestore> {
+    const OTHER: &str = "This company already has a different Scruple seed, it is never replaced";
+    let seed = ScrupleSeed::from_words(words)?;
+    let words = seed.words();
+    let existing = db.get_scruple_wallet(company_id).await?;
+    ensure!(
+        existing
+            .as_ref()
+            .is_none_or(|w| w.seed.as_str() == words.as_str()),
+        OTHER
+    );
+    let last = scruple_provider(db.clone(), company_id, config)?
+        .last_used(&seed, SCRUPLE_RECOVERY_GAP)
+        .await?;
+    let paid_index = last.map_or(0, |i| i.saturating_add(1));
+    let next_index = paid_index.saturating_add(SCRUPLE_ISSUE_WINDOW);
+    if existing.is_some() {
+        db.advance_scruple_wallet(company_id, paid_index, next_index)
+            .await?;
+    } else {
+        ensure!(
+            db.create_scruple_wallet(
+                company_id,
+                &EncryptedString::from(words.as_str()),
+                paid_index,
+                next_index
+            )
+            .await?,
+            OTHER
+        );
+    }
+    let wallet = db
+        .get_scruple_wallet(company_id)
+        .await?
+        .context("The Scruple seed was not stored")?;
+    Ok(ScrupleRestore {
+        paid_index: wallet.paid_index,
+        next_index: wallet.next_index,
+    })
 }
 
 pub fn scruple_client_config(config: &ScrupleProviderConfig) -> Result<ScrupleConfig> {
@@ -130,36 +200,54 @@ pub fn scruple_provider(
     config: &ScrupleProviderConfig,
 ) -> Result<ScrupleOnChainProvider> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = scruple_client_config(config)?;
+    let network = client.network;
     ScrupleOnChainProvider::new(
-        scruple_client_config(config)?,
-        Arc::new(ScrupleDbStore { db, company_id }),
+        client,
+        Arc::new(ScrupleDbStore {
+            db,
+            company_id,
+            network,
+        }),
     )
 }
 
 pub struct ScrupleDbStore {
     db: Arc<dyn LNVpsDb>,
     company_id: u64,
+    network: ScrupleNetwork,
 }
 
 #[async_trait]
 impl ScrupleAddressStore for ScrupleDbStore {
     async fn allocate(&self, req: &NewAddressRequest) -> Result<String> {
-        let reference = req
-            .label
-            .as_deref()
-            .context("A Scruple address needs a payment reference")?;
-        Ok(self
+        let reference = hex::decode(
+            req.label
+                .as_deref()
+                .context("A Scruple address needs a payment reference")?,
+        )?;
+        let wallet = self
             .db
-            .assign_scruple_address(self.company_id, &hex::decode(reference)?)
+            .get_scruple_wallet(self.company_id)
             .await?
-            .ok_or_else(|| anyhow!("No unused Scruple address is left"))?
-            .address)
+            .context("Scruple has no seed yet, enable the payment method first")?;
+        let seed = ScrupleSeed::from_words(wallet.seed.as_str())?;
+        let index = self
+            .db
+            .reserve_scruple_index(self.company_id)
+            .await?
+            .context("No unused Scruple address is left until one of them is paid")?;
+        let address = seed.receive_address(self.network, index)?.to_string();
+        self.db
+            .insert_scruple_address(self.company_id, index, &address, &reference)
+            .await?;
+        Ok(address)
     }
 
     async fn watched(&self) -> Result<Vec<WatchedScrupleAddress>> {
         let (addresses, _) = self
             .db
-            .list_scruple_addresses(self.company_id, Some(true), i64::MAX as u64, 0)
+            .list_scruple_addresses(self.company_id, i64::MAX as u64, 0)
             .await?;
         let (deposits, _) = self
             .db
@@ -193,13 +281,13 @@ impl ScrupleAddressStore for ScrupleDbStore {
 pub struct ScrupleOrder {
     pub data: ScrupleData,
     pub expires: DateTime<Utc>,
-    pub free_addresses: u64,
+    pub addresses_left: u32,
     pub low_addresses: u32,
 }
 
 impl ScrupleOrder {
     pub fn pool_needs_attention(&self) -> bool {
-        self.free_addresses == 0 || self.free_addresses + 1 == self.low_addresses as u64
+        self.addresses_left == 0 || self.addresses_left + 1 == self.low_addresses
     }
 }
 
@@ -285,7 +373,9 @@ impl ScrupleProviders {
                 price_msat,
             },
             expires,
-            free_addresses: self.db.count_free_scruple_addresses(company_id).await?,
+            addresses_left: scruple_addresses_left(self.db.as_ref(), company_id)
+                .await?
+                .unwrap_or(0),
             low_addresses: config.low_addresses,
         })
     }
@@ -297,7 +387,9 @@ mod tests {
     use crate::MockDb;
     use lnvps_db::{LNVpsDbBase, ProviderConfig, ScrupleDeposit};
 
-    const ADDRESS: &str = "txsl1pcm9v2xan9ge4pra3c3gh5tvy9qf6776rns37vzvdkr9prxt47j2qau67fm";
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+    const ADDRESS: &str = "txsl1pwzaqg8q7czlenjd22m38w5a8qd90wnuhzkl7udtfvrp9vj8820cq5mvr7f";
+    const SECOND_ADDRESS: &str = "txsl1ppv8u2k820qezcj77ld3xyqh0rgrtclspgndfv3k4h5ax6z8cqz4swddfkc";
     const PRICE: u64 = 2_000_000;
 
     fn provider_config() -> ScrupleProviderConfig {
@@ -320,11 +412,14 @@ mod tests {
         )
     }
 
-    async fn db_with(row: &PaymentMethodConfig, addresses: &[&str]) -> Arc<MockDb> {
+    async fn db_with(row: &PaymentMethodConfig, wallet: bool) -> Arc<MockDb> {
         let db = Arc::new(MockDb::default());
         db.insert_payment_method_config(row).await.unwrap();
-        let list: Vec<String> = addresses.iter().map(|a| a.to_string()).collect();
-        db.insert_scruple_addresses(1, &list).await.unwrap();
+        if wallet {
+            db.create_scruple_wallet(1, &PHRASE.into(), 0, 0)
+                .await
+                .unwrap();
+        }
         db
     }
 
@@ -406,7 +501,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_method_is_offered_only_when_enabled_priced_and_stocked() {
+    async fn the_method_is_offered_only_when_enabled_priced_and_seeded() {
         let on = row(true, provider_config());
         let unpriced = row(
             true,
@@ -415,17 +510,17 @@ mod tests {
                 ..provider_config()
             },
         );
-        let stocked = db_with(&on, &[ADDRESS]).await;
-        let empty = db_with(&on, &[]).await;
-        assert!(scruple_available(stocked.as_ref(), &on).await);
-        assert!(!scruple_available(stocked.as_ref(), &unpriced).await);
-        assert!(!scruple_available(stocked.as_ref(), &row(false, provider_config())).await);
-        assert!(!scruple_available(empty.as_ref(), &on).await);
+        let seeded = db_with(&on, true).await;
+        let unseeded = db_with(&on, false).await;
+        assert!(scruple_available(seeded.as_ref(), &on).await);
+        assert!(!scruple_available(seeded.as_ref(), &unpriced).await);
+        assert!(!scruple_available(seeded.as_ref(), &row(false, provider_config())).await);
+        assert!(!scruple_available(unseeded.as_ref(), &on).await);
     }
 
     #[tokio::test]
     async fn every_order_gets_its_own_address() {
-        let db = db_with(&row(true, provider_config()), &[ADDRESS]).await;
+        let db = db_with(&row(true, provider_config()), true).await;
         let providers = ScrupleProviders::new(db.clone());
         let order = providers
             .new_order(1, 9, &[1; 32], 4_000_000)
@@ -433,17 +528,89 @@ mod tests {
             .unwrap();
         assert_eq!(order.data.address, ADDRESS);
         assert_eq!(order.data.grains, 2 * GRAINS_PER_XSL);
-        assert_eq!(order.free_addresses, 0);
-        assert!(order.pool_needs_attention());
+        assert_eq!(order.addresses_left, SCRUPLE_ISSUE_WINDOW - 1);
+        assert!(!order.pool_needs_attention());
         let stored = db.get_scruple_address(ADDRESS).await.unwrap().unwrap();
         assert_eq!(stored.user_id, Some(9));
-        assert_eq!(stored.reference, Some(vec![1; 32]));
+        assert_eq!(stored.reference, vec![1; 32]);
         assert_eq!(stored.quoted_grains, Some(2 * GRAINS_PER_XSL));
-        let e = providers
+        let second = providers
             .new_order(1, 9, &[2; 32], 4_000_000)
+            .await
+            .unwrap();
+        assert_eq!(second.data.address, SECOND_ADDRESS);
+    }
+
+    #[tokio::test]
+    async fn orders_stop_before_recovery_could_miss_one_and_resume_when_paid() {
+        let db = db_with(&row(true, provider_config()), true).await;
+        let providers = ScrupleProviders::new(db.clone());
+        providers.new_order(1, 9, &[1; 32], 1000).await.unwrap();
+        db.scruple_wallets
+            .lock()
+            .await
+            .get_mut(&1)
+            .unwrap()
+            .next_index = SCRUPLE_ISSUE_WINDOW;
+        assert_eq!(db.reserve_scruple_index(1).await.unwrap(), None);
+        let e = providers
+            .new_order(1, 9, &[2; 32], 1000)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("No unused"), "{e}");
+        db.insert_scruple_deposit(&ScrupleDeposit {
+            scruple_address_id: 1,
+            txid: "a".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.reserve_scruple_index(1).await.unwrap(),
+            Some(SCRUPLE_ISSUE_WINDOW)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seed_is_made_once_and_never_replaced() {
+        let db = db_with(&row(true, provider_config()), false).await;
+        assert!(ensure_scruple_wallet(db.as_ref(), 1).await.unwrap());
+        let first = db.get_scruple_wallet(1).await.unwrap().unwrap();
+        assert_eq!(first.seed.as_str().split(' ').count(), 24);
+        assert!(!format!("{first:?}").contains(first.seed.as_str()));
+        assert!(!ensure_scruple_wallet(db.as_ref(), 1).await.unwrap());
+        assert!(
+            !db.create_scruple_wallet(1, &PHRASE.into(), 0, 0)
+                .await
+                .unwrap()
+        );
+        let other = ScrupleSeed::generate().unwrap().words();
+        let e = restore_scruple_wallet(db.clone(), 1, &provider_config(), &other)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("never replaced"), "{e}");
+        let kept = db.get_scruple_wallet(1).await.unwrap().unwrap();
+        assert_eq!(kept.seed.as_str(), first.seed.as_str());
+    }
+
+    #[test]
+    fn issued_addresses_stay_within_reach_of_recovery() {
+        let wallet = |paid_index, floor_index| lnvps_db::ScrupleWallet {
+            paid_index,
+            floor_index,
+            next_index: floor_index,
+            ..Default::default()
+        };
+        assert_eq!(wallet(0, 0).issue_limit(None), SCRUPLE_ISSUE_WINDOW);
+        assert_eq!(wallet(0, 0).issue_limit(Some(99)), 600);
+        let restored = wallet(100, 600);
+        assert_eq!(restored.addresses_left(None), SCRUPLE_ISSUE_WINDOW);
+        assert_eq!(restored.issue_limit(None), 100 + SCRUPLE_RECOVERY_GAP);
+        for paid in [0, 7, 5_000] {
+            for floor in [0, paid, paid + SCRUPLE_ISSUE_WINDOW, paid + 5_000] {
+                assert!(wallet(paid, floor).issue_limit(None) <= paid + SCRUPLE_RECOVERY_GAP);
+            }
+        }
     }
 
     #[tokio::test]
@@ -458,10 +625,13 @@ mod tests {
                 },
             ),
         ] {
-            let db = db_with(&r, &[ADDRESS]).await;
+            let db = db_with(&r, true).await;
             let providers = ScrupleProviders::new(db.clone());
             assert!(providers.new_order(1, 9, &[1; 32], 1000).await.is_err());
-            assert_eq!(db.count_free_scruple_addresses(1).await.unwrap(), 1);
+            assert_eq!(
+                db.get_scruple_wallet(1).await.unwrap().unwrap().next_index,
+                0
+            );
         }
     }
 
@@ -481,11 +651,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_watch_list_leaves_out_reverted_deposits() {
-        let db = db_with(&row(true, provider_config()), &[ADDRESS, "unused"]).await;
-        let assigned = db
-            .assign_scruple_address(1, &[1; 32])
+        let db = db_with(&row(true, provider_config()), true).await;
+        db.insert_scruple_address(1, 0, ADDRESS, &[1; 32])
             .await
-            .unwrap()
             .unwrap();
         for (txid, status) in [
             ("a", ScrupleDepositStatus::Detected),
@@ -494,7 +662,7 @@ mod tests {
             ("d", ScrupleDepositStatus::Ignored),
         ] {
             db.insert_scruple_deposit(&ScrupleDeposit {
-                scruple_address_id: assigned.id,
+                scruple_address_id: 1,
                 txid: txid.into(),
                 status,
                 ..Default::default()
@@ -502,7 +670,11 @@ mod tests {
             .await
             .unwrap();
         }
-        let store = ScrupleDbStore { db, company_id: 1 };
+        let store = ScrupleDbStore {
+            db,
+            company_id: 1,
+            network: ScrupleNetwork::Testnet,
+        };
         let watched = store.watched().await.unwrap();
         assert_eq!(watched.len(), 1);
         let mut known: Vec<_> = watched[0]

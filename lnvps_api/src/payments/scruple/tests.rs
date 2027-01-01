@@ -12,10 +12,7 @@ use lnvps_db::{
     SubscriptionPaymentType, Vm,
 };
 
-const ADDRESSES: [&str; 2] = [
-    "txsl1pcm9v2xan9ge4pra3c3gh5tvy9qf6776rns37vzvdkr9prxt47j2qau67fm",
-    "txsl1pwnx2q0tw7njgv9atr239yk8ujj58tfswhk2kk55sdpkrsz4tn7fqpa80qs",
-];
+const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 const PRICE: u64 = 2_000_000;
 
 struct Fixture {
@@ -64,7 +61,7 @@ async fn fixture() -> Fixture {
         .set_rate(Ticker::btc_rate("EUR").unwrap(), 100_000.0)
         .await;
     set_config(&db, true, Some(PRICE)).await;
-    db.insert_scruple_addresses(1, &ADDRESSES.map(String::from))
+    db.create_scruple_wallet(1, &PHRASE.into(), 0, 0)
         .await
         .unwrap();
     let user_id = db.upsert_user(&[1u8; 32]).await.unwrap();
@@ -495,6 +492,12 @@ async fn a_deposit_that_cannot_be_priced_is_retried_then_credited() {
 #[tokio::test]
 async fn running_out_of_addresses_warns_and_stops_new_orders() {
     let f = fixture().await;
+    f.db.scruple_wallets
+        .lock()
+        .await
+        .get_mut(&1)
+        .unwrap()
+        .next_index = lnvps_db::SCRUPLE_ISSUE_WINDOW - 2;
     f.sub
         .new_credit_topup_scruple(f.user_id, [1; 32], 1_000_000)
         .await

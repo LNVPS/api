@@ -204,7 +204,11 @@ async fn admin_create_payment_method(
     lnvps_api_common::validate_scruple_config(&config, this.db.clone())?;
     validate_gateway_row(&this, &config).await?;
 
+    let generated = generate_scruple_seed(&this, &config).await?;
     let config_id = this.db.insert_payment_method_config(&config).await?;
+    if generated {
+        audit_seed_generated(&this, &auth, &client, config_id).await?;
+    }
     audit_payment_method(
         &this,
         &auth,
@@ -328,6 +332,9 @@ async fn admin_update_payment_method(
     lnvps_api_common::validate_scruple_config(&config, this.db.clone())?;
     validate_gateway_row(&this, &config).await?;
 
+    if generate_scruple_seed(&this, &config).await? {
+        audit_seed_generated(&this, &auth, &client, id).await?;
+    }
     this.db.update_payment_method_config(&config).await?;
     audit_payment_method(
         &this,
@@ -396,6 +403,34 @@ fn changed_fields(request: &UpdatePaymentMethodConfigRequest) -> Vec<&'static st
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
     .collect()
+}
+
+async fn generate_scruple_seed(
+    this: &RouterState,
+    config: &lnvps_db::PaymentMethodConfig,
+) -> anyhow::Result<bool> {
+    if config.payment_method != lnvps_db::PaymentMethod::Scruple || !config.enabled {
+        return Ok(false);
+    }
+    lnvps_api_common::ensure_scruple_wallet(this.db.as_ref(), config.company_id).await
+}
+
+async fn audit_seed_generated(
+    this: &RouterState,
+    auth: &AdminAuth,
+    client: &lnvps_api_common::ClientInfo,
+    id: u64,
+) -> Result<(), ApiError> {
+    audit_payment_method(
+        this,
+        auth,
+        client,
+        "admin.payment_method.scruple_seed_generate",
+        id,
+        None,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn audit_payment_method(
@@ -640,10 +675,16 @@ mod tests {
 
         let enable = serde_json::json!({ "enabled": true });
         assert!(!update(&this, row.id, enable.clone()).await);
+        assert!(db.get_scruple_wallet(1).await.unwrap().is_none());
         let price = |v: serde_json::Value| serde_json::json!({ "config": { "type": "scruple", "price_msat": v } });
         assert!(!update(&this, row.id, price(0.into())).await);
         assert!(update(&this, row.id, price(2_000_000.into())).await);
+        assert!(update(&this, row.id, enable.clone()).await);
+        let seed = db.get_scruple_wallet(1).await.unwrap().unwrap().seed;
+        assert_eq!(seed.as_str().split(' ').count(), 24);
+        assert!(update(&this, row.id, serde_json::json!({ "enabled": false })).await);
         assert!(update(&this, row.id, enable).await);
+        assert_eq!(db.get_scruple_wallet(1).await.unwrap().unwrap().seed, seed);
         assert!(!update(&this, row.id, price(serde_json::Value::Null)).await);
 
         let shown = serde_json::to_value(AdminPaymentMethodConfigInfo::from(
@@ -660,6 +701,7 @@ mod tests {
                 .unwrap()
                 .contains("manual")
         );
+        assert!(!shown.to_string().contains(seed.as_str()));
     }
 
     #[test]

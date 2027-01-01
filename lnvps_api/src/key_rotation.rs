@@ -24,6 +24,7 @@ pub const ENCRYPTED_COLUMNS: &[(&str, &str, &str)] = &[
     ("subscription_payment", "hex(id)", "external_data"),
     ("app_deployment", "id", "config"),
     ("agent_message", "id", "content"),
+    ("scruple_wallet", "company_id", "seed"),
 ];
 
 const BATCH: u64 = 500;

@@ -2052,14 +2052,42 @@ pub struct OnchainAddressOwner {
 pub struct ScrupleAddress {
     pub id: u64,
     pub company_id: u64,
+    pub derivation_index: u32,
     pub address: String,
     pub created: DateTime<Utc>,
-    pub assigned: Option<DateTime<Utc>>,
-    pub reference: Option<Vec<u8>>,
+    pub reference: Vec<u8>,
     pub user_id: Option<u64>,
     pub price_msat: Option<u64>,
     pub quoted_grains: Option<u64>,
     pub quote_expires: Option<DateTime<Utc>>,
+}
+
+pub const SCRUPLE_RECOVERY_GAP: u32 = 1000;
+pub const SCRUPLE_ISSUE_WINDOW: u32 = SCRUPLE_RECOVERY_GAP / 2;
+
+#[derive(FromRow, Clone, Debug, Default)]
+pub struct ScrupleWallet {
+    pub company_id: u64,
+    pub seed: EncryptedString,
+    pub next_index: u32,
+    pub floor_index: u32,
+    pub paid_index: u32,
+    pub created: DateTime<Utc>,
+}
+
+impl ScrupleWallet {
+    pub fn issue_limit(&self, last_paid: Option<u32>) -> u32 {
+        let paid = last_paid
+            .map_or(0, |i| i.saturating_add(1))
+            .max(self.paid_index);
+        paid.max(self.floor_index)
+            .saturating_add(SCRUPLE_ISSUE_WINDOW)
+            .min(paid.saturating_add(SCRUPLE_RECOVERY_GAP))
+    }
+
+    pub fn addresses_left(&self, last_paid: Option<u32>) -> u32 {
+        self.issue_limit(last_paid).saturating_sub(self.next_index)
+    }
 }
 
 #[derive(Clone, Debug)]

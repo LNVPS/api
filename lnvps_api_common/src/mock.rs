@@ -94,6 +94,7 @@ pub struct MockDb {
     pub account_credit_topups: Arc<Mutex<Vec<lnvps_db::AccountCreditTopup>>>,
     pub onchain_address_owners: Arc<Mutex<Vec<lnvps_db::OnchainAddressOwner>>>,
     pub scruple_addresses: Arc<Mutex<Vec<lnvps_db::ScrupleAddress>>>,
+    pub scruple_wallets: Arc<Mutex<HashMap<u64, lnvps_db::ScrupleWallet>>>,
     pub scruple_deposits: Arc<Mutex<Vec<lnvps_db::ScrupleDeposit>>>,
     pub swap_order_clients: Arc<Mutex<Vec<lnvps_db::SwapOrderClient>>>,
     pub abuse_cases: Arc<Mutex<Vec<lnvps_db::AbuseCase>>>,
@@ -632,6 +633,7 @@ impl Default for MockDb {
             account_credit_topups: Arc::new(Default::default()),
             onchain_address_owners: Arc::new(Default::default()),
             scruple_addresses: Arc::new(Default::default()),
+            scruple_wallets: Arc::new(Default::default()),
             scruple_deposits: Arc::new(Default::default()),
             swap_order_clients: Arc::new(Default::default()),
             abuse_cases: Arc::new(Default::default()),
@@ -5643,44 +5645,103 @@ impl LNVpsDbBase for MockDb {
         Ok(Some(balance))
     }
 
-    async fn insert_scruple_addresses(
+    async fn create_scruple_wallet(
         &self,
         company_id: u64,
-        addresses: &[String],
-    ) -> DbResult<u64> {
-        let mut rows = self.scruple_addresses.lock().await;
-        let mut added = 0;
-        for address in addresses {
-            if rows.iter().any(|r| r.address == *address) {
-                continue;
-            }
-            let id = rows.len() as u64 + 1;
-            rows.push(lnvps_db::ScrupleAddress {
-                id,
-                company_id,
-                address: address.clone(),
-                created: Utc::now(),
-                ..Default::default()
-            });
-            added += 1;
+        seed: &lnvps_db::EncryptedString,
+        paid_index: u32,
+        floor_index: u32,
+    ) -> DbResult<bool> {
+        let mut wallets = self.scruple_wallets.lock().await;
+        if wallets.contains_key(&company_id) {
+            return Ok(false);
         }
-        Ok(added)
+        wallets.insert(
+            company_id,
+            lnvps_db::ScrupleWallet {
+                company_id,
+                seed: seed.clone(),
+                next_index: floor_index,
+                floor_index,
+                paid_index,
+                created: Utc::now(),
+            },
+        );
+        Ok(true)
     }
 
-    async fn assign_scruple_address(
+    async fn get_scruple_wallet(
         &self,
         company_id: u64,
-        reference: &[u8],
-    ) -> DbResult<Option<lnvps_db::ScrupleAddress>> {
-        let mut rows = self.scruple_addresses.lock().await;
-        Ok(rows
-            .iter_mut()
-            .find(|r| r.company_id == company_id && r.assigned.is_none())
-            .map(|r| {
-                r.assigned = Some(Utc::now());
-                r.reference = Some(reference.to_vec());
-                r.clone()
+    ) -> DbResult<Option<lnvps_db::ScrupleWallet>> {
+        Ok(self.scruple_wallets.lock().await.get(&company_id).cloned())
+    }
+
+    async fn advance_scruple_wallet(
+        &self,
+        company_id: u64,
+        paid_index: u32,
+        floor_index: u32,
+    ) -> DbResult<()> {
+        if let Some(w) = self.scruple_wallets.lock().await.get_mut(&company_id) {
+            w.paid_index = w.paid_index.max(paid_index);
+            w.floor_index = w.floor_index.max(floor_index);
+            w.next_index = w.next_index.max(floor_index);
+        }
+        Ok(())
+    }
+
+    async fn last_paid_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>> {
+        let addresses = self.scruple_addresses.lock().await;
+        Ok(self
+            .scruple_deposits
+            .lock()
+            .await
+            .iter()
+            .filter(|d| d.status != lnvps_db::ScrupleDepositStatus::Reverted)
+            .filter_map(|d| {
+                addresses
+                    .iter()
+                    .find(|a| a.id == d.scruple_address_id && a.company_id == company_id)
+            })
+            .map(|a| a.derivation_index)
+            .max())
+    }
+
+    async fn reserve_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>> {
+        let last_paid = self.last_paid_scruple_index(company_id).await?;
+        let mut wallets = self.scruple_wallets.lock().await;
+        Ok(wallets
+            .get_mut(&company_id)
+            .filter(|w| w.addresses_left(last_paid) > 0)
+            .map(|w| {
+                w.next_index += 1;
+                w.next_index - 1
             }))
+    }
+
+    async fn insert_scruple_address(
+        &self,
+        company_id: u64,
+        derivation_index: u32,
+        address: &str,
+        reference: &[u8],
+    ) -> DbResult<()> {
+        let mut rows = self.scruple_addresses.lock().await;
+        if rows.iter().any(|r| r.address == address) {
+            return Err(anyhow!("Duplicate Scruple address").into());
+        }
+        let id = rows.len() as u64 + 1;
+        rows.push(lnvps_db::ScrupleAddress {
+            id,
+            company_id,
+            derivation_index,
+            address: address.to_string(),
+            reference: reference.to_vec(),
+            created: Utc::now(),
+            ..Default::default()
+        });
+        Ok(())
     }
 
     async fn set_scruple_quote(
@@ -5706,18 +5767,9 @@ impl LNVpsDbBase for MockDb {
         Ok(rows.iter().find(|r| r.address == address).cloned())
     }
 
-    async fn count_free_scruple_addresses(&self, company_id: u64) -> DbResult<u64> {
-        let rows = self.scruple_addresses.lock().await;
-        Ok(rows
-            .iter()
-            .filter(|r| r.company_id == company_id && r.assigned.is_none())
-            .count() as u64)
-    }
-
     async fn list_scruple_addresses(
         &self,
         company_id: u64,
-        assigned: Option<bool>,
         limit: u64,
         offset: u64,
     ) -> DbResult<(Vec<lnvps_db::ScrupleAddress>, u64)> {
@@ -5727,10 +5779,9 @@ impl LNVpsDbBase for MockDb {
             .await
             .iter()
             .filter(|r| r.company_id == company_id)
-            .filter(|r| assigned.is_none_or(|a| a == r.assigned.is_some()))
             .cloned()
             .collect();
-        rows.sort_by_key(|r| std::cmp::Reverse((r.assigned, r.id)));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.derivation_index));
         let total = rows.len() as u64;
         let page = rows
             .into_iter()
@@ -5761,7 +5812,7 @@ impl LNVpsDbBase for MockDb {
             created: Utc::now(),
             address: address.address.clone(),
             user_id: address.user_id,
-            reference: address.reference.clone(),
+            reference: Some(address.reference.clone()),
             ..deposit.clone()
         };
         rows.push(row.clone());

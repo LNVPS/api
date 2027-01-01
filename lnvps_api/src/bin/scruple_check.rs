@@ -4,7 +4,8 @@ use config::{Config, File};
 use futures::StreamExt;
 use lnvps_api::settings::Settings;
 use lnvps_api_common::{
-    format_grains, scruple_available, scruple_client_config, scruple_config, scruple_provider,
+    format_grains, scruple_addresses_left, scruple_available, scruple_client_config,
+    scruple_config, scruple_provider,
 };
 use lnvps_db::{EncryptionContext, LNVpsDb, LNVpsDbMysql, PaymentMethod};
 use payments_rs::onchain::{
@@ -194,7 +195,7 @@ impl Args {
             let config = scruple_config(&row).context("Invalid Scruple configuration")?;
             scruple_client_config(&config)?;
             let (_, used) = db
-                .list_scruple_addresses(row.company_id, Some(true), 1, 0)
+                .list_scruple_addresses(row.company_id, 1, 0)
                 .await?;
             self.print(
                 "payment_method",
@@ -204,7 +205,8 @@ impl Args {
                     "enabled": row.enabled,
                     "offered_to_customers": scruple_available(db.as_ref(), &row).await,
                     "price_msat": config.price_msat,
-                    "free_addresses": db.count_free_scruple_addresses(row.company_id).await?,
+                    "has_seed": db.get_scruple_wallet(row.company_id).await?.is_some(),
+                    "addresses_left": scruple_addresses_left(db.as_ref(), row.company_id).await?,
                     "used_addresses": used,
                 }),
             );
