@@ -251,6 +251,41 @@ impl LibVirtHost {
             ))
         })
     }
+    async fn define_nwfilter(&self, cfg: &FullVmInfo, only_if_domain: bool) -> OpResult<()> {
+        let vm_id = cfg.vm.id;
+        let rules = cfg.firewall_rules.clone();
+        let nwfilters = self.nwfilters.clone();
+
+        self.conn
+            .run(move |c| {
+                // libvirt matches nwfilters by UUID, not name: re-defining
+                // without the existing UUID fails outright, so the current one
+                // has to be carried over.
+                let name = nwfilter::filter_name(vm_id);
+                let existing = nwfilters.uuid_by_name(c, &name);
+
+                let xml =
+                    nwfilter::build(vm_id, &rules, existing.as_deref()).map_err(OpError::Fatal)?;
+                if only_if_domain && LibVirtHost::lookup_domain(c, vm_id)?.is_none() {
+                    debug!("no domain for VM {}, nwfilter not defined", vm_id);
+                    return Ok(());
+                }
+                nwfilters.define(c, &xml).map_err(|e| {
+                    OpError::Transient(anyhow!(
+                        "libvirt define_nwfilter: {} (code={:?})",
+                        e.message,
+                        e.code
+                    ))
+                })?;
+                debug!(
+                    "applied {} firewall rule(s) to VM {}",
+                    rules.iter().filter(|r| r.enabled).count(),
+                    vm_id
+                );
+                Ok(())
+            })
+            .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -698,7 +733,7 @@ impl VmHostClient for LibVirtHost {
 
         // The nwfilter must exist before the domain references it, or libvirt
         // refuses to define the domain at all.
-        self.patch_firewall(cfg).await?;
+        self.define_nwfilter(cfg, false).await?;
 
         // Both volumes must exist before the XML is built: their resolved paths
         // go into the domain definition.
@@ -933,10 +968,9 @@ impl VmHostClient for LibVirtHost {
     }
 
     async fn configure_vm(&self, cfg: &FullVmInfo) -> OpResult<()> {
-        // Keep the filter in step with the config being applied.
-        self.patch_firewall(cfg).await?;
-
         let disk_path = self.primary_disk_path(cfg).await?;
+        // Keep the filter in step with the config being applied.
+        self.define_nwfilter(cfg, false).await?;
         // Regenerate the seed so key/IP changes reach the guest on next boot.
         let seed_path = self.write_seed(cfg).await?;
         let domain = build_domain(
@@ -1007,34 +1041,7 @@ impl VmHostClient for LibVirtHost {
     }
 
     async fn patch_firewall(&self, cfg: &FullVmInfo) -> OpResult<()> {
-        let vm_id = cfg.vm.id;
-        let rules = cfg.firewall_rules.clone();
-
-        self.conn
-            .run(move |c| {
-                // libvirt matches nwfilters by UUID, not name: re-defining
-                // without the existing UUID fails outright, so the current one
-                // has to be carried over.
-                let name = nwfilter::filter_name(vm_id);
-                let existing = c
-                    .lookup_nwfilter_by_name(&name)
-                    .ok()
-                    .and_then(|f| f.uuid_string().ok());
-
-                let xml =
-                    nwfilter::build(vm_id, &rules, existing.as_deref()).map_err(OpError::Fatal)?;
-                c.define_nwfilter_xml(&xml)
-                    .map_err(|e| map_virt_error("define_nwfilter", e))?;
-                Ok(())
-            })
-            .await?;
-
-        debug!(
-            "applied {} firewall rule(s) to VM {}",
-            cfg.firewall_rules.iter().filter(|r| r.enabled).count(),
-            vm_id
-        );
-        Ok(())
+        self.define_nwfilter(cfg, true).await
     }
 
     async fn get_time_series_data(
@@ -1107,6 +1114,8 @@ fn sample_domain(domain: &virt::domain::Domain) -> OpResult<DomainSample> {
 
 trait NwFilterApi: std::fmt::Debug + Send + Sync {
     fn undefine_by_name(&self, c: &Connect, name: &str) -> Result<(), NwFilterFailure>;
+    fn uuid_by_name(&self, c: &Connect, name: &str) -> Option<String>;
+    fn define(&self, c: &Connect, xml: &str) -> Result<(), NwFilterFailure>;
 }
 
 struct NwFilterFailure {
@@ -1121,10 +1130,26 @@ impl NwFilterApi for ConnectNwFilters {
     fn undefine_by_name(&self, c: &Connect, name: &str) -> Result<(), NwFilterFailure> {
         c.lookup_nwfilter_by_name(name)
             .and_then(|f| f.undefine())
-            .map_err(|e| NwFilterFailure {
-                code: e.code().unwrap_or(virt::error::ErrorNumber::InternalError),
-                message: e.message().to_string(),
-            })
+            .map_err(nwfilter_failure)
+    }
+
+    fn uuid_by_name(&self, c: &Connect, name: &str) -> Option<String> {
+        c.lookup_nwfilter_by_name(name)
+            .ok()
+            .and_then(|f| f.uuid_string().ok())
+    }
+
+    fn define(&self, c: &Connect, xml: &str) -> Result<(), NwFilterFailure> {
+        c.define_nwfilter_xml(xml)
+            .map(|_| ())
+            .map_err(nwfilter_failure)
+    }
+}
+
+fn nwfilter_failure(e: virt::error::Error) -> NwFilterFailure {
+    NwFilterFailure {
+        code: e.code().unwrap_or(virt::error::ErrorNumber::InternalError),
+        message: e.message().to_string(),
     }
 }
 
@@ -1436,6 +1461,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct RecordingNwFilters {
         calls: std::sync::Mutex<Vec<String>>,
+        defined: std::sync::Mutex<Vec<String>>,
         fail_with: Option<virt::error::ErrorNumber>,
     }
 
@@ -1449,6 +1475,15 @@ mod tests {
                     message: "injected".to_string(),
                 }),
             }
+        }
+
+        fn uuid_by_name(&self, _c: &Connect, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn define(&self, _c: &Connect, xml: &str) -> Result<(), NwFilterFailure> {
+            self.defined.lock().unwrap().push(xml.to_string());
+            Ok(())
         }
     }
 
@@ -1474,6 +1509,43 @@ mod tests {
             *fake.calls.lock().unwrap(),
             vec![nwfilter::filter_name(vm.id)]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn firewall_changes_define_no_nwfilter_for_a_vm_never_created() -> Result<()> {
+        let (host, fake) = recording_host(None)?;
+        let mut info = vm_info();
+        info.vm.id = 424_247;
+        host.patch_firewall(&info)
+            .await
+            .map_err(|e| anyhow!("{:?}", e))?;
+        assert!(host.configure_vm(&info).await.is_err());
+        assert!(fake.defined.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn firewall_changes_define_the_nwfilter_of_an_existing_vm() -> Result<()> {
+        let (host, fake) = recording_host(None)?;
+        let mut info = vm_info();
+        info.vm.id = 424_248;
+        let xml = format!(
+            "<domain type='test'><name>{}</name><memory>1024</memory><os><type>hvm</type></os></domain>",
+            domain_name(info.vm.id)
+        );
+        host.conn
+            .run(move |c| {
+                c.define_domain_xml(&xml)
+                    .map(|_| ())
+                    .map_err(|e| map_virt_error("define_domain", e))
+            })
+            .await
+            .map_err(|e| anyhow!("{:?}", e))?;
+        host.patch_firewall(&info)
+            .await
+            .map_err(|e| anyhow!("{:?}", e))?;
+        assert_eq!(fake.defined.lock().unwrap().len(), 1);
         Ok(())
     }
 
