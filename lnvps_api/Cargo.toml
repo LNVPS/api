@@ -105,7 +105,7 @@ hmac = "0.12"
 sha2 = "0.10"
 rand = "0.9"
 # ES256 signing for the "Sign in with Apple" client-secret JWT (.p8 key).
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 # Passwordless WebAuthn / passkey login. conditional-ui enables discoverable
 # (usernameless) credentials; danger-allow-state-serialisation lets us carry the
 # ceremony state through the client inside a signed challenge token.
@@ -141,7 +141,7 @@ reqwest = { workspace = true }
 
 #libvirt (host client lives in lnvps_api_common; these remain for local XML/uuid use)
 uuid = { version = "1.16", features = ["v4", "serde"] }
-quick-xml = { version = "0.39", features = ["serde", "serialize"], optional = true }
+quick-xml = { version = "0.41", features = ["serde", "serialize"], optional = true }
 
 [dev-dependencies]
 # `test-util` gives the paused clock the support-chat keepalive tests drive, so
@@ -151,7 +151,7 @@ quick-xml = { version = "0.39", features = ["serde", "serialize"], optional = tr
 tokio = { workspace = true, features = ["test-util"] }
 # Loading back a probe key to prove the pair matches; the client itself lives
 # in lnvps_api_common.
-russh = "0.62"
+russh = "0.67"
 tempfile = "3"
 env_logger = "0.11"
 tower = { version = "0.5.3", features = ["util"] }

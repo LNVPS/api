@@ -55,18 +55,18 @@ hmac = "0.12"
 isocountry = "0.3"
 urlencoding = "2.1"
 redis = { version = "1", features = ["tokio-comp", "cluster", "connection-manager"] }
-maxminddb = "0.29"
+maxminddb = "0.32"
 
 #proxmox / linux-ssh
 tokio-tungstenite = { version = "0.28", features = ["native-tls"], optional = true }
-russh = { version = "0.62", optional = true }
+russh = { version = "0.67", optional = true }
 russh-sftp = { version = "2", optional = true }
 
 #libvirt
 virt = { git = "https://gitlab.com/libvirt/libvirt-rust.git", optional = true }
 # v5 provides the deterministic per-VM libvirt domain UUIDs
 uuid = { version = "1.16", features = ["v4", "v5", "serde"], optional = true }
-quick-xml = { version = "0.39", features = ["serde", "serialize"], optional = true }
+quick-xml = { version = "0.41", features = ["serde", "serialize"], optional = true }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 cel = "0.14"
 csv = "1.4.0"
