@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `POST /api/admin/v1/vm_os_images` now saves `sha2` and `sha2_url`. No request or response change, no migration.
+
 ### Added
 
 - **Customers are told when an abuse case opens**: `POST /api/admin/v1/abuse/cases` on a VM now notifies its owner with the case number and `summary`, before any action is recorded. No request or response change, no migration.
