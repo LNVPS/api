@@ -3364,6 +3364,9 @@ fn is_vm_expired(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod pending_renewal;
+    mod subscription_renewal_errors;
+
     use super::*;
 
     #[tokio::test]

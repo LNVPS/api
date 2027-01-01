@@ -20,6 +20,7 @@ pub mod client;
 mod credit;
 pub mod db;
 mod discounts;
+mod invoice_lock;
 mod lifecycle;
 pub mod lightning;
 pub mod nip98;
