@@ -3377,7 +3377,10 @@ mod tests {
         ] {
             let parsed: PublicKey = key.parse().unwrap();
             assert_eq!(parsed.to_openssh().unwrap(), key);
-            assert_eq!(parsed.comment().to_string(), key.splitn(3, ' ').nth(2).unwrap());
+            assert_eq!(
+                parsed.comment().to_string(),
+                key.splitn(3, ' ').nth(2).unwrap()
+            );
         }
     }
 
