@@ -231,13 +231,18 @@ impl ScrupleAddressStore for ScrupleDbStore {
             .get_scruple_wallet(self.company_id)
             .await?
             .context("Scruple has no seed yet, enable the payment method first")?;
-        let seed = ScrupleSeed::from_words(wallet.seed.as_str())?;
+        let words = wallet.seed;
         let index = self
             .db
             .reserve_scruple_index(self.company_id)
             .await?
             .context("No unused Scruple address is left until one of them is paid")?;
-        let address = seed.receive_address(self.network, index)?.to_string();
+        let network = self.network;
+        let address = tokio::task::spawn_blocking(move || {
+            ScrupleSeed::from_words(words.as_str())?.receive_address(network, index)
+        })
+        .await??
+        .to_string();
         self.db
             .insert_scruple_address(self.company_id, index, &address, &reference)
             .await?;
