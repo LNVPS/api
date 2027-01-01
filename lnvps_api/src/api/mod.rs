@@ -292,7 +292,7 @@ pub(crate) fn parse_fixedfloat_coin(
         })?;
     Currency::from_str(coin)
         .ok()
-        .filter(|c| c.is_crypto() && *c != Currency::BTC)
+        .filter(|c| lnvps_api_common::is_swap_coin(*c))
         .ok_or_else(|| {
             lnvps_api_common::ApiError::from(anyhow::anyhow!("Unsupported coin: {}", coin))
         })

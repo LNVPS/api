@@ -658,6 +658,12 @@ impl ApiVmPayment {
                 }
                 PaymentMethod::Paypal => anyhow::bail!("PayPal payments are not supported"),
                 PaymentMethod::Gateway => anyhow::bail!("Gateway is not a payment method"),
+                PaymentMethod::Scruple => {
+                    ApiPaymentData::scruple(value.external_data.as_str(), value.external_id.clone())
+                        .map_err(|e| {
+                            anyhow::anyhow!("Failed to parse Scruple payment data: {}", e)
+                        })?
+                }
                 PaymentMethod::Stripe => {
                     #[derive(Deserialize)]
                     struct StripeData {
@@ -768,8 +774,36 @@ pub enum ApiPaymentData {
         #[serde(skip_serializing_if = "Option::is_none")]
         outpoint: Option<String>,
     },
+    /// Scruple (XSL) sent to an address used for this payment only
+    Scruple {
+        /// Scruple receive address
+        address: String,
+        /// XSL to send, as a decimal string
+        amount: String,
+        /// The same amount in grains (1 XSL = 100,000,000 grains)
+        grains: u64,
+        /// Price of 1 XSL in millisats this quote uses
+        price_msat: u64,
+        /// Outpoint (`"{txid}:{vout}"`) of the detected deposit, set once it is
+        /// seen in the mempool, before it confirms.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outpoint: Option<String>,
+    },
     /// Paid in full from account credit; nothing to pay externally.
     Credit,
+}
+
+impl ApiPaymentData {
+    pub fn scruple(external_data: &str, outpoint: Option<String>) -> anyhow::Result<Self> {
+        let data = lnvps_api_common::ScrupleData::parse(external_data)?;
+        Ok(ApiPaymentData::Scruple {
+            amount: data.amount(),
+            address: data.address,
+            grains: data.grains,
+            price_msat: data.price_msat,
+            outpoint,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -784,6 +818,7 @@ pub enum ApiPaymentMethod {
     LNURL,
     OnChain,
     FixedFloat,
+    Scruple,
     /// Paid in full from account credit. Only appears on payment records.
     Credit,
 }
@@ -808,6 +843,7 @@ impl From<PaymentMethod> for ApiPaymentMethod {
             PaymentMethod::OnChain => ApiPaymentMethod::OnChain,
             PaymentMethod::FixedFloat => ApiPaymentMethod::FixedFloat,
             PaymentMethod::Gateway => ApiPaymentMethod::default(),
+            PaymentMethod::Scruple => ApiPaymentMethod::Scruple,
         }
     }
 }
@@ -1519,6 +1555,10 @@ impl From<lnvps_db::SubscriptionPayment> for ApiSubscriptionPayment {
                     .map(|d| d.session_id)
                     .unwrap_or_default();
                 ApiPaymentData::Stripe { session_id }
+            }
+            PaymentMethod::Scruple => {
+                ApiPaymentData::scruple(payment.external_data.as_str(), payment.external_id.clone())
+                    .unwrap_or_else(|_| ApiPaymentData::Lightning(String::new()))
             }
             PaymentMethod::Paypal | PaymentMethod::Gateway => {
                 ApiPaymentData::Lightning(String::new())

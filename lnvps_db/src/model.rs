@@ -2045,11 +2045,89 @@ pub struct OnchainAddressOwner {
     pub status: OnchainAddressOwnerStatus,
     pub credited_outpoint: Option<String>,
     pub notified_outpoint: Option<String>,
+    /// Method a late deposit is booked under: `OnChain` or `Scruple`.
+    pub payment_method: PaymentMethod,
+}
+
+/// A receive address generated offline. Only the address is known here, never
+/// the key that spends from it.
+#[derive(FromRow, Clone, Debug, Default)]
+pub struct ScrupleAddress {
+    pub id: u64,
+    pub company_id: u64,
+    pub address: String,
+    pub created: DateTime<Utc>,
+    /// When it was handed to an order. An address is never handed out twice.
+    pub assigned: Option<DateTime<Utc>>,
+    /// Id of the payment or top-up it was assigned to.
+    pub reference: Option<Vec<u8>>,
+    pub user_id: Option<u64>,
+    /// Quoted price of one XSL in msat.
+    pub price_msat: Option<u64>,
+    pub quoted_grains: Option<u64>,
+    pub quote_expires: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrupleQuote {
+    pub user_id: u64,
+    pub price_msat: u64,
+    pub grains: u64,
+    pub expires: DateTime<Utc>,
+}
+
+#[derive(Type, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u16)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrupleDepositStatus {
+    /// Seen, waiting for confirmations.
+    #[default]
+    Detected = 0,
+    Settled = 1,
+    /// Left the chain. `settled` tells whether it had been credited before.
+    Reverted = 2,
+    /// Worth less than one sat.
+    Ignored = 3,
+}
+
+#[derive(FromRow, Clone, Debug, Default)]
+pub struct ScrupleDeposit {
+    pub id: u64,
+    pub scruple_address_id: u64,
+    pub txid: String,
+    pub vout: u32,
+    pub grains: u64,
+    /// Worth in msat, fixed when the deposit is first seen: at the quoted price
+    /// until the quote expires, at the current price after that.
+    pub value_msat: u64,
+    pub status: ScrupleDepositStatus,
+    pub created: DateTime<Utc>,
+    pub settled: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub address: String,
+    #[sqlx(default)]
+    pub user_id: Option<u64>,
+    #[sqlx(default)]
+    pub reference: Option<Vec<u8>>,
+}
+
+impl ScrupleDeposit {
+    pub fn outpoint(&self) -> String {
+        format!("{}:{}", self.txid, self.vout)
+    }
 }
 
 pub fn onchain_address_hash(address: &str) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     Sha256::digest(address.as_bytes()).to_vec()
+}
+
+fn json_string_field(data: &EncryptedString, field: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(data.as_str())
+        .ok()?
+        .get(field)?
+        .as_str()
+        .map(str::to_string)
 }
 
 impl SubscriptionPayment {
@@ -2060,13 +2138,8 @@ impl SubscriptionPayment {
     pub fn onchain_receive_address(&self) -> Option<String> {
         match self.payment_method {
             PaymentMethod::OnChain => Some(self.external_data.as_str().to_string()),
-            PaymentMethod::FixedFloat => {
-                serde_json::from_str::<serde_json::Value>(self.external_data.as_str())
-                    .ok()?
-                    .get("receive_address")?
-                    .as_str()
-                    .map(str::to_string)
-            }
+            PaymentMethod::FixedFloat => json_string_field(&self.external_data, "receive_address"),
+            PaymentMethod::Scruple => json_string_field(&self.external_data, "address"),
             _ => None,
         }
         .filter(|a| !a.is_empty())
@@ -2913,10 +2986,12 @@ pub enum PaymentMethod {
     /// A cryptocurrency (XMR, LTC, ETH, USDTTRC) paid through a third-party swap into our on-chain Bitcoin wallet
     FixedFloat,
     Gateway,
+    /// Scruple (XSL) paid to one of our pre-generated watch-only addresses
+    Scruple,
 }
 
 impl PaymentMethod {
-    pub const ALL: [PaymentMethod; 7] = [
+    pub const ALL: [PaymentMethod; 8] = [
         PaymentMethod::Lightning,
         PaymentMethod::Revolut,
         PaymentMethod::Paypal,
@@ -2924,6 +2999,7 @@ impl PaymentMethod {
         PaymentMethod::OnChain,
         PaymentMethod::FixedFloat,
         PaymentMethod::Gateway,
+        PaymentMethod::Scruple,
     ];
 
     pub fn api_name(&self) -> String {
@@ -2949,6 +3025,7 @@ impl Display for PaymentMethod {
             PaymentMethod::OnChain => write!(f, "OnChain"),
             PaymentMethod::FixedFloat => write!(f, "FixedFloat"),
             PaymentMethod::Gateway => write!(f, "Gateway"),
+            PaymentMethod::Scruple => write!(f, "Scruple"),
         }
     }
 }
@@ -2965,6 +3042,7 @@ impl FromStr for PaymentMethod {
             "onchain" => Ok(PaymentMethod::OnChain),
             "fixedfloat" => Ok(PaymentMethod::FixedFloat),
             "gateway" => Ok(PaymentMethod::Gateway),
+            "scruple" => Ok(PaymentMethod::Scruple),
             _ => bail!("Unknown payment method: {}", s),
         }
     }
@@ -4826,6 +4904,7 @@ mod tests {
                 PaymentMethod::OnChain => 4,
                 PaymentMethod::FixedFloat => 5,
                 PaymentMethod::Gateway => 6,
+                PaymentMethod::Scruple => 7,
             }
         }
         for (i, m) in PaymentMethod::ALL.iter().enumerate() {
@@ -5181,6 +5260,49 @@ pub struct FixedFloatProviderConfig {
     pub afftax: Option<f32>,
 }
 
+/// Scruple (XSL) configuration: a scruple-electrum server watched for deposits
+/// to addresses generated offline. Holds no key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScrupleProviderConfig {
+    /// Base URL of the scruple-electrum server
+    pub url: String,
+    /// `mainnet`, `testnet` or `devnet`
+    pub network: String,
+    /// Confirmations required before a deposit is settled
+    pub min_confirmations: u32,
+    /// Price of one XSL in msat, set by the operator. There is no market feed:
+    /// without it nothing can be quoted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_msat: Option<u64>,
+    /// How long a quoted amount is honoured
+    #[serde(default = "default_scruple_quote_secs")]
+    pub quote_secs: u32,
+    /// How often every address is checked besides the live subscription
+    #[serde(default = "default_scruple_poll_secs")]
+    pub poll_secs: u32,
+    #[serde(default = "default_scruple_timeout_secs")]
+    pub timeout_secs: u32,
+    /// Admins are told when fewer unused addresses than this are left
+    #[serde(default = "default_scruple_low_addresses")]
+    pub low_addresses: u32,
+}
+
+fn default_scruple_quote_secs() -> u32 {
+    3600
+}
+
+fn default_scruple_poll_secs() -> u32 {
+    60
+}
+
+fn default_scruple_timeout_secs() -> u32 {
+    15
+}
+
+fn default_scruple_low_addresses() -> u32 {
+    20
+}
+
 /// Typed provider configuration enum
 /// Wraps all supported payment provider configurations
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -5201,6 +5323,7 @@ pub enum ProviderConfig {
     #[serde(rename = "fixedfloat")]
     FixedFloat(FixedFloatProviderConfig),
     Gateway(GatewayProviderConfig),
+    Scruple(ScrupleProviderConfig),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5275,6 +5398,7 @@ impl ProviderConfig {
             ProviderConfig::OnChain(_) => "onchain",
             ProviderConfig::FixedFloat(_) => "fixedfloat",
             ProviderConfig::Gateway(_) => "gateway",
+            ProviderConfig::Scruple(_) => "scruple",
         }
     }
 
@@ -5288,6 +5412,7 @@ impl ProviderConfig {
             ProviderConfig::OnChain(_) => PaymentMethod::OnChain,
             ProviderConfig::FixedFloat(_) => PaymentMethod::FixedFloat,
             ProviderConfig::Gateway(_) => PaymentMethod::Gateway,
+            ProviderConfig::Scruple(_) => PaymentMethod::Scruple,
         }
     }
 
@@ -5334,6 +5459,13 @@ impl ProviderConfig {
     pub fn as_gateway(&self) -> Option<&GatewayProviderConfig> {
         match self {
             ProviderConfig::Gateway(cfg) => Some(cfg),
+            _ => None,
+        }
+    }
+
+    pub fn as_scruple(&self) -> Option<&ScrupleProviderConfig> {
+        match self {
+            ProviderConfig::Scruple(cfg) => Some(cfg),
             _ => None,
         }
     }

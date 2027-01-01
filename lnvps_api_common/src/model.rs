@@ -793,6 +793,7 @@ pub enum ApiCurrency {
     MCHF,
     MAUD,
     MJPY,
+    XSL,
 }
 
 impl From<Currency> for ApiCurrency {
@@ -817,6 +818,7 @@ impl From<Currency> for ApiCurrency {
             Currency::MCHF => ApiCurrency::MCHF,
             Currency::MAUD => ApiCurrency::MAUD,
             Currency::MJPY => ApiCurrency::MJPY,
+            Currency::XSL => ApiCurrency::XSL,
         }
     }
 }
@@ -843,6 +845,7 @@ impl From<ApiCurrency> for Currency {
             ApiCurrency::MCHF => Currency::MCHF,
             ApiCurrency::MAUD => Currency::MAUD,
             ApiCurrency::MJPY => Currency::MJPY,
+            ApiCurrency::XSL => Currency::XSL,
         }
     }
 }

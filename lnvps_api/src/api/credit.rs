@@ -124,7 +124,7 @@ pub struct ApiCreditTopup {
     pub pr: Option<String>,
     /// The top-up's reference, for later status lookups.
     pub payment_hash: String,
-    /// `lightning`, `onchain` or `fixedfloat`.
+    /// `lightning`, `onchain`, `fixedfloat` or `scruple`.
     pub method: String,
     /// What to pay: an invoice, a receive address or a swap deposit.
     pub data: ApiPaymentData,
@@ -159,6 +159,12 @@ impl ApiCreditTopup {
                     .unwrap_or(ApiPaymentData::Lightning(String::new())),
                 None,
             ),
+            PaymentMethod::Scruple => (
+                "scruple",
+                ApiPaymentData::scruple(&t.external_data, t.external_id.clone())
+                    .unwrap_or(ApiPaymentData::Lightning(String::new())),
+                None,
+            ),
             _ => (
                 "lightning",
                 ApiPaymentData::Lightning(t.external_data.clone()),
@@ -182,7 +188,7 @@ impl ApiCreditTopup {
 struct TopupRequest {
     /// Msat to top up, rounded up to a whole sat.
     amount: u64,
-    /// `lightning` (default), `onchain` or `fixedfloat`.
+    /// `lightning` (default), `onchain`, `fixedfloat` or `scruple`.
     method: Option<String>,
     /// For `fixedfloat`: the coin to pay with, e.g. `XMR`.
     coin: Option<String>,
@@ -285,6 +291,18 @@ async fn v1_topup_credit(
                 .data
                 .to_json()
                 .map_err(|e| ApiError::new(e.to_string()))?;
+        }
+        "scruple" => {
+            let reference: [u8; 32] = rand::random();
+            let order = this
+                .sub_handler
+                .new_credit_topup_scruple(uid, reference, amount)
+                .await
+                .map_err(|e| ApiError::new(e.to_string()))?;
+            expire = (order.expires - chrono::Utc::now()).num_seconds().max(0);
+            topup.payment_method = PaymentMethod::Scruple;
+            topup.invoice_hash = reference.to_vec();
+            topup.external_data = order.external_data;
         }
         other => return ApiData::err(&format!("Unsupported top-up method: {other}")),
     }

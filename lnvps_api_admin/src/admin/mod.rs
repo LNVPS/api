@@ -42,6 +42,7 @@ mod reports;
 mod roles;
 mod routers;
 mod sanctions;
+pub(crate) mod scruple;
 mod subscriptions;
 mod swap_orders;
 #[cfg(test)]
@@ -132,6 +133,7 @@ pub fn admin_router(
         .merge(reports::router())
         .merge(websocket::router())
         .merge(payment_methods::router())
+        .merge(scruple::router())
         .merge(user_payment_methods::router())
         .with_state(RouterState {
             node_control,

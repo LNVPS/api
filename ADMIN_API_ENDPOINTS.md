@@ -7030,7 +7030,7 @@ The RBAC system uses the following permission format: `resource::action`
   "company_base_currency": "string",
   // Base currency of the company that owns this VM (e.g., "EUR")
   "payment_method": "lightning",
-  // AdminPaymentMethod enum: "lightning", "revolut", "paypal", "stripe", "onchain", "fixedfloat"
+  // AdminPaymentMethod enum: "lightning", "revolut", "paypal", "stripe", "onchain", "fixedfloat", "scruple"
   "external_id": "string | null",
   // External payment provider ID
   "is_paid": boolean,
@@ -8677,6 +8677,7 @@ All fields except `webhook_secret` are required when creating:
 | `paypal`      | paypal         | `client_id`, `client_secret`, `mode`                                  |
 | `onchain`     | onchain        | `url`, `cert_path`, `macaroon_path` (`address_type`, `account`, `min_confirmations`, `unpaid_purge_grace_hours` optional) |
 | `fixedfloat`  | fixedfloat     | `api_key`, `api_secret` (`url`, `refcode`, `afftax` optional)         |
+| `scruple`     | scruple        | `url`, `network`, `min_confirmations` (`price_msat`, `quote_secs`, `poll_secs`, `timeout_secs`, `low_addresses` optional) |
 
 ### PartialProviderConfig (Tagged Union) - For Updates
 
@@ -8691,6 +8692,7 @@ Only the `type` field is required; all other fields are optional and will keep t
 | `paypal`      | `client_id`, `client_secret`, `mode`                          |
 | `onchain`     | `url`, `cert_path`, `macaroon_path`, `address_type`, `account` (null clears), `min_confirmations`, `unpaid_purge_grace_hours` |
 | `fixedfloat`  | `api_key`, `api_secret`, `url` (null clears), `refcode` (null clears), `afftax` (null clears) |
+| `scruple`     | `url`, `network`, `min_confirmations`, `price_msat` (null clears, only while disabled), `quote_secs`, `poll_secs`, `timeout_secs`, `low_addresses` |
 
 ### Notes
 
@@ -8700,6 +8702,14 @@ Only the `type` field is required; all other fields are optional and will keep t
 - `revolut` - Revolut Business API
 - `stripe` - Stripe Payments API
 - `paypal` - PayPal REST API
+- `scruple` - Scruple (XSL) watched through a scruple-electrum server. `url` is its `http(s)` base URL, `network` is `mainnet`, `testnet` or `devnet`, and `price_msat` is the price of 1 XSL in msat: an operator setting, since there is no market feed. Created disabled; it cannot be enabled without a price, and customers see it only while it has unused addresses. The server never holds a key: generate addresses in an offline wallet (`scruple wallet new` once per address, then `scruple wallet list --network <network>`) and import them. Refunds are manual: send the XSL from that wallet, then record the refund.
+
+  | Endpoint | Permission | |
+  |---|---|---|
+  | `GET /api/admin/v1/payment_methods/{id}/scruple/status` | `payment_method_config::view` | `available`, `enabled`, `price_msat`, `free_addresses`, `server` (`version`, `network`, `height`, `node_height`, `synced`) or `error`, and the `refunds` notice |
+  | `GET /api/admin/v1/payment_methods/{id}/scruple/addresses` | `payment_method_config::view` | Paginated. `assigned` (bool) filters. Shows who each address was given to and the quote |
+  | `POST /api/admin/v1/payment_methods/{id}/scruple/addresses/import` | `payment_method_config::update` | Body `{addresses: string[]}`, Bech32m only. Returns `imported`, `already_known` and `used_on_chain` (left out because they were paid before) |
+  | `GET /api/admin/v1/payment_methods/{id}/scruple/deposits` | `payment_method_config::view` | Paginated. `status` filters: `detected`, `settled`, `reverted`, `ignored`. A `reverted` row with `settled` set was credited before it left the chain and needs a manual check |
 - `onchain` - On-chain Bitcoin payments (LND wallet backend). `address_type` is one of `witness_pubkey_hash`, `nested_pubkey_hash`, `taproot_pubkey`.
 - `fixedfloat` - Cryptocurrency payments through the FixedFloat exchange API (payment method `fixedfloat`). The customer picks a coin per payment (`coin` query parameter). The coins a company accepts are the config's `supported_currencies`, which for `fixedfloat` must be coins from `XMR`, `LTC`, `ETH` and `USDTTRC`; an empty list accepts all four. Coins are rejected on every other payment method, and a coin cannot be a company or plan currency. Each payment creates a FixedFloat order into that coin whose BTC destination is a fresh address from the company's `onchain` config, so an enabled `onchain` payment method is required as well: creating or enabling a `fixedfloat` config is rejected without one. Changes to the config apply to new payments without a restart. The BTC that arrives is settled by the on-chain watcher at the rate current on arrival. The response hides `api_key` and `api_secret` and returns `has_api_key` and `has_api_secret`. `afftax` is only sent together with `refcode`.
 

@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::swap::{SwapOrder, SwapOrderRequest, SwapProvider};
-pub use crypto::OnChainAddress;
+pub use crypto::{CoinOrder, OnChainAddress};
 use crypto::{CryptoContext, ONCHAIN_EXPIRE_SECS, SWAP_EXPIRE_SECS};
 use gateway_card::CARD_EXPIRE_SECS;
 
@@ -129,7 +129,7 @@ pub(crate) fn fixedfloat_coin_accepted(
     config: &lnvps_db::PaymentMethodConfig,
     coin: Currency,
 ) -> bool {
-    if !coin.is_crypto() || coin == Currency::BTC {
+    if !lnvps_api_common::is_swap_coin(coin) {
         return false;
     }
     if config.supported_currencies.is_empty() {
@@ -312,6 +312,7 @@ pub struct SubscriptionHandler {
     onchain: Arc<dyn OnChainProvider>,
     revolut: Option<Arc<dyn FiatPaymentService>>,
     swap: Option<Arc<dyn SwapProvider>>,
+    scruple: lnvps_api_common::ScrupleProviders,
 
     pe: PricingEngine,
     vm_provisioner: VmProvisioner,
@@ -343,6 +344,7 @@ impl SubscriptionHandler {
         Ok(Self {
             revolut,
             swap: None,
+            scruple: lnvps_api_common::ScrupleProviders::new(db.clone()),
             gateways: lnvps_api_common::GatewayDirectory::new(
                 db.clone(),
                 Arc::new(crate::payments::gateway::InProcessGateway::new(
@@ -488,6 +490,114 @@ impl SubscriptionHandler {
             receive_address,
         })
         .await
+    }
+
+    pub fn scruple(&self) -> &lnvps_api_common::ScrupleProviders {
+        &self.scruple
+    }
+
+    async fn new_scruple_order(
+        &self,
+        company_id: u64,
+        user_id: u64,
+        reference: [u8; 32],
+        currency: Currency,
+        amount_msat: u64,
+    ) -> Result<CoinOrder> {
+        ensure!(
+            currency == Currency::BTC,
+            "Cannot create Scruple payments for non-BTC currency"
+        );
+        let order = self
+            .scruple
+            .new_order(company_id, user_id, &reference, amount_msat)
+            .await?;
+        info!(
+            "Scruple order {} for user {}: {} XSL at {} msat each",
+            hex::encode(reference),
+            user_id,
+            order.data.amount(),
+            order.data.price_msat
+        );
+        if order.pool_needs_attention() {
+            warn!(
+                "Company {company_id} has {} unused Scruple addresses left",
+                order.free_addresses
+            );
+            if let Err(e) = self
+                .tx
+                .send(lnvps_api_common::WorkJob::SendAdminNotification {
+                    title: Some("Scruple addresses are running out".to_string()),
+                    message: format!(
+                        "Company {company_id} has {} unused Scruple addresses left. Generate more in \
+                         the offline wallet and import them, or the payment method stops being offered.",
+                        order.free_addresses
+                    ),
+                })
+                .await
+            {
+                warn!("Failed to queue Scruple address warning: {e}");
+            }
+        }
+        Ok(CoinOrder {
+            external_data: order.data.to_json()?,
+            expires: order.expires,
+            external_id: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn new_coin_order(
+        &self,
+        method: PaymentMethod,
+        company_id: u64,
+        user_id: u64,
+        reference: [u8; 32],
+        mode: &RenewMode,
+        currency: Currency,
+        amount_msat: u64,
+        memo: String,
+        ctx: &CryptoContext,
+    ) -> Result<CoinOrder> {
+        if method == PaymentMethod::Scruple {
+            return self
+                .new_scruple_order(company_id, user_id, reference, currency, amount_msat)
+                .await;
+        }
+        let order = self
+            .new_fixedfloat_swap(
+                company_id,
+                mode,
+                currency,
+                amount_msat,
+                memo,
+                hex::encode(reference),
+                ctx,
+            )
+            .await?;
+        Ok(CoinOrder {
+            external_data: order.data.to_json()?,
+            expires: order.expires,
+            external_id: order.external_id,
+        })
+    }
+
+    pub async fn new_credit_topup_scruple(
+        &self,
+        user_id: u64,
+        reference: [u8; 32],
+        amount_msat: u64,
+    ) -> Result<CoinOrder> {
+        for c in self.db.list_payment_method_configs().await? {
+            if c.payment_method == PaymentMethod::Scruple
+                && lnvps_api_common::scruple_available(self.db.as_ref(), &c).await
+            {
+                return self
+                    .new_scruple_order(c.company_id, user_id, reference, Currency::BTC, amount_msat)
+                    .await;
+            }
+        }
+        bail!("Scruple payments are not available")
     }
 
     pub async fn topup_currency(&self, user_id: u64) -> Currency {
@@ -2069,7 +2179,7 @@ impl SubscriptionHandler {
                     status: Default::default(),
                 }
             }
-            PaymentMethod::FixedFloat => {
+            PaymentMethod::FixedFloat | PaymentMethod::Scruple => {
                 let desc = match payment_type {
                     SubscriptionPaymentType::Purchase => {
                         format!("Subscription purchase: {}", subscription.name)
@@ -2091,13 +2201,15 @@ impl SubscriptionHandler {
                     round_msat_to_sat(converted_amount + tax + processing_fee - credit_covered);
                 let new_id: [u8; 32] = rand::random();
                 let order = self
-                    .new_fixedfloat_swap(
+                    .new_coin_order(
+                        method,
                         subscription.company_id,
+                        subscription.user_id,
+                        new_id,
                         mode,
                         converted_currency,
                         receive_amount,
                         desc,
-                        hex::encode(new_id),
                         &CryptoContext::payment(
                             subscription.company_id,
                             new_id,
@@ -2120,7 +2232,7 @@ impl SubscriptionHandler {
                     currency: converted_currency.to_string(),
                     payment_method: method,
                     payment_type,
-                    external_data: order.data.to_json()?.into(),
+                    external_data: order.external_data.into(),
                     external_id: order.external_id,
                     is_paid: false,
                     rate,
@@ -2868,19 +2980,21 @@ impl SubscriptionHandler {
                     status: Default::default(),
                 }
             }
-            PaymentMethod::FixedFloat => {
+            PaymentMethod::FixedFloat | PaymentMethod::Scruple => {
                 let receive_amount =
                     round_msat_to_sat(p.amount + p.tax + p.processing_fee - credit_covered);
                 let new_id: [u8; 32] = rand::random();
                 let company_id = self.db.get_subscription(subscription_id).await?.company_id;
                 let order = self
-                    .new_fixedfloat_swap(
+                    .new_coin_order(
+                        method,
                         company_id,
+                        user_id,
+                        new_id,
                         mode,
                         p.currency,
                         receive_amount,
                         desc,
-                        hex::encode(new_id),
                         &CryptoContext::payment(
                             company_id,
                             new_id,
@@ -2902,7 +3016,7 @@ impl SubscriptionHandler {
                     currency: p.currency.to_string(),
                     payment_method: method,
                     payment_type,
-                    external_data: order.data.to_json()?.into(),
+                    external_data: order.external_data.into(),
                     external_id: order.external_id,
                     is_paid: false,
                     rate: p.rate.rate,

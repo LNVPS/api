@@ -20,6 +20,7 @@ pub(crate) mod invoice;
 pub(crate) mod onchain;
 #[cfg(feature = "revolut")]
 mod revolut;
+pub(crate) mod scruple;
 #[cfg(feature = "stripe")]
 mod stripe;
 
@@ -73,6 +74,11 @@ pub async fn listen_all_payments(
             sleep(Duration::from_secs(10)).await;
         }
     }));
+
+    ret.push(tokio::spawn(scruple::supervise(
+        db.clone(),
+        sub_handler.clone(),
+    )));
 
     // Fiat settlement listeners load their per-company configs through the
     // PaymentMethodFactory so all payment-config access goes through one place.

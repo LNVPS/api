@@ -47,7 +47,7 @@ use futures::StreamExt;
 use lnvps_api_common::sanctions::{
     DepositDecision, DepositScreen, ListSanctionsProvider, Screener,
 };
-use lnvps_api_common::{CostResult, WorkJob};
+use lnvps_api_common::{CostResult, ScrupleData, WorkJob, round_msat_to_sat};
 use lnvps_db::{
     AccountCreditTopup, AccountType, LNVpsDb, OnchainAddressOwner, PaymentMethod,
     SubscriptionPayment, SubscriptionPaymentType,
@@ -123,6 +123,9 @@ fn receive_address(payment: &SubscriptionPayment) -> Option<String> {
         PaymentMethod::FixedFloat => SwapData::parse(payment.external_data.as_str())
             .ok()
             .map(|d| d.receive_address),
+        PaymentMethod::Scruple => ScrupleData::parse(payment.external_data.as_str())
+            .ok()
+            .map(|d| d.address),
         _ => None,
     }
 }
@@ -133,8 +136,54 @@ fn topup_receive_address(topup: &AccountCreditTopup) -> Option<String> {
         PaymentMethod::FixedFloat => SwapData::parse(&topup.external_data)
             .ok()
             .map(|d| d.receive_address),
+        PaymentMethod::Scruple => ScrupleData::parse(&topup.external_data)
+            .ok()
+            .map(|d| d.address),
         _ => None,
     }
+}
+
+const DEPOSIT_METHODS: [PaymentMethod; 3] = [
+    PaymentMethod::OnChain,
+    PaymentMethod::FixedFloat,
+    PaymentMethod::Scruple,
+];
+
+/// Whether the customer keeps the receive address and may pay it again. A swap
+/// address is the exchange's and is used once.
+fn address_is_reusable(method: PaymentMethod) -> bool {
+    matches!(method, PaymentMethod::OnChain | PaymentMethod::Scruple)
+}
+
+fn method_label(method: PaymentMethod) -> &'static str {
+    match method {
+        PaymentMethod::Scruple => "Scruple",
+        _ => "on-chain",
+    }
+}
+
+fn method_title(method: PaymentMethod) -> &'static str {
+    match method {
+        PaymentMethod::Scruple => "Scruple",
+        _ => "On-chain",
+    }
+}
+
+/// An order for something with one price. Any other payment buys time, as much
+/// as the amount received is worth.
+fn has_fixed_price(payment: &SubscriptionPayment) -> bool {
+    matches!(
+        payment.payment_type,
+        SubscriptionPaymentType::Upgrade | SubscriptionPaymentType::AddonChange
+    )
+}
+
+fn invoiced_msat(payment: &SubscriptionPayment, credit_msat: u64) -> u64 {
+    let fee = match payment.payment_method {
+        PaymentMethod::OnChain => 0,
+        _ => payment.processing_fee,
+    };
+    round_msat_to_sat((payment.amount + payment.tax + fee).saturating_sub(credit_msat))
 }
 
 impl OnChainPaymentHandler {
@@ -229,15 +278,10 @@ impl OnChainPaymentHandler {
     }
 
     async fn topup_for_address(&self, address: &str) -> Result<Option<AccountCreditTopup>> {
-        let mut topups = self
-            .db
-            .list_account_credit_topups_by_method(PaymentMethod::OnChain)
-            .await?;
-        topups.extend(
-            self.db
-                .list_account_credit_topups_by_method(PaymentMethod::FixedFloat)
-                .await?,
-        );
+        let mut topups = Vec::new();
+        for method in DEPOSIT_METHODS {
+            topups.extend(self.db.list_account_credit_topups_by_method(method).await?);
+        }
         Ok(topups
             .into_iter()
             .filter(|t| !lnvps_api_common::is_gateway_payment(t.external_id.as_deref()))
@@ -283,7 +327,7 @@ impl OnChainPaymentHandler {
                     return Ok(false);
                 };
                 if found.is_paid {
-                    if found.payment_method != PaymentMethod::OnChain {
+                    if !address_is_reusable(found.payment_method) {
                         debug!("Deposit {} to settled swap address, ignoring", key);
                         return Ok(true);
                     }
@@ -373,9 +417,13 @@ impl OnChainPaymentHandler {
             .work_commander()
             .send(WorkJob::SendNotification {
                 user_id: topup.user_id,
-                title: Some("On-chain deposit received".to_string()),
+                title: Some(format!(
+                    "{} deposit received",
+                    method_title(topup.payment_method)
+                )),
                 message: format!(
-                    "Your on-chain deposit of {} has been confirmed and credited to your account balance.",
+                    "Your {} deposit of {} has been confirmed and credited to your account balance.",
+                    method_label(topup.payment_method),
                     amount
                 ),
             })
@@ -395,26 +443,104 @@ impl OnChainPaymentHandler {
     /// of the stream are skipped by the same check as ordinary top-ups. The
     /// receive address is deliberately not stored: it must not make later
     /// deposits to the same address look like a top-up address.
-    async fn credit_unclaimed_deposit(
+    pub(crate) async fn credit_unclaimed_deposit(
         &self,
         user_id: u64,
+        method: PaymentMethod,
         key: &str,
         amount_msat: u64,
     ) -> Result<()> {
-        let id = self
-            .db
-            .insert_account_credit_topup(&AccountCreditTopup {
-                user_id,
-                amount: amount_msat,
-                currency: "BTC".to_string(),
-                payment_method: PaymentMethod::OnChain,
-                invoice_hash: rand::random::<[u8; 32]>().to_vec(),
-                external_data: String::new(),
-                external_id: Some(key.to_string()),
-                ..Default::default()
-            })
-            .await?;
+        let id = match self.db.get_account_credit_topup_by_ext_id(key).await? {
+            Some(t) => t.id,
+            None => {
+                self.db
+                    .insert_account_credit_topup(&AccountCreditTopup {
+                        user_id,
+                        amount: amount_msat,
+                        currency: "BTC".to_string(),
+                        payment_method: method,
+                        invoice_hash: rand::random::<[u8; 32]>().to_vec(),
+                        external_data: String::new(),
+                        external_id: Some(key.to_string()),
+                        ..Default::default()
+                    })
+                    .await?
+            }
+        };
         self.settle_topup(id).await
+    }
+
+    async fn held_credit_msat(&self, payment: &SubscriptionPayment) -> Result<u64> {
+        Ok(self
+            .db
+            .list_account_credit_debits_by_payment(&payment.id)
+            .await?
+            .iter()
+            .map(|d| d.payment_amount)
+            .sum())
+    }
+
+    /// Complete an order that has one price, whatever the coins are worth in
+    /// time. Less than the price is credited to the balance and leaves the
+    /// order open; anything above it is credited too. A swap is never short:
+    /// the exchange only pays out a complete order, at a floating rate.
+    async fn settle_fixed_price(
+        &self,
+        mut payment: SubscriptionPayment,
+        key: String,
+        amount_msat: u64,
+    ) -> Result<()> {
+        let method = payment.payment_method;
+        let due = invoiced_msat(&payment, self.held_credit_msat(&payment).await?);
+        if amount_msat < due && method != PaymentMethod::FixedFloat {
+            warn!(
+                "Deposit {} of {} msat is less than the {} msat due on payment {}, crediting it instead",
+                key,
+                amount_msat,
+                due,
+                hex::encode(&payment.id)
+            );
+            if payment.external_id.as_ref() == Some(&key) {
+                payment.external_id = None;
+                self.db.update_subscription_payment(&payment).await?;
+            }
+            return self
+                .credit_unclaimed_deposit(payment.user_id, method, &key, amount_msat)
+                .await;
+        }
+        if amount_msat > due {
+            self.credit_unclaimed_deposit(
+                payment.user_id,
+                method,
+                &format!("{key}:excess"),
+                amount_msat - due,
+            )
+            .await?;
+        }
+        self.claim_credit_msat(&payment).await?;
+        info!(
+            "Settling fixed price payment {} with {} msat from {}",
+            hex::encode(&payment.id),
+            amount_msat,
+            key
+        );
+        payment.external_id = Some(key);
+        self.db.update_subscription_payment(&payment).await?;
+        self.sub_handler.complete_payment(&payment).await?;
+        Ok(())
+    }
+
+    /// Forget a deposit that left the chain before it was settled, so its order
+    /// is open again and can be cleaned up.
+    pub(crate) async fn handle_reverted(&self, txid: &str, vout: u32) -> Result<()> {
+        let key = deposit_key(txid, vout);
+        if let Ok(mut payment) = self.db.get_subscription_payment_by_ext_id(&key).await
+            && !payment.is_paid
+        {
+            payment.external_id = None;
+            self.db.update_subscription_payment(&payment).await?;
+        }
+        Ok(())
     }
 
     async fn owner_reachable(&self, user_id: u64) -> bool {
@@ -452,11 +578,15 @@ impl OnChainPaymentHandler {
         if self.owner_reachable(owner.user_id).await {
             self.queue(WorkJob::SendNotification {
                 user_id: owner.user_id,
-                title: Some("We have seen your on-chain payment".to_string()),
+                title: Some(format!(
+                    "We have seen your {} payment",
+                    method_label(owner.payment_method)
+                )),
                 message: format!(
-                    "We can see your on-chain payment of {} sats (transaction {}). \
+                    "We can see your {} payment of {} sats (transaction {}). \
                      The order it was for has expired and been removed, so once the payment \
                      confirms we will add it to your account credit. You do not need to do anything.",
+                    method_label(owner.payment_method),
                     amount_msat / 1000,
                     txid
                 ),
@@ -464,7 +594,10 @@ impl OnChainPaymentHandler {
             .await;
         } else {
             self.queue(WorkJob::SendAdminNotification {
-                title: Some("Late on-chain payment seen, owner unreachable".to_string()),
+                title: Some(format!(
+                    "Late {} payment seen, owner unreachable",
+                    method_label(owner.payment_method)
+                )),
                 message: format!(
                     "An unconfirmed deposit of {} sats (outpoint {}) arrived at {}, which belonged \
                      to a removed order of user {}. The user has no email and no nostr key, so they \
@@ -487,14 +620,15 @@ impl OnChainPaymentHandler {
         key: &str,
         amount_msat: u64,
     ) -> Result<()> {
-        let note = format!("{key}: late on-chain payment after the order was removed");
+        let label = method_label(owner.payment_method);
+        let note = format!("{key}: late {label} payment after the order was removed");
         if owner.credited_outpoint.as_deref() == Some(key) {
             debug!("Late deposit {} already credited", key);
             return Ok(());
         }
         if !self
             .screen(
-                PaymentMethod::OnChain,
+                owner.payment_method,
                 key,
                 owner.address.as_str(),
                 amount_msat,
@@ -535,9 +669,11 @@ impl OnChainPaymentHandler {
         if reachable {
             self.queue(WorkJob::SendNotification {
                 user_id: owner.user_id,
-                title: Some("Your on-chain payment was added to your account credit".to_string()),
+                title: Some(format!(
+                    "Your {label} payment was added to your account credit"
+                )),
                 message: format!(
-                    "Your on-chain payment of {sats} sats (transaction {txid}) has confirmed. \
+                    "Your {label} payment of {sats} sats (transaction {txid}) has confirmed. \
                      The order it was for had expired and been removed, so we have added the full \
                      amount received to your account credit.{mismatch} Your credit balance is now \
                      {} sats. To use it, order a VM from the dashboard and pay with your account credit.",
@@ -551,7 +687,7 @@ impl OnChainPaymentHandler {
             .map(|id| format!("[VM{id}] "))
             .unwrap_or_default();
         self.queue(WorkJob::SendAdminNotification {
-            title: Some(format!("{vm}Late on-chain payment credited")),
+            title: Some(format!("{vm}Late {label} payment credited")),
             message: format!(
                 "A deposit of {sats} sats (outpoint {key}) arrived at {}, which belonged to a \
                  removed order (user {}, VM {}, subscription {}). It has been credited to the \
@@ -578,15 +714,10 @@ impl OnChainPaymentHandler {
     }
 
     async fn payment_for_address(&self, address: &str) -> Result<Option<SubscriptionPayment>> {
-        let mut payments = self
-            .db
-            .list_subscription_payments_by_method(PaymentMethod::OnChain)
-            .await?;
-        payments.extend(
-            self.db
-                .list_subscription_payments_by_method(PaymentMethod::FixedFloat)
-                .await?,
-        );
+        let mut payments = Vec::new();
+        for method in DEPOSIT_METHODS {
+            payments.extend(self.db.list_subscription_payments_by_method(method).await?);
+        }
         Ok(payments
             .into_iter()
             .filter(|p| !lnvps_api_common::is_gateway_payment(p.external_id.as_deref()))
@@ -654,7 +785,7 @@ impl OnChainPaymentHandler {
     /// the current rate and tags it with the deposit key (`external_id`), so
     /// settlement at `Confirmed` needs no further pricing — time to confirm
     /// does not matter to the customer.
-    async fn handle_detected(
+    pub(crate) async fn handle_detected(
         &self,
         address: &str,
         txid: &str,
@@ -698,13 +829,12 @@ impl OnChainPaymentHandler {
         {
             return Ok(());
         }
-        let credit_msat: u64 = self
-            .db
-            .list_account_credit_debits_by_payment(&payment.id)
-            .await?
-            .iter()
-            .map(|d| d.payment_amount)
-            .sum();
+        if has_fixed_price(&payment) {
+            payment.external_id = Some(key);
+            self.db.update_subscription_payment(&payment).await?;
+            return Ok(());
+        }
+        let credit_msat = self.held_credit_msat(&payment).await?;
         self.regenerate(&mut payment, amount_msat + credit_msat)
             .await?;
         info!(
@@ -748,12 +878,15 @@ impl OnChainPaymentHandler {
             .sub_handler
             .work_commander()
             .send(WorkJob::SendAdminNotification {
-                title: Some(format!("[VM{}] On-chain deposit to deleted VM", vm_id)),
+                title: Some(format!(
+                    "[VM{}] {} deposit to deleted VM",
+                    vm_id,
+                    method_title(payment.payment_method)
+                )),
                 message: format!(
-                    "An on-chain deposit of {} sats (outpoint {}) arrived for deleted VM #{} (user {}).\n\
+                    "A deposit of {} sats (outpoint {}) arrived for deleted VM #{} (user {}).\n\
                      Receive address: {}\n\
                      The deposit has been credited to the user's account balance.",
-
                     amount_msat / 1000,
                     key,
                     vm_id,
@@ -796,7 +929,7 @@ impl OnChainPaymentHandler {
         };
 
         let already_priced = priced.is_some();
-        let payment = match priced {
+        let mut payment = match priced {
             Some(p) => p,
             None => match self.payment_for_address(address).await? {
                 Some(p) => p,
@@ -812,7 +945,7 @@ impl OnChainPaymentHandler {
             },
         };
 
-        if payment.is_paid && payment.payment_method != PaymentMethod::OnChain {
+        if payment.is_paid && !address_is_reusable(payment.payment_method) {
             debug!(
                 "Deposit {} to settled swap address of payment {}, ignoring",
                 key,
@@ -846,15 +979,21 @@ impl OnChainPaymentHandler {
             // Credit the owner so the funds are not stranded, then alert the
             // admins. The credit is keyed by the outpoint, so a replay is
             // skipped before reaching here.
-            self.credit_unclaimed_deposit(payment.user_id, &key, amount_msat)
-                .await?;
+            self.credit_unclaimed_deposit(
+                payment.user_id,
+                payment.payment_method,
+                &key,
+                amount_msat,
+            )
+            .await?;
             return self
                 .notify_deleted_vm_deposit(payment, vm.id, address, &key, amount_msat)
                 .await;
         }
 
-        if !payment.is_paid {
-            let mut payment = payment;
+        if !payment.is_paid && has_fixed_price(&payment) {
+            self.settle_fixed_price(payment, key, amount_msat).await?;
+        } else if !payment.is_paid {
             // Price now unless Detected already did (and for the same gross
             // amount — a replaced tx could change the output value).
             let gross = amount_msat + self.claim_credit_msat(&payment).await?;
@@ -872,7 +1011,7 @@ impl OnChainPaymentHandler {
             payment.external_id = Some(key);
             self.db.update_subscription_payment(&payment).await?;
             self.sub_handler.complete_payment(&payment).await?;
-        } else if payment.payment_method != PaymentMethod::OnChain {
+        } else if !address_is_reusable(payment.payment_method) {
             debug!(
                 "Deposit {} to settled swap address of payment {}, ignoring",
                 key,
@@ -902,9 +1041,9 @@ impl OnChainPaymentHandler {
                 // no-VM fallback).
                 amount: payment.amount,
                 currency: payment.currency.clone(),
-                payment_method: PaymentMethod::OnChain,
+                payment_method: payment.payment_method,
                 payment_type: SubscriptionPaymentType::Renewal,
-                external_data: address.into(),
+                external_data: payment.external_data.clone(),
                 external_id: Some(key),
                 is_paid: false,
                 rate: payment.rate,
@@ -1037,6 +1176,11 @@ impl OnChainPaymentHandler {
                         .await
                     {
                         error!("onchain detect error for {}: {}", txid, e);
+                    }
+                }
+                ChainPaymentUpdate::Reverted { txid, vout, .. } => {
+                    if let Err(e) = self.handle_reverted(&txid, vout).await {
+                        error!("onchain revert error for {}: {}", txid, e);
                     }
                 }
                 ChainPaymentUpdate::Error(e) => bail!("onchain stream error: {}", e),
@@ -2345,6 +2489,72 @@ mod tests {
             .await?;
         let topups = db.account_credit_topups.lock().await;
         assert_eq!(topups.iter().filter(|t| t.is_paid).count(), 1);
+        Ok(())
+    }
+
+    async fn fixed_price_payment(
+        db: &MockDb,
+        payment: &SubscriptionPayment,
+        payment_type: SubscriptionPaymentType,
+    ) -> Result<()> {
+        let mut rows = db.subscription_payments.lock().await;
+        let p = rows.iter_mut().find(|p| p.id == payment.id).unwrap();
+        p.payment_type = payment_type;
+        p.time_value = Some(0);
+        p.metadata = Some(serde_json::json!({ "new_cpu": 8 }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_underpaid_fixed_price_order_is_credited_not_completed() -> Result<()> {
+        for payment_type in [
+            SubscriptionPaymentType::Upgrade,
+            SubscriptionPaymentType::AddonChange,
+        ] {
+            let (db, _provider, handler, payment) = setup().await?;
+            fixed_price_payment(&db, &payment, payment_type).await?;
+            handler
+                .handle_detected(ADDRESS, "tx1", 0, EXPECTED / 2)
+                .await?;
+            handler
+                .handle_deposit(ADDRESS, "tx1", 0, EXPECTED / 2)
+                .await?;
+            handler
+                .handle_deposit(ADDRESS, "tx1", 0, EXPECTED / 2)
+                .await?;
+            let p = get_payment(&db, &payment.id).await;
+            assert!(!p.is_paid, "{payment_type:?}");
+            assert_eq!(p.time_value, Some(0));
+            let topups = db.account_credit_topups.lock().await;
+            assert_eq!(topups.len(), 1);
+            assert_eq!(topups[0].amount, EXPECTED / 2);
+            assert!(topups[0].is_paid);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_paid_fixed_price_order_adds_no_time_and_credits_the_rest() -> Result<()> {
+        for extra in [0, 300_000] {
+            let (db, _provider, handler, payment) = setup().await?;
+            fixed_price_payment(&db, &payment, SubscriptionPaymentType::Upgrade).await?;
+            handler
+                .handle_detected(ADDRESS, "tx1", 0, EXPECTED + extra)
+                .await?;
+            for _ in 0..2 {
+                handler
+                    .handle_deposit(ADDRESS, "tx1", 0, EXPECTED + extra)
+                    .await?;
+            }
+            let p = get_payment(&db, &payment.id).await;
+            assert!(p.is_paid);
+            assert_eq!(p.time_value, Some(0));
+            assert_eq!((p.amount, p.tax), (AMOUNT, TAX));
+            let topups = db.account_credit_topups.lock().await;
+            let credited: u64 = topups.iter().map(|t| t.amount).sum();
+            assert_eq!(credited, extra);
+            assert!(topups.iter().all(|t| t.is_paid));
+        }
         Ok(())
     }
 

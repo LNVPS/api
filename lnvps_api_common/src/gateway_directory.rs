@@ -110,7 +110,7 @@ impl GatewayDirectory {
             PaymentMethod::OnChain => self.onchain.clone(),
             PaymentMethod::FixedFloat => self.swap.clone(),
             PaymentMethod::Revolut | PaymentMethod::Stripe => self.card.clone(),
-            PaymentMethod::Paypal | PaymentMethod::Gateway => None,
+            PaymentMethod::Paypal | PaymentMethod::Gateway | PaymentMethod::Scruple => None,
         }
     }
 

@@ -2373,8 +2373,32 @@ async fn v1_terminal_proxy(
 }
 
 async fn v1_get_payment_methods(State(this): State<RouterState>) -> ApiResult<Vec<ApiPaymentInfo>> {
-    let configs = this.db.list_payment_method_configs().await?;
+    let mut configs = Vec::new();
+    for c in this.db.list_payment_method_configs().await? {
+        if c.payment_method != PaymentMethod::Scruple
+            || lnvps_api_common::scruple_available(this.db.as_ref(), &c).await
+        {
+            configs.push(c);
+        }
+    }
     ApiData::ok(build_payment_methods_response(configs))
+}
+
+fn scruple_metadata(config: &lnvps_db::PaymentMethodConfig) -> HashMap<String, String> {
+    let Some(c) = lnvps_api_common::scruple_config(config) else {
+        return HashMap::new();
+    };
+    HashMap::from([
+        (
+            "price_msat".to_string(),
+            c.price_msat.unwrap_or_default().to_string(),
+        ),
+        ("network".to_string(), c.network),
+        (
+            "min_confirmations".to_string(),
+            c.min_confirmations.to_string(),
+        ),
+    ])
 }
 
 fn build_payment_methods_response(
@@ -2396,7 +2420,7 @@ fn build_payment_methods_response(
             };
             ApiPaymentInfo {
                 name: config.payment_method.into(),
-                metadata: HashMap::new(),
+                metadata: scruple_metadata(&config),
                 currencies,
                 processing_fee_rate: config.processing_fee_rate,
                 processing_fee_base: config.processing_fee_base,
@@ -2459,6 +2483,7 @@ fn default_currencies_for_method(method: PaymentMethod) -> Vec<ApiCurrency> {
         PaymentMethod::Paypal => vec![ApiCurrency::EUR, ApiCurrency::USD],
         PaymentMethod::Stripe => vec![ApiCurrency::EUR, ApiCurrency::USD],
         PaymentMethod::Gateway => vec![],
+        PaymentMethod::Scruple => vec![ApiCurrency::XSL],
     }
 }
 
@@ -3969,6 +3994,9 @@ mod tests {
                             ApiCurrency::USDTTRC
                         ]
                     );
+                }
+                ApiPaymentMethod::Scruple => {
+                    assert_eq!(info.currencies, vec![ApiCurrency::XSL]);
                 }
                 ApiPaymentMethod::Credit => unreachable!("credit is not a configurable method"),
                 ApiPaymentMethod::Revolut | ApiPaymentMethod::Paypal | ApiPaymentMethod::Stripe => {

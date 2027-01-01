@@ -1286,6 +1286,7 @@ async fn admin_process_vm_refund(
         .unwrap_or_else(|| "lightning".to_string());
     match payment_method.as_str() {
         "lightning" | "revolut" | "paypal" | "gateway" => {}
+        "scruple" => return ApiData::err(crate::admin::scruple::MANUAL_REFUND_NOTICE),
         _ => {
             return ApiData::err(
                 "Invalid payment method. Must be 'lightning', 'gateway', 'revolut', or 'paypal'",

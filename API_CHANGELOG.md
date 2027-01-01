@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Scruple (XSL) payments** (#4612): new `scruple` payment method, off until an admin sets a price and imports addresses. Customer API: `method=scruple` on VM and subscription renewals, upgrades and `POST /api/v1/account/credit/topup`; payment `data` is `{ scruple: { address, amount, grains, price_msat, outpoint? } }`; `GET /api/v1/payment/methods` lists `scruple` with currency `XSL` and `metadata` `price_msat`, `network`, `min_confirmations` only while it can be used. Admin API: provider type `scruple` on `/api/admin/v1/payment_methods`, and `GET .../{id}/scruple/status`, `GET .../{id}/scruple/addresses`, `POST .../{id}/scruple/addresses/import`, `GET .../{id}/scruple/deposits`. Refunds are manual. Migration `20270101131917_scruple_payments.sql`.
+
 - **Customers are told when an abuse case opens**: `POST /api/admin/v1/abuse/cases` on a VM now notifies its owner with the case number and `summary`, before any action is recorded. No request or response change, no migration.
 
 - **VM offers nearly sold out** (#3793): `GET /api/v1/vm/templates` gives each `ApiVmTemplate` and each region's `ApiCustomTemplateParams` an `almost_sold_out` flag (default `false`), true when CPU, memory, disk of the offer's kind, or the region's IPv4 ranges are more than 90% used. Additive, no migration.
@@ -126,6 +128,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Underpaid on-chain upgrades** (#4612): an on-chain deposit to an upgrade or add-on order completed the order whatever its amount, and added renewal time to it. A deposit below the price is now credited to the account and leaves the order open; anything above the price is credited too.
 - **Refunds return the tax**: the refundable ceiling on a payment (`GET`/`POST /api/admin/v1/vms/{id}/payments/{payment_id}/refund`) is now the gross charge (net + tax), and the default refund amount returns everything charged. Previously only the net `amount` could be refunded, so the VAT was never returned. Refund rows still carry the net in `amount` and the VAT in `tax`, so reports are unchanged. Lightning refunds from `POST /api/admin/v1/vms/{id}/refund` now reverse the VAT inside the amount paid.
 
 - **VM stats on libvirt hosts** — CPU usage, uptime, network and disk counters were always 0 and memory always 100% for VMs on libvirt hosts (marketplace nodes included). They now come from the domain's own counters and the guest's balloon statistics. `GET /api/v1/vm/{id}/time-series` returns an empty series instead of a 500, since libvirt keeps no history.

@@ -12,13 +12,14 @@ use crate::{
     NewAuditEntry, OnchainAddressOwner, OnchainAddressOwnerStatus, PaymentMethod,
     PaymentMethodConfig, PaymentType, Referral, ReferralCostUsage, ReferralPayout, Region,
     RegionStats, Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind,
-    RouterTunnelTraffic, Subscription, SubscriptionLineItem, SubscriptionPayment,
-    SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User,
-    UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan,
-    VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy,
-    VmFirewallRule, VmHistory, VmHost, VmHostDisk, VmIpAssignment, VmIpWait, VmMigration,
-    VmOsImage, VmTemplate, VmTrafficDaily, VmTrafficSample, VmTrafficTotal, VpnDevice,
-    VpnPeerTemplate, VpnService, VpnSubscription, WebauthnCredential,
+    RouterTunnelTraffic, ScrupleAddress, ScrupleDeposit, ScrupleDepositStatus, ScrupleQuote,
+    Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentWithCompany,
+    SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User, UserPaymentMethod, UserSshKey, Vm,
+    VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan, VmCustomPricing, VmCustomPricingDisk,
+    VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy, VmFirewallRule, VmHistory, VmHost,
+    VmHostDisk, VmIpAssignment, VmIpWait, VmMigration, VmOsImage, VmTemplate, VmTrafficDaily,
+    VmTrafficSample, VmTrafficTotal, VpnDevice, VpnPeerTemplate, VpnService, VpnSubscription,
+    WebauthnCredential,
 };
 #[cfg(feature = "admin")]
 use crate::{AdminDb, AdminRole, AdminRoleAssignment, AdminVmHost};
@@ -163,11 +164,12 @@ async fn record_onchain_address_owners(
     vm_id: Option<u64>,
 ) -> Result<()> {
     let payments: Vec<SubscriptionPayment> = sqlx::query_as(
-        "SELECT * FROM subscription_payment WHERE subscription_id = ? AND payment_method IN (?, ?)",
+        "SELECT * FROM subscription_payment WHERE subscription_id = ? AND payment_method IN (?, ?, ?)",
     )
     .bind(subscription_id)
     .bind(PaymentMethod::OnChain as u16)
     .bind(PaymentMethod::FixedFloat as u16)
+    .bind(PaymentMethod::Scruple as u16)
     .fetch_all(&mut **tx)
     .await?;
     let (unpaid, paid): (Vec<_>, Vec<_>) = payments.into_iter().partition(|p| !p.is_paid);
@@ -183,8 +185,8 @@ async fn record_onchain_address_owners(
         .await?;
         sqlx::query(
             "INSERT INTO onchain_address_owner \
-             (address, address_hash, user_id, subscription_id, payment_id, vm_id, expires, currency, amount) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id",
+             (address, address_hash, user_id, subscription_id, payment_id, vm_id, expires, currency, amount, payment_method) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id",
         )
         .bind(EncryptedString::new(address.clone()))
         .bind(crate::onchain_address_hash(&address))
@@ -203,6 +205,10 @@ async fn record_onchain_address_owners(
                         * 1000
                 }),
         )
+        .bind(match p.payment_method {
+            PaymentMethod::Scruple => PaymentMethod::Scruple,
+            _ => PaymentMethod::OnChain,
+        })
         .execute(&mut **tx)
         .await?;
     }
@@ -6815,12 +6821,13 @@ impl LNVpsDbBase for LNVpsDbMysql {
         note: &str,
     ) -> DbResult<Option<u64>> {
         let mut tx = self.db.begin().await?;
-        let user_id: Option<u64> =
-            sqlx::query_scalar("SELECT user_id FROM onchain_address_owner WHERE id = ? FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(user_id) = user_id else {
+        let owner: Option<(u64, PaymentMethod)> = sqlx::query_as(
+            "SELECT user_id, payment_method FROM onchain_address_owner WHERE id = ? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((user_id, payment_method)) = owner else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -6832,7 +6839,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         )
         .bind(user_id)
         .bind(amount_msat)
-        .bind(PaymentMethod::OnChain)
+        .bind(payment_method)
         .bind(crate::onchain_address_hash(&format!("late:{outpoint}")))
         .bind(outpoint)
         .bind(amount_msat)
@@ -6873,6 +6880,188 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .await?;
         tx.commit().await?;
         Ok(Some(new_balance))
+    }
+
+    async fn insert_scruple_addresses(
+        &self,
+        company_id: u64,
+        addresses: &[String],
+    ) -> DbResult<u64> {
+        let mut tx = self.db.begin().await?;
+        let mut added = 0;
+        for address in addresses {
+            added += sqlx::query(
+                "INSERT IGNORE INTO scruple_address (company_id, address) VALUES (?, ?)",
+            )
+            .bind(company_id)
+            .bind(address)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    async fn assign_scruple_address(
+        &self,
+        company_id: u64,
+        reference: &[u8],
+    ) -> DbResult<Option<ScrupleAddress>> {
+        let r = sqlx::query(
+            "UPDATE scruple_address SET assigned = NOW(), reference = ? \
+             WHERE company_id = ? AND assigned IS NULL ORDER BY id LIMIT 1",
+        )
+        .bind(reference)
+        .bind(company_id)
+        .execute(&self.db)
+        .await?;
+        if r.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(
+            sqlx::query_as("SELECT * FROM scruple_address WHERE reference = ?")
+                .bind(reference)
+                .fetch_optional(&self.db)
+                .await?,
+        )
+    }
+
+    async fn set_scruple_quote(&self, address: &str, quote: &ScrupleQuote) -> DbResult<()> {
+        sqlx::query(
+            "UPDATE scruple_address SET user_id = ?, price_msat = ?, quoted_grains = ?, \
+             quote_expires = ? WHERE address = ?",
+        )
+        .bind(quote.user_id)
+        .bind(quote.price_msat)
+        .bind(quote.grains)
+        .bind(quote.expires)
+        .bind(address)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_scruple_address(&self, address: &str) -> DbResult<Option<ScrupleAddress>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM scruple_address WHERE address = ?")
+                .bind(address)
+                .fetch_optional(&self.db)
+                .await?,
+        )
+    }
+
+    async fn count_free_scruple_addresses(&self, company_id: u64) -> DbResult<u64> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scruple_address WHERE company_id = ? AND assigned IS NULL",
+        )
+        .bind(company_id)
+        .fetch_one(&self.db)
+        .await?;
+        Ok(n as u64)
+    }
+
+    async fn list_scruple_addresses(
+        &self,
+        company_id: u64,
+        assigned: Option<bool>,
+        limit: u64,
+        offset: u64,
+    ) -> DbResult<(Vec<ScrupleAddress>, u64)> {
+        let filter = "WHERE company_id = ? AND (? IS NULL OR (assigned IS NOT NULL) = ?)";
+        let rows = sqlx::query_as(&format!(
+            "SELECT * FROM scruple_address {filter} ORDER BY assigned DESC, id DESC LIMIT ? OFFSET ?"
+        ))
+        .bind(company_id)
+        .bind(assigned)
+        .bind(assigned)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.db)
+        .await?;
+        let total: i64 =
+            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM scruple_address {filter}"))
+                .bind(company_id)
+                .bind(assigned)
+                .bind(assigned)
+                .fetch_one(&self.db)
+                .await?;
+        Ok((rows, total as u64))
+    }
+
+    async fn insert_scruple_deposit(&self, deposit: &ScrupleDeposit) -> DbResult<ScrupleDeposit> {
+        sqlx::query(
+            "INSERT INTO scruple_deposit \
+             (scruple_address_id, txid, vout, grains, value_msat, status) \
+             VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id",
+        )
+        .bind(deposit.scruple_address_id)
+        .bind(&deposit.txid)
+        .bind(deposit.vout)
+        .bind(deposit.grains)
+        .bind(deposit.value_msat)
+        .bind(deposit.status)
+        .execute(&self.db)
+        .await?;
+        self.get_scruple_deposit(&deposit.txid, deposit.vout)
+            .await?
+            .ok_or(DbError::Unknown)
+    }
+
+    async fn get_scruple_deposit(&self, txid: &str, vout: u32) -> DbResult<Option<ScrupleDeposit>> {
+        Ok(sqlx::query_as(
+            "SELECT d.*, a.address, a.user_id, a.reference FROM scruple_deposit d \
+             JOIN scruple_address a ON a.id = d.scruple_address_id WHERE d.txid = ? AND d.vout = ?",
+        )
+        .bind(txid)
+        .bind(vout)
+        .fetch_optional(&self.db)
+        .await?)
+    }
+
+    async fn set_scruple_deposit_status(
+        &self,
+        id: u64,
+        status: ScrupleDepositStatus,
+    ) -> DbResult<()> {
+        sqlx::query(
+            "UPDATE scruple_deposit SET status = ?, \
+             settled = IF(?, COALESCE(settled, NOW()), settled) WHERE id = ?",
+        )
+        .bind(status)
+        .bind(status == ScrupleDepositStatus::Settled)
+        .bind(id)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_scruple_deposits(
+        &self,
+        company_id: u64,
+        status: Option<ScrupleDepositStatus>,
+        limit: u64,
+        offset: u64,
+    ) -> DbResult<(Vec<ScrupleDeposit>, u64)> {
+        let from = "FROM scruple_deposit d JOIN scruple_address a ON a.id = d.scruple_address_id \
+                    WHERE a.company_id = ? AND (? IS NULL OR d.status = ?)";
+        let rows = sqlx::query_as(&format!(
+            "SELECT d.*, a.address, a.user_id, a.reference {from} ORDER BY d.id DESC LIMIT ? OFFSET ?"
+        ))
+        .bind(company_id)
+        .bind(status)
+        .bind(status)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.db)
+        .await?;
+        let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) {from}"))
+            .bind(company_id)
+            .bind(status)
+            .bind(status)
+            .fetch_one(&self.db)
+            .await?;
+        Ok((rows, total as u64))
     }
 
     // ----- Marketplace (operator-run compute nodes) -----

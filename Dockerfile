@@ -42,7 +42,7 @@ RUN cargo build --release --locked --bins \
       --features lnvps_api/libvirt \
       -p lnvps_api -p lnvps_api_admin -p lnvps_operator -p lnvps_nostr -p lnvps_agent \
     && mkdir -p /out \
-    && cp target/release/lnvps_api target/release/fix_lnurlp_topups \
+    && cp target/release/lnvps_api target/release/fix_lnurlp_topups target/release/scruple_check \
           target/release/lnvps_api_admin target/release/lnvps_operator \
           target/release/lnvps_nostr target/release/lnvps_agent /out/
 
@@ -83,7 +83,7 @@ FROM runtime AS lnvps-api
 # The binary links libvirt.so.0 once the `libvirt` feature is on. The runtime
 # base has no libvirt, so without this the image builds and then cannot start.
 RUN apt update && apt install -y libvirt0 && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/lnvps_api /out/fix_lnurlp_topups ./bin/
+COPY --from=build /out/lnvps_api /out/fix_lnurlp_topups /out/scruple_check ./bin/
 COPY --from=crane /lnvps-host-info-amd64 ./bin/lnvps-host-info
 COPY --from=crane /lnvps-host-info-arm64 ./bin/lnvps-host-info-arm64
 ENTRYPOINT ["./bin/lnvps_api"]

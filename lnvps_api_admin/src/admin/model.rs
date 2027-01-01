@@ -3531,6 +3531,7 @@ pub enum AdminPaymentMethod {
     FixedFloat,
     Gateway,
     Credit,
+    Scruple,
 }
 
 impl AdminPaymentMethod {
@@ -3553,6 +3554,7 @@ impl From<PaymentMethod> for AdminPaymentMethod {
             PaymentMethod::OnChain => AdminPaymentMethod::OnChain,
             PaymentMethod::FixedFloat => AdminPaymentMethod::FixedFloat,
             PaymentMethod::Gateway => AdminPaymentMethod::Gateway,
+            PaymentMethod::Scruple => AdminPaymentMethod::Scruple,
         }
     }
 }
@@ -4673,6 +4675,7 @@ pub enum AdminPaymentMethodType {
     OnChain,
     FixedFloat,
     Gateway,
+    Scruple,
 }
 
 impl From<lnvps_db::PaymentMethod> for AdminPaymentMethodType {
@@ -4685,6 +4688,7 @@ impl From<lnvps_db::PaymentMethod> for AdminPaymentMethodType {
             lnvps_db::PaymentMethod::OnChain => AdminPaymentMethodType::OnChain,
             lnvps_db::PaymentMethod::FixedFloat => AdminPaymentMethodType::FixedFloat,
             lnvps_db::PaymentMethod::Gateway => AdminPaymentMethodType::Gateway,
+            lnvps_db::PaymentMethod::Scruple => AdminPaymentMethodType::Scruple,
         }
     }
 }
@@ -4699,6 +4703,7 @@ impl From<AdminPaymentMethodType> for lnvps_db::PaymentMethod {
             AdminPaymentMethodType::OnChain => lnvps_db::PaymentMethod::OnChain,
             AdminPaymentMethodType::FixedFloat => lnvps_db::PaymentMethod::FixedFloat,
             AdminPaymentMethodType::Gateway => lnvps_db::PaymentMethod::Gateway,
+            AdminPaymentMethodType::Scruple => lnvps_db::PaymentMethod::Scruple,
         }
     }
 }
@@ -4777,6 +4782,14 @@ pub struct SanitizedGatewayConfig {
     pub has_webhook_secret: bool,
 }
 
+/// Scruple config (nothing in it is secret) and how refunds work
+#[derive(Serialize)]
+pub struct SanitizedScrupleConfig {
+    #[serde(flatten)]
+    pub config: lnvps_db::ScrupleProviderConfig,
+    pub refunds: String,
+}
+
 /// Sanitized provider configuration - hides all secret/token values
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -4789,6 +4802,7 @@ pub enum SanitizedProviderConfig {
     OnChain(SanitizedOnChainConfig),
     #[serde(rename = "fixedfloat")]
     FixedFloat(SanitizedFixedFloatConfig),
+    Scruple(SanitizedScrupleConfig),
 }
 
 impl From<&lnvps_db::ProviderConfig> for SanitizedProviderConfig {
@@ -4851,6 +4865,12 @@ impl From<&lnvps_db::ProviderConfig> for SanitizedProviderConfig {
                         .collect(),
                     has_api_key: !cfg.api_key.is_empty(),
                     has_webhook_secret: !cfg.webhook_secret.is_empty(),
+                })
+            }
+            lnvps_db::ProviderConfig::Scruple(cfg) => {
+                SanitizedProviderConfig::Scruple(SanitizedScrupleConfig {
+                    config: cfg.clone(),
+                    refunds: crate::admin::scruple::MANUAL_REFUND_NOTICE.to_string(),
                 })
             }
             lnvps_db::ProviderConfig::FixedFloat(cfg) => {
@@ -4957,15 +4977,23 @@ pub fn validate_supported_currencies(
             .trim()
             .parse::<Currency>()
             .map_err(|_| anyhow!("Unknown currency code: {}", code))?;
-        let is_coin = currency.is_crypto() && currency != Currency::BTC;
-        if method == lnvps_db::PaymentMethod::FixedFloat {
-            if !is_coin {
+        let is_swap_coin = lnvps_api_common::is_swap_coin(currency);
+        if method == lnvps_db::PaymentMethod::Scruple {
+            if currency != Currency::XSL {
+                return Err(anyhow!("The Scruple payment method only takes XSL"));
+            }
+        } else if method == lnvps_db::PaymentMethod::FixedFloat {
+            if !is_swap_coin {
                 return Err(anyhow!(
                     "{} is not a coin. The FixedFloat payment method accepts XMR, LTC, ETH and USDTTRC",
                     code
                 ));
             }
-        } else if is_coin {
+        } else if currency == Currency::XSL {
+            return Err(anyhow!(
+                "XSL can only be listed on the Scruple payment method"
+            ));
+        } else if is_swap_coin {
             return Err(anyhow!(
                 "{} can only be listed on the FixedFloat payment method",
                 code
@@ -4999,7 +5027,8 @@ impl CreatePaymentMethodConfigRequest {
             self.company_id,
             self.config.payment_method(),
             self.name.trim().to_string(),
-            self.enabled.unwrap_or(true),
+            self.enabled
+                .unwrap_or(!matches!(self.config, lnvps_db::ProviderConfig::Scruple(_))),
             self.config.clone(),
         );
         payment_config.processing_fee_rate = self.processing_fee_rate;
@@ -5143,6 +5172,23 @@ pub struct PartialFixedFloatConfig {
     pub afftax: Option<Option<f32>>,
 }
 
+/// Partial Scruple config for updates
+#[derive(Deserialize)]
+pub struct PartialScrupleConfig {
+    pub url: Option<String>,
+    pub network: Option<String>,
+    pub min_confirmations: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "lnvps_api_common::deserialize_nullable_option"
+    )]
+    pub price_msat: Option<Option<u64>>,
+    pub quote_secs: Option<u32>,
+    pub poll_secs: Option<u32>,
+    pub timeout_secs: Option<u32>,
+    pub low_addresses: Option<u32>,
+}
+
 /// Partial gateway config for updates
 #[derive(Deserialize)]
 pub struct PartialGatewayConfig {
@@ -5167,6 +5213,7 @@ pub enum PartialProviderConfig {
     OnChain(PartialOnChainConfig),
     #[serde(rename = "fixedfloat")]
     FixedFloat(PartialFixedFloatConfig),
+    Scruple(PartialScrupleConfig),
 }
 
 impl PartialProviderConfig {
@@ -5266,6 +5313,20 @@ impl PartialProviderConfig {
                     },
                 ))
             }
+            (PartialProviderConfig::Scruple(partial), ProviderConfig::Scruple(existing)) => {
+                Ok(ProviderConfig::Scruple(lnvps_db::ScrupleProviderConfig {
+                    url: partial.url.unwrap_or_else(|| existing.url.clone()),
+                    network: partial.network.unwrap_or_else(|| existing.network.clone()),
+                    min_confirmations: partial
+                        .min_confirmations
+                        .unwrap_or(existing.min_confirmations),
+                    price_msat: partial.price_msat.unwrap_or(existing.price_msat),
+                    quote_secs: partial.quote_secs.unwrap_or(existing.quote_secs),
+                    poll_secs: partial.poll_secs.unwrap_or(existing.poll_secs),
+                    timeout_secs: partial.timeout_secs.unwrap_or(existing.timeout_secs),
+                    low_addresses: partial.low_addresses.unwrap_or(existing.low_addresses),
+                }))
+            }
             (PartialProviderConfig::Gateway(partial), ProviderConfig::Gateway(existing)) => {
                 Ok(ProviderConfig::Gateway(lnvps_db::GatewayProviderConfig {
                     url: partial.url.unwrap_or_else(|| existing.url.clone()),
@@ -5304,6 +5365,7 @@ impl PartialProviderConfig {
             PartialProviderConfig::OnChain(_) => "onchain",
             PartialProviderConfig::FixedFloat(_) => "fixedfloat",
             PartialProviderConfig::Gateway(_) => "gateway",
+            PartialProviderConfig::Scruple(_) => "scruple",
         }
     }
 }

@@ -80,7 +80,7 @@ pub(crate) fn payment_blocks_unpaid_deletion(
         && (p.expires > now
             || (matches!(
                 p.payment_method,
-                PaymentMethod::OnChain | PaymentMethod::FixedFloat
+                PaymentMethod::OnChain | PaymentMethod::FixedFloat | PaymentMethod::Scruple
             ) && (p.external_id.is_some() || p.expires + onchain_grace > now)))
 }
 

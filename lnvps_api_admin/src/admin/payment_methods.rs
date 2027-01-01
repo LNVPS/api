@@ -201,6 +201,7 @@ async fn admin_create_payment_method(
 
     let config = request.to_payment_method_config()?;
     require_onchain_for_fixedfloat(&this, &config).await?;
+    lnvps_api_common::validate_scruple_config(&config, this.db.clone())?;
     validate_gateway_row(&this, &config).await?;
 
     let config_id = this.db.insert_payment_method_config(&config).await?;
@@ -324,6 +325,7 @@ async fn admin_update_payment_method(
     }
 
     require_onchain_for_fixedfloat(&this, &config).await?;
+    lnvps_api_common::validate_scruple_config(&config, this.db.clone())?;
     validate_gateway_row(&this, &config).await?;
 
     this.db.update_payment_method_config(&config).await?;
@@ -396,7 +398,7 @@ fn changed_fields(request: &UpdatePaymentMethodConfigRequest) -> Vec<&'static st
     .collect()
 }
 
-async fn audit_payment_method(
+pub(super) async fn audit_payment_method(
     this: &RouterState,
     auth: &AdminAuth,
     client: &lnvps_api_common::ClientInfo,
@@ -581,6 +583,98 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    fn scruple_request(
+        enabled: Option<bool>,
+        price: Option<u64>,
+    ) -> CreatePaymentMethodConfigRequest {
+        CreatePaymentMethodConfigRequest {
+            name: "XSL".to_string(),
+            config: serde_json::from_value(serde_json::json!({
+                "type": "scruple",
+                "url": "http://127.0.0.1:1",
+                "network": "testnet",
+                "min_confirmations": 2,
+                "price_msat": price,
+            }))
+            .unwrap(),
+            ..create_request(enabled)
+        }
+    }
+
+    async fn create(this: &RouterState, req: CreatePaymentMethodConfigRequest) -> bool {
+        admin_create_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(this.clone()),
+            Json(req),
+        )
+        .await
+        .is_ok()
+    }
+
+    async fn update(this: &RouterState, id: u64, body: serde_json::Value) -> bool {
+        admin_update_payment_method(
+            auth(),
+            lnvps_api_common::ClientInfo::default(),
+            State(this.clone()),
+            Path(id),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn scruple_is_off_until_it_has_a_price() {
+        let db: Arc<dyn LNVpsDb> = Arc::new(MockDb::default());
+        let this = state(&db);
+        assert!(!create(&this, scruple_request(Some(true), None)).await);
+        assert!(create(&this, scruple_request(None, None)).await);
+        let row = db
+            .get_payment_method_config_for_company(1, PaymentMethod::Scruple)
+            .await
+            .unwrap();
+        assert!(!row.enabled);
+
+        let enable = serde_json::json!({ "enabled": true });
+        assert!(!update(&this, row.id, enable.clone()).await);
+        let price = |v: serde_json::Value| serde_json::json!({ "config": { "type": "scruple", "price_msat": v } });
+        assert!(!update(&this, row.id, price(0.into())).await);
+        assert!(update(&this, row.id, price(2_000_000.into())).await);
+        assert!(update(&this, row.id, enable).await);
+        assert!(!update(&this, row.id, price(serde_json::Value::Null)).await);
+
+        let shown = serde_json::to_value(AdminPaymentMethodConfigInfo::from(
+            db.get_payment_method_config(row.id).await.unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(shown["payment_method"], "scruple");
+        assert_eq!(shown["config"]["type"], "scruple");
+        assert_eq!(shown["config"]["price_msat"], 2_000_000);
+        assert_eq!(shown["config"]["min_confirmations"], 2);
+        assert!(
+            shown["config"]["refunds"]
+                .as_str()
+                .unwrap()
+                .contains("manual")
+        );
+    }
+
+    #[test]
+    fn only_the_scruple_method_lists_xsl() {
+        use crate::admin::model::validate_supported_currencies as check;
+        let xsl = ["XSL".to_string()];
+        assert!(check(PaymentMethod::Scruple, &xsl).is_ok());
+        assert!(check(PaymentMethod::Scruple, &["BTC".to_string()]).is_err());
+        for m in [
+            PaymentMethod::FixedFloat,
+            PaymentMethod::OnChain,
+            PaymentMethod::Lightning,
+        ] {
+            assert!(check(m, &xsl).is_err(), "{m}");
+        }
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ hex.workspace = true
 async-trait.workspace = true
 ipnetwork.workspace = true
 futures.workspace = true
-payments-rs = { workspace = true, features = ["fiat"] }
+payments-rs = { workspace = true, features = ["fiat", "method-scruple"] }
 payment-gateway-client = { git = "https://github.com/v0l/payment-gateway", rev = "209803511d765ff162d6704dffc33bd36542aaab" }
 
 chrono = { version = "0.4", features = ["serde"] }

@@ -25,6 +25,7 @@ pub mod lightning;
 pub mod nip98;
 pub mod onchain;
 mod rbac;
+mod scruple;
 pub mod soft_authenticator;
 /// A disposable marketplace-node stack on real namespaces.
 pub mod stack;

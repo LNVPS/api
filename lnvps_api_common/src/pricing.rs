@@ -2056,9 +2056,13 @@ impl PricingEngine {
     ) -> Result<ConvertedCurrencyAmount> {
         let scale = scale.max(1);
         Ok(match (list_price.currency(), method) {
-            (c, PaymentMethod::Lightning | PaymentMethod::OnChain | PaymentMethod::FixedFloat)
-                if c != Currency::BTC =>
-            {
+            (
+                c,
+                PaymentMethod::Lightning
+                | PaymentMethod::OnChain
+                | PaymentMethod::FixedFloat
+                | PaymentMethod::Scruple,
+            ) if c != Currency::BTC => {
                 // convert to BTC if price is not already in bitcoin
                 let ticker = self.get_ticker(Currency::BTC, c).await?;
                 let mut converted = ticker.convert_scaled_with_rate(list_price, scale)?;
@@ -2066,9 +2070,13 @@ impl PricingEngine {
                 converted.amount = round_to_sat(converted.amount);
                 converted
             }
-            (c, PaymentMethod::Lightning | PaymentMethod::OnChain | PaymentMethod::FixedFloat)
-                if c == Currency::BTC =>
-            {
+            (
+                c,
+                PaymentMethod::Lightning
+                | PaymentMethod::OnChain
+                | PaymentMethod::FixedFloat
+                | PaymentMethod::Scruple,
+            ) if c == Currency::BTC => {
                 // pass-through price as BTC, rounded up to the satoshi
                 ConvertedCurrencyAmount {
                     amount: round_to_sat(CurrencyAmount::from_u64(

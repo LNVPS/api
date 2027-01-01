@@ -25,6 +25,7 @@ The admin API accepts and returns amounts as `u64` in smallest currency units.
 | EUR, USD, GBP, CAD, CHF, AUD | 2 | 100 cents = 1 unit |
 | JPY | 0 | No subdivisions |
 | BTC | — | Uses millisats (1000 millisats = 1 satoshi) |
+| XSL | 8 | Scruple, in grains (100,000,000 = 1 XSL). Quotes are priced in BTC at the operator's `price_msat` |
 | MEUR, MUSD, MGBP, MCAD, MCHF, MAUD, MJPY | 5 | Milli fiat: 1000 = 1 cent of the base currency |
 
 ## Milli Fiat Currencies

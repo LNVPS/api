@@ -535,7 +535,7 @@ pub fn delegated_provider(method: PaymentMethod) -> Option<&'static str> {
         PaymentMethod::Paypal => Some("paypal"),
         PaymentMethod::Gateway => Some("payment_gateway"),
         PaymentMethod::FixedFloat => Some("fixedfloat"),
-        PaymentMethod::OnChain => None,
+        PaymentMethod::OnChain | PaymentMethod::Scruple => None,
     }
 }
 

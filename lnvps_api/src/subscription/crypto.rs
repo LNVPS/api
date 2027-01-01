@@ -8,6 +8,13 @@ pub struct OnChainAddress {
     pub external_id: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct CoinOrder {
+    pub external_data: String,
+    pub expires: chrono::DateTime<chrono::Utc>,
+    pub external_id: Option<String>,
+}
+
 pub(super) struct CryptoContext {
     pub(super) company_id: u64,
     payment_id: Vec<u8>,

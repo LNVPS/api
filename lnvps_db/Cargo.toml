@@ -29,5 +29,6 @@ base64 = "0.22"
 uuid.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 tempfile = "3.13"
 tokio = { workspace = true, features = ["test-util"] }

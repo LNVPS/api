@@ -163,6 +163,7 @@ pub fn map_config(
             }
             ("onchain", "lnd", config)
         }
+        ProviderConfig::Scruple(_) => bail!("the gateway does not take Scruple payments"),
         ProviderConfig::FixedFloat(ff) => {
             if cfg.supported_currencies.is_empty() {
                 bail!("FixedFloat needs supported_currencies, the gateway requires a coin list");
