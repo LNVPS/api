@@ -49,6 +49,14 @@ impl TestClient {
     }
 
     /// Returns the full URL for a path.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.http = Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("Failed to build HTTP client");
+        self
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }

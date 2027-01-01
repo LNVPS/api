@@ -241,18 +241,34 @@ async fn admin_restore_scruple_seed(
 ) -> ApiResult<ScrupleRestore> {
     require_seed_access(&auth, &this).await?;
     let (row, config) = load(&this, id).await?;
-    let restored =
-        restore_scruple_wallet(this.db.clone(), row.company_id, &config, &req.mnemonic).await?;
-    super::payment_methods::audit_payment_method(
-        &this,
-        &auth,
-        &client,
-        "admin.payment_method.scruple_seed_restore",
-        id,
-        None,
-        Some(format!("next index {}", restored.next_index)),
-    )
-    .await?;
+    let restored = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        log::info!(
+            "Restoring the Scruple seed of company {}, scanning the chain",
+            row.company_id
+        );
+        let restored =
+            restore_scruple_wallet(this.db.clone(), row.company_id, &config, &req.mnemonic).await?;
+        log::info!(
+            "Scruple seed of company {} restored in {:?}, next index {}",
+            row.company_id,
+            started.elapsed(),
+            restored.next_index
+        );
+        super::payment_methods::audit_payment_method(
+            &this,
+            &auth,
+            &client,
+            "admin.payment_method.scruple_seed_restore",
+            id,
+            None,
+            Some(format!("next index {}", restored.next_index)),
+        )
+        .await?;
+        Ok::<_, ApiError>(restored)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("The restore stopped: {e}")))??;
     ApiData::ok(restored)
 }
 

@@ -300,8 +300,10 @@ mod tests {
                 vm_quote["address"].as_str().unwrap(),
             ],
         );
+        let started = Instant::now();
         let restored = data(
             admin
+                .with_timeout(Duration::from_secs(600))
                 .post_auth(
                     &format!("{base}/scruple/seed/restore"),
                     &json!({ "mnemonic": backup["mnemonic"] }),
@@ -310,7 +312,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        eprintln!("restore: {restored}");
+        eprintln!("restore: {restored} after {:?}", started.elapsed());
         assert_eq!(restored["paid_index"], 2);
         assert_eq!(restored["next_index"], 502);
     }
