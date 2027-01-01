@@ -2571,7 +2571,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(all.len(), 22);
+        assert_eq!(all.len(), lnvps_db::PaymentMethod::ALL.len() * some.len() + 1);
         assert_eq!(some.len(), 3);
     }
 
