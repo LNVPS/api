@@ -4,6 +4,7 @@ CREATE TABLE scruple_wallet
     seed        TEXT             NOT NULL,
     next_index  INTEGER UNSIGNED NOT NULL DEFAULT 0,
     floor_index INTEGER UNSIGNED NOT NULL DEFAULT 0,
+    paid_index  INTEGER UNSIGNED NOT NULL DEFAULT 0,
     created     DATETIME         NOT NULL DEFAULT NOW(),
     PRIMARY KEY (company_id),
     CONSTRAINT fk_scruple_wallet_company FOREIGN KEY (company_id) REFERENCES company (id)
