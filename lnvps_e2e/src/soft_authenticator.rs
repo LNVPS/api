@@ -19,7 +19,6 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use webauthn_rs_proto::{
@@ -71,9 +70,9 @@ impl SoftAuthenticator {
         let user_handle = opts.user.id.as_ref().to_vec();
 
         // Fresh ES256 credential key.
-        let signing_key = SigningKey::generate();
+        let signing_key = SigningKey::random(&mut OsRng);
         let verifying_key = signing_key.verifying_key();
-        let ep = verifying_key.to_sec1_point(false);
+        let ep = verifying_key.to_encoded_point(false);
         let x = ep.x().context("missing EC x coord")?;
         let y = ep.y().context("missing EC y coord")?;
 

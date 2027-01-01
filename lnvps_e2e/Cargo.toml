@@ -23,7 +23,7 @@ redis = { version = "1", features = ["tokio-comp"] }
 # the exact request/response types the API uses; p256/sha2 implement the ES256
 # credential + assertion signing.
 webauthn-rs-proto = "0.5"
-p256 = { version = "0.14", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
 sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64urlsafedata = "0.5"
