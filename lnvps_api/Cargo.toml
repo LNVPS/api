@@ -105,7 +105,7 @@ hmac = "0.12"
 sha2 = "0.10"
 rand = "0.9"
 # ES256 signing for the "Sign in with Apple" client-secret JWT (.p8 key).
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 # Passwordless WebAuthn / passkey login. conditional-ui enables discoverable
 # (usernameless) credentials; danger-allow-state-serialisation lets us carry the
 # ceremony state through the client inside a signed challenge token.
@@ -117,7 +117,7 @@ webauthn-rs = { version = "0.5", features = ["conditional-ui", "danger-allow-sta
 # require_resident_key(false); we drop to core to force residentKey: required.
 webauthn-rs-core = "0.5"
 clap = { version = "4.5", features = ["derive"] }
-ssh-key = "0.6"
+ssh-key = "0.7"
 lettre = { version = "0.11", features = ["tokio1-native-tls"] }
 lnurl-rs = { version = "0.9", default-features = false, features = ["async-https-native"] }
 mustache = "0.9"
