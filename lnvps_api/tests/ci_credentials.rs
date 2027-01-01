@@ -95,6 +95,19 @@ fn image_builds_publish_no_record_or_provenance() {
 }
 
 #[test]
+fn images_are_pushed_to_the_lnvps_project() {
+    for (path, text) in build_files() {
+        assert!(!text.contains("registry.v0l.io"), "{path}");
+        for line in text.lines() {
+            for host in ["harbor.v0l.io/", "${REGISTRY}/"] {
+                let scoped = !line.contains(host) || line.contains(&format!("{host}lnvps/"));
+                assert!(scoped, "{path}: {line}");
+            }
+        }
+    }
+}
+
+#[test]
 fn workflows_never_splice_secrets_into_commands() {
     for (path, text) in build_files() {
         for line in text.lines().filter(|l| l.contains("${{ secrets.")) {

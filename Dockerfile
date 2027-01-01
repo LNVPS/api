@@ -1,5 +1,5 @@
 ARG IMAGE=rust:trixie
-ARG HOST_INFO_IMAGE=registry.v0l.io/lnvps-host-info:latest
+ARG HOST_INFO_IMAGE=harbor.v0l.io/lnvps/lnvps-host-info:latest
 
 # --- chef base: toolchain deps + cargo-chef, shared by every service ---
 FROM $IMAGE AS chef
@@ -64,11 +64,11 @@ COPY --from=crane-bin /ko-app/crane /usr/local/bin/crane
 ARG HOST_INFO_IMAGE
 ARG REGISTRY_USER
 RUN --mount=type=secret,id=registry_pass,required=true --mount=type=tmpfs,target=/root/.docker \
-    crane auth login registry.v0l.io -u "${REGISTRY_USER}" --password-stdin < /run/secrets/registry_pass \
+    crane auth login harbor.v0l.io -u "${REGISTRY_USER}" --password-stdin < /run/secrets/registry_pass \
     && crane export --platform linux/amd64 ${HOST_INFO_IMAGE} - | tar -xf - -C /tmp app/lnvps-host-info \
     && mv /tmp/app/lnvps-host-info /lnvps-host-info-amd64
 RUN --mount=type=secret,id=registry_pass,required=true --mount=type=tmpfs,target=/root/.docker \
-    crane auth login registry.v0l.io -u "${REGISTRY_USER}" --password-stdin < /run/secrets/registry_pass \
+    crane auth login harbor.v0l.io -u "${REGISTRY_USER}" --password-stdin < /run/secrets/registry_pass \
     && crane export --platform linux/arm64 ${HOST_INFO_IMAGE} - | tar -xf - -C /tmp app/lnvps-host-info \
     && mv /tmp/app/lnvps-host-info /lnvps-host-info-arm64
 

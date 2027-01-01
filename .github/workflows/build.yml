@@ -30,8 +30,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  REGISTRY: registry.v0l.io
-  HOST_INFO_IMAGE: registry.v0l.io/lnvps-host-info
+  REGISTRY: harbor.v0l.io
+  REGISTRY_USER: robot_push-lnvps
+  HOST_INFO_IMAGE: harbor.v0l.io/lnvps/lnvps-host-info
   DOCKER_BUILD_RECORD_UPLOAD: false
   DOCKER_BUILD_SUMMARY: false
 
@@ -100,14 +101,14 @@ jobs:
         if: needs.setup.outputs.push == 'true'
         uses: nick-fields/retry@v3
         env:
-          REGISTRY_PASS: ${{ secrets.REGISTRY_PUSH_TOKEN || secrets.REGISTRY_TOKEN }}
+          REGISTRY_PASS: ${{ secrets.REGISTRY_PUSH_TOKEN }}
         with:
           timeout_minutes: 5
           max_attempts: 5
           retry_wait_seconds: 15
           # SYN drops in the AVS/GSL scrubbing path randomly kill handshakes
           # under concurrent CI logins; retry to ride over transient drops.
-          command: printenv REGISTRY_PASS | docker login ${{ env.REGISTRY }} -u registry --password-stdin
+          command: printenv REGISTRY_PASS | docker login ${{ env.REGISTRY }} -u ${{ env.REGISTRY_USER }} --password-stdin
 
       - name: Build lnvps-host-info (${{ matrix.arch }})
         id: build
@@ -181,12 +182,12 @@ jobs:
       - name: Log in to Docker Registry
         uses: nick-fields/retry@v3
         env:
-          REGISTRY_PASS: ${{ secrets.REGISTRY_PUSH_TOKEN || secrets.REGISTRY_TOKEN }}
+          REGISTRY_PASS: ${{ secrets.REGISTRY_PUSH_TOKEN }}
         with:
           timeout_minutes: 5
           max_attempts: 5
           retry_wait_seconds: 15
-          command: printenv REGISTRY_PASS | docker login ${{ env.REGISTRY }} -u registry --password-stdin
+          command: printenv REGISTRY_PASS | docker login ${{ env.REGISTRY }} -u ${{ env.REGISTRY_USER }} --password-stdin
 
       - name: Create multi-arch manifest
         working-directory: ${{ runner.temp }}/digests
@@ -255,14 +256,14 @@ jobs:
         if: needs.setup.outputs.push == 'true'
         uses: nick-fields/retry@v3
         env:
-          REGISTRY_PASS: ${{ secrets.REGISTRY_PUSH_TOKEN || secrets.REGISTRY_TOKEN }}
+          REGISTRY_PASS: ${{ secrets.REGISTRY_PUSH_TOKEN }}
         with:
           timeout_minutes: 5
           max_attempts: 5
           retry_wait_seconds: 15
           # SYN drops in the AVS/GSL scrubbing path randomly kill handshakes
           # under concurrent CI logins; retry to ride over transient drops.
-          command: printenv REGISTRY_PASS | docker login ${{ env.REGISTRY }} -u registry --password-stdin
+          command: printenv REGISTRY_PASS | docker login ${{ env.REGISTRY }} -u ${{ env.REGISTRY_USER }} --password-stdin
 
       - name: Select bake targets
         id: targets
@@ -278,8 +279,7 @@ jobs:
         env:
           TAG: ${{ needs.setup.outputs.image_tag }}
           HOST_INFO_IMAGE: ${{ env.HOST_INFO_IMAGE }}:${{ needs.setup.outputs.image_tag }}
-          REGISTRY_USER: ${{ vars.REGISTRY_PULL_USER || 'registry' }}
-          REGISTRY_PASS: ${{ secrets.REGISTRY_PULL_TOKEN || secrets.REGISTRY_PUSH_TOKEN || secrets.REGISTRY_TOKEN }}
+          REGISTRY_PASS: ${{ secrets.REGISTRY_PUSH_TOKEN }}
         with:
           provenance: false
           source: .

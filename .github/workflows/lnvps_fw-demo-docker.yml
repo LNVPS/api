@@ -12,8 +12,9 @@ permissions:
   contents: read
 
 env:
-  REGISTRY: registry.v0l.io
-  IMAGE_NAME: registry.v0l.io/voidic/lnvps-fw-demo
+  REGISTRY: harbor.v0l.io
+  REGISTRY_USER: robot_push-lnvps
+  IMAGE_NAME: harbor.v0l.io/lnvps/lnvps-fw-demo
   DOCKER_BUILD_RECORD_UPLOAD: false
   DOCKER_BUILD_SUMMARY: false
 
@@ -32,8 +33,8 @@ jobs:
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
-          username: registry
-          password: ${{ secrets.REGISTRY_PUSH_TOKEN || secrets.REGISTRY_TOKEN }}
+          username: ${{ env.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_PUSH_TOKEN }}
 
       - name: Docker metadata
         id: meta
