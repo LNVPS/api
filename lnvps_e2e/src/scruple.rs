@@ -353,6 +353,9 @@ mod tests {
         ]);
         eprintln!("recovered wallet:\n{balance}");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!balance.contains("spendable: \u{2108}0.00000000"), "{balance}");
+        assert!(
+            !balance.contains("spendable: \u{2108}0.00000000"),
+            "{balance}"
+        );
     }
 }
