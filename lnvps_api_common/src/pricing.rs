@@ -6,9 +6,9 @@ use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Days, Months, TimeDelta, Utc};
 use isocountry::CountryCode;
 use lnvps_db::{
-    CpuArch, CpuFeature, CpuMfg, DiskInterface, DiskType, IntervalType, LNVpsDb, PaymentMethod,
-    SubscriptionPayment, SubscriptionPaymentType, Vm, VmAddonKind, VmAddonPrice, VmCostPlan,
-    VmCustomPricing, VmCustomTemplate,
+    CpuArch, CpuFeature, CpuMfg, DiskInterface, DiskType, IntervalType, LNVpsDb, NewVmOrder,
+    PaymentMethod, SubscriptionPayment, SubscriptionPaymentType, Vm, VmAddonKind, VmAddonPrice,
+    VmCostPlan, VmCustomPricing, VmCustomTemplate,
 };
 use payments_rs::currency::{Currency, CurrencyAmount};
 #[cfg(test)]
@@ -887,6 +887,24 @@ impl PricingEngine {
         }))
     }
 
+    /// Quote the first interval using the rows prepared for a new VM.
+    pub async fn get_new_vm_cost(
+        &self,
+        order: &NewVmOrder,
+        method: PaymentMethod,
+    ) -> Result<NewPaymentInfo> {
+        let vm = &order.vm;
+        let company_id = order.subscription.company_id;
+        let expires = order.subscription.expires;
+        if let Some(template) = &order.custom_template {
+            self.price_custom_vm(vm, template, method, company_id, expires)
+                .await
+        } else {
+            self.price_template_vm(vm, method, company_id, expires)
+                .await
+        }
+    }
+
     /// Get VM cost (for renewal) for a single interval
     pub async fn get_vm_cost(&self, vm_id: u64, method: PaymentMethod) -> Result<CostResult> {
         self.get_vm_cost_for_intervals(vm_id, method, 1).await
@@ -1159,19 +1177,24 @@ impl PricingEngine {
         };
 
         let template = self.db.get_custom_vm_template(template_id).await?;
-        let price = Self::get_custom_vm_cost_amount(&self.db, &template).await?;
-
-        // A custom price is for one billing interval of its pricing model, so
-        // that interval (not a fixed month) is the time one payment buys.
         let subscription = self
             .db
             .get_subscription_by_line_item_id(vm.subscription_line_item_id)
             .await?;
-        // clamp base to now for expired VMs
-        let base = subscription
-            .expires
-            .unwrap_or_else(Utc::now)
-            .max(Utc::now());
+        self.price_custom_vm(vm, &template, method, company_id, subscription.expires)
+            .await
+    }
+
+    async fn price_custom_vm(
+        &self,
+        vm: &Vm,
+        template: &VmCustomTemplate,
+        method: PaymentMethod,
+        company_id: u64,
+        expires: Option<DateTime<Utc>>,
+    ) -> Result<NewPaymentInfo> {
+        let price = Self::get_custom_vm_cost_amount(&self.db, template).await?;
+        let base = expires.unwrap_or_else(Utc::now).max(Utc::now());
         let time_value =
             Self::interval_seconds_from(base, price.interval_type, price.interval_amount);
         // Convert the raw (sub-cent) price once, so an hourly share keeps its
@@ -1405,6 +1428,18 @@ impl PricingEngine {
         method: PaymentMethod,
         company_id: u64,
     ) -> Result<NewPaymentInfo> {
+        let expires = self.vm_subscription_expires(vm).await;
+        self.price_template_vm(vm, method, company_id, expires)
+            .await
+    }
+
+    async fn price_template_vm(
+        &self,
+        vm: &Vm,
+        method: PaymentMethod,
+        company_id: u64,
+        expires: Option<DateTime<Utc>>,
+    ) -> Result<NewPaymentInfo> {
         let template_id = if let Some(i) = vm.template_id {
             i
         } else {
@@ -1413,14 +1448,14 @@ impl PricingEngine {
         let template = self.db.get_vm_template(template_id).await?;
         let cost_plan = self.db.get_cost_plan(template.cost_plan_id).await?;
 
-        let currency = cost_plan.currency.parse().expect("Invalid currency");
+        let currency = cost_plan
+            .currency
+            .parse()
+            .map_err(|_| anyhow!("Invalid currency"))?;
         let converted_amount = self
             .get_amount_and_rate(CurrencyAmount::from_u64(currency, cost_plan.amount), method)
             .await?;
-        let vm_expires = self
-            .vm_subscription_expires(vm)
-            .await
-            .unwrap_or_else(Utc::now);
+        let vm_expires = expires.unwrap_or_else(Utc::now);
         let time_value = Self::next_template_expire(vm_expires, &cost_plan);
         let base = vm_expires.max(Utc::now());
         let tax_details = self

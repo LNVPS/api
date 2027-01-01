@@ -9,7 +9,7 @@ use ipnetwork::IpNetwork;
 use lnvps_db::{
     CpuArch, CpuFeature, CpuMfg, IpRange, LNVpsDb, LNVpsDbBase, LineItemType, Region, Subscription,
     SubscriptionLineItem, Vm, VmCostPlan, VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate,
-    VmHost, VmTemplate,
+    VmHost, VmOrderStatusData, VmTemplate,
 };
 use payments_rs::currency::{Currency, CurrencyAmount};
 use serde::{Deserialize, Serialize};
@@ -420,6 +420,27 @@ pub async fn vm_to_status(
     delete_after: u16,
     max_prepay_days_default: u16,
 ) -> Result<ApiVmStatus> {
+    vm_to_status_with_order(
+        db,
+        vm,
+        host,
+        state,
+        delete_after,
+        max_prepay_days_default,
+        None,
+    )
+    .await
+}
+
+pub async fn vm_to_status_with_order(
+    db: &Arc<dyn LNVpsDb>,
+    vm: Vm,
+    host: Option<VmHost>,
+    state: Option<VmRunningState>,
+    delete_after: u16,
+    max_prepay_days_default: u16,
+    order: Option<&VmOrderStatusData>,
+) -> Result<ApiVmStatus> {
     let image = db.get_os_image(vm.image_id).await?;
     let ssh_key: ApiUserSshKey = match vm.ssh_key_id {
         Some(k) => db.get_user_ssh_key(k).await?.into(),
@@ -456,18 +477,25 @@ pub async fn vm_to_status(
 
     let template = ApiVmTemplate::from_vm(db, &vm).await?;
     let template_transfer_gb = template.transfer_gb;
-    // Load subscription for created + expiry + auto_renewal + dynamic deletion date
+    let loaded;
+    let subscription = match order {
+        Some(order) => Some(&order.subscription),
+        None => {
+            loaded = db
+                .get_subscription_by_line_item_id(vm.subscription_line_item_id)
+                .await
+                .ok();
+            loaded.as_ref()
+        }
+    };
     let (sub_id, sub_created, sub_expires, sub_auto_renewal, deleting_on, max_prepay_days) =
-        match db
-            .get_subscription_by_line_item_id(vm.subscription_line_item_id)
-            .await
-        {
-            Ok(sub) => {
+        match subscription {
+            Some(sub) => {
                 // Deletion happens once `expires + grace_period` has passed; the grace
                 // period is dynamic (subscription-age based), so surface the resulting
                 // date rather than a fixed offset.
                 let deleting_on = sub.expires.and_then(|expires| {
-                    let grace = grace_period_for_sub(&sub, Utc::now(), delete_after);
+                    let grace = grace_period_for_sub(sub, Utc::now(), delete_after);
                     expires.checked_add_signed(grace)
                 });
                 // Effective prepay window: the company override when set, else the
@@ -486,7 +514,7 @@ pub async fn vm_to_status(
                     max_prepay_days,
                 )
             }
-            Err(_) => (None, Utc::now(), None, false, None, max_prepay_days_default),
+            None => (None, Utc::now(), None, false, None, max_prepay_days_default),
         };
 
     let host_ssh_keys = vm
@@ -519,7 +547,15 @@ pub async fn vm_to_status(
                 let range = ip_ranges
                     .get(&i.ip_range_id)
                     .ok_or_else(|| anyhow::anyhow!("ip range {} not found", i.ip_range_id))?;
-                Ok(ApiVmIpAssignment::from(&i, range))
+                let mut assignment = ApiVmIpAssignment::from(&i, range);
+                if let Some(order) = order {
+                    assignment.reverse_dns = order
+                        .reverse_dns_by_assignment
+                        .get(&i.id)
+                        .cloned()
+                        .flatten();
+                }
+                Ok(assignment)
             })
             .collect::<Result<Vec<_>>>()?,
         auto_renewal_enabled: sub_auto_renewal,
@@ -1446,6 +1482,60 @@ impl ApiSubscriptionLineItemResource {
 
 #[cfg(test)]
 mod tests {
+    /// An order reply shows what was read together with the ownership check. By
+    /// the time it is built, the stored values may belong to another owner.
+    #[tokio::test]
+    async fn order_status_uses_the_authorized_subscription_and_reverse_dns() {
+        use super::*;
+        use lnvps_db::{Subscription, VmIpAssignment};
+
+        let db: Arc<dyn LNVpsDb> = Arc::new(crate::MockDb::default());
+        let vm = Vm {
+            id: 1,
+            image_id: 1,
+            template_id: Some(1),
+            ..Default::default()
+        };
+        let assignment = db
+            .insert_vm_ip_assignment(&VmIpAssignment {
+                vm_id: vm.id,
+                ip_range_id: 1,
+                ip: "10.0.0.2".into(),
+                dns_reverse: Some("new-owner.example.com".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for dns in [Some("authorized.example.com".to_string()), None] {
+            let order = VmOrderStatusData {
+                subscription: Subscription {
+                    id: 9,
+                    user_id: 1,
+                    company_id: 1,
+                    name: "s".into(),
+                    description: None,
+                    created: Utc::now(),
+                    expires: None,
+                    is_active: false,
+                    is_setup: false,
+                    currency: "EUR".into(),
+                    interval_amount: 1,
+                    interval_type: lnvps_db::IntervalType::Month,
+                    setup_fee: 0,
+                    auto_renewal_enabled: true,
+                    external_id: None,
+                },
+                reverse_dns_by_assignment: [(assignment, dns.clone())].into(),
+            };
+            let status = vm_to_status_with_order(&db, vm.clone(), None, None, 3, 0, Some(&order))
+                .await
+                .unwrap();
+            assert_eq!(status.subscription_id, Some(9));
+            assert!(status.auto_renewal_enabled);
+            assert_eq!(status.ip_assignments[0].reverse_dns, dns);
+        }
+    }
+
     #[test]
     fn hourly_subscriptions_have_a_fixed_short_grace() {
         use super::{HOURLY_GRACE_PERIOD, grace_period_for_sub};

@@ -15,14 +15,32 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 /// request would be rejected as a replay with
 /// "Auth check failed: Credential has already been used".
 pub fn make_nip98_auth(keys: &Keys, url: &str, method: &str) -> anyhow::Result<String> {
+    make_auth(keys, url, method, None)
+}
+
+/// Like [`make_nip98_auth`], with a `payload` tag that signs the request body.
+pub fn make_nip98_auth_with_payload(
+    keys: &Keys,
+    url: &str,
+    method: &str,
+    body: &[u8],
+) -> anyhow::Result<String> {
+    make_auth(keys, url, method, Some(body))
+}
+
+fn make_auth(keys: &Keys, url: &str, method: &str, body: Option<&[u8]>) -> anyhow::Result<String> {
     let mut nonce_bytes = [0u8; 16];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce_bytes);
     let nonce = hex::encode(nonce_bytes);
-    let tags = vec![
+    let mut tags = vec![
         Tag::parse(["u", url])?,
         Tag::parse(["method", method])?,
         Tag::parse(["nonce", nonce.as_str()])?,
     ];
+    if let Some(body) = body {
+        let hash = lnvps_api_common::payload_hash(body);
+        tags.push(Tag::parse(["payload", hash.as_str()])?);
+    }
 
     let event: Event = EventBuilder::new(Kind::HttpAuth, "")
         .tags(tags)
