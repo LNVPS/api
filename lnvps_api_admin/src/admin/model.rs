@@ -4782,7 +4782,6 @@ pub struct SanitizedGatewayConfig {
     pub has_webhook_secret: bool,
 }
 
-/// Scruple config (nothing in it is secret) and how refunds work
 #[derive(Serialize)]
 pub struct SanitizedScrupleConfig {
     #[serde(flatten)]
@@ -5172,7 +5171,6 @@ pub struct PartialFixedFloatConfig {
     pub afftax: Option<Option<f32>>,
 }
 
-/// Partial Scruple config for updates
 #[derive(Deserialize)]
 pub struct PartialScrupleConfig {
     pub url: Option<String>,

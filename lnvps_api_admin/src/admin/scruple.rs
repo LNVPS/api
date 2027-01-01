@@ -50,15 +50,12 @@ pub struct AdminScrupleServer {
 
 #[derive(Serialize, Debug)]
 pub struct AdminScrupleStatus {
-    /// Whether customers are offered the method: enabled, priced and stocked.
     pub available: bool,
     pub enabled: bool,
-    /// Price of 1 XSL in msat. Not set means the method is off.
     pub price_msat: Option<u64>,
     pub free_addresses: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<AdminScrupleServer>,
-    /// Why the server could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub refunds: String,
@@ -70,7 +67,6 @@ pub struct AdminScrupleAddress {
     pub created: DateTime<Utc>,
     pub assigned: Option<DateTime<Utc>>,
     pub user_id: Option<u64>,
-    /// Payment id or top-up reference, hex encoded.
     pub reference: Option<String>,
     pub price_msat: Option<u64>,
     pub quoted_grains: Option<u64>,
@@ -99,13 +95,10 @@ pub struct AdminScrupleDeposit {
     pub user_id: Option<u64>,
     pub reference: Option<String>,
     pub grains: u64,
-    /// The same amount in XSL, as a decimal string.
     pub amount: String,
-    /// What it was credited as, in msat.
     pub value_msat: u64,
     pub status: ScrupleDepositStatus,
     pub created: DateTime<Utc>,
-    /// Kept when a settled deposit is later reverted.
     pub settled: Option<DateTime<Utc>>,
 }
 
@@ -128,8 +121,6 @@ impl From<ScrupleDeposit> for AdminScrupleDeposit {
 
 #[derive(Deserialize)]
 pub struct ImportAddressesRequest {
-    /// Bech32m addresses printed by the offline wallet
-    /// (`scruple wallet list --network <network>`).
     pub addresses: Vec<String>,
 }
 
@@ -137,7 +128,6 @@ pub struct ImportAddressesRequest {
 pub struct ImportAddressesResult {
     pub imported: u64,
     pub already_known: u64,
-    /// Left out because they have been paid before.
     pub used_on_chain: Vec<String>,
 }
 

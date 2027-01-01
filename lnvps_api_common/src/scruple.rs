@@ -16,12 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const GRAINS_PER_XSL: u64 = 100_000_000;
-/// `DUST_FLOOR` of the Scruple specification: wallets refuse smaller outputs.
 pub const SCRUPLE_DUST_GRAINS: u64 = 5_000;
 const MSAT_PER_SAT: u64 = 1_000;
 const MILLIGRAINS_PER_GRAIN: u64 = 1_000;
 
-/// Coins the FixedFloat exchange swaps to Bitcoin for us.
 pub fn is_swap_coin(c: Currency) -> bool {
     matches!(
         c,
@@ -29,7 +27,6 @@ pub fn is_swap_coin(c: Currency) -> bool {
     )
 }
 
-/// What a customer has to send, stored as the payment's `external_data`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrupleData {
     pub address: String,
@@ -59,7 +56,6 @@ pub fn grains_from_milligrains(milligrains: u64) -> u64 {
     milligrains / MILLIGRAINS_PER_GRAIN
 }
 
-/// Grains to ask for an amount, rounded up so paying them always covers it.
 pub fn msat_to_grains(msat: u64, price_msat: u64) -> Result<u64> {
     ensure!(price_msat > 0, "The Scruple price is not set");
     let grains = (msat as u128 * GRAINS_PER_XSL as u128).div_ceil(price_msat as u128);
@@ -68,15 +64,12 @@ pub fn msat_to_grains(msat: u64, price_msat: u64) -> Result<u64> {
         .max(SCRUPLE_DUST_GRAINS))
 }
 
-/// Worth of a deposit in msat, rounded down to a whole sat.
 pub fn grains_to_msat(grains: u64, price_msat: u64) -> Result<u64> {
     let msat = grains as u128 * price_msat as u128 / GRAINS_PER_XSL as u128;
     let msat = u64::try_from(msat).context("Scruple deposit value is out of range")?;
     Ok(msat / MSAT_PER_SAT * MSAT_PER_SAT)
 }
 
-/// A deposit is worth the quoted price until the quote expires and the current
-/// price after that. Without a current price the quoted one still stands.
 pub fn deposit_price_msat(
     address: &ScrupleAddress,
     current: Option<u64>,
@@ -97,7 +90,6 @@ pub fn scruple_config(config: &PaymentMethodConfig) -> Option<ScrupleProviderCon
     config.get_provider_config()?.as_scruple().cloned()
 }
 
-/// The method is offered only once it is enabled, priced and has an address.
 pub async fn scruple_available(db: &dyn LNVpsDb, config: &PaymentMethodConfig) -> bool {
     config.enabled
         && scruple_config(config).is_some_and(|c| c.price_msat.is_some_and(|p| p > 0))
@@ -144,7 +136,6 @@ pub fn scruple_provider(
     )
 }
 
-/// Receive addresses imported by an admin, assigned once and watched from then on.
 pub struct ScrupleDbStore {
     db: Arc<dyn LNVpsDb>,
     company_id: u64,
@@ -207,7 +198,6 @@ pub struct ScrupleOrder {
 }
 
 impl ScrupleOrder {
-    /// True once when the pool falls below the limit, and when it runs out.
     pub fn pool_needs_attention(&self) -> bool {
         self.free_addresses == 0 || self.free_addresses + 1 == self.low_addresses as u64
     }
@@ -215,8 +205,6 @@ impl ScrupleOrder {
 
 type CachedProviders = HashMap<u64, (ScrupleConfig, ScrupleOnChainProvider)>;
 
-/// One provider per company, shared by the code that hands out addresses and
-/// the listener, so a new address is watched at once.
 #[derive(Clone)]
 pub struct ScrupleProviders {
     db: Arc<dyn LNVpsDb>,

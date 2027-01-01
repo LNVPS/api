@@ -774,18 +774,11 @@ pub enum ApiPaymentData {
         #[serde(skip_serializing_if = "Option::is_none")]
         outpoint: Option<String>,
     },
-    /// Scruple (XSL) sent to an address used for this payment only
     Scruple {
-        /// Scruple receive address
         address: String,
-        /// XSL to send, as a decimal string
         amount: String,
-        /// The same amount in grains (1 XSL = 100,000,000 grains)
         grains: u64,
-        /// Price of 1 XSL in millisats this quote uses
         price_msat: u64,
-        /// Outpoint (`"{txid}:{vout}"`) of the detected deposit, set once it is
-        /// seen in the mempool, before it confirms.
         #[serde(skip_serializing_if = "Option::is_none")]
         outpoint: Option<String>,
     },

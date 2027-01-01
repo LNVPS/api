@@ -149,8 +149,6 @@ const DEPOSIT_METHODS: [PaymentMethod; 3] = [
     PaymentMethod::Scruple,
 ];
 
-/// Whether the customer keeps the receive address and may pay it again. A swap
-/// address is the exchange's and is used once.
 fn address_is_reusable(method: PaymentMethod) -> bool {
     matches!(method, PaymentMethod::OnChain | PaymentMethod::Scruple)
 }
@@ -169,8 +167,6 @@ fn method_title(method: PaymentMethod) -> &'static str {
     }
 }
 
-/// An order for something with one price. Any other payment buys time, as much
-/// as the amount received is worth.
 fn has_fixed_price(payment: &SubscriptionPayment) -> bool {
     matches!(
         payment.payment_type,
@@ -480,10 +476,6 @@ impl OnChainPaymentHandler {
             .sum())
     }
 
-    /// Complete an order that has one price, whatever the coins are worth in
-    /// time. Less than the price is credited to the balance and leaves the
-    /// order open; anything above it is credited too. A swap is never short:
-    /// the exchange only pays out a complete order, at a floating rate.
     async fn settle_fixed_price(
         &self,
         mut payment: SubscriptionPayment,
@@ -530,8 +522,6 @@ impl OnChainPaymentHandler {
         Ok(())
     }
 
-    /// Forget a deposit that left the chain before it was settled, so its order
-    /// is open again and can be cleaned up.
     pub(crate) async fn handle_reverted(&self, txid: &str, vout: u32) -> Result<()> {
         let key = deposit_key(txid, vout);
         if let Ok(mut payment) = self.db.get_subscription_payment_by_ext_id(&key).await
@@ -896,7 +886,10 @@ impl OnChainPaymentHandler {
             })
             .await
         {
-            warn!("Failed to queue admin notification for deposit {}: {}", key, e);
+            warn!(
+                "Failed to queue admin notification for deposit {}: {}",
+                key, e
+            );
         }
         Ok(())
     }

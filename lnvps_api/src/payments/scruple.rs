@@ -39,9 +39,6 @@ impl Drop for Running {
     }
 }
 
-/// Keep one listener per configured company, restarting it when an admin
-/// changes the server settings. A disabled method is still watched, because
-/// the addresses it handed out can still be paid.
 pub(crate) async fn supervise(db: Arc<dyn LNVpsDb>, sub_handler: SubscriptionHandler) {
     let mut running: HashMap<u64, Running> = HashMap::new();
     loop {

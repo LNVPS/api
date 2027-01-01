@@ -2045,24 +2045,18 @@ pub struct OnchainAddressOwner {
     pub status: OnchainAddressOwnerStatus,
     pub credited_outpoint: Option<String>,
     pub notified_outpoint: Option<String>,
-    /// Method a late deposit is booked under: `OnChain` or `Scruple`.
     pub payment_method: PaymentMethod,
 }
 
-/// A receive address generated offline. Only the address is known here, never
-/// the key that spends from it.
 #[derive(FromRow, Clone, Debug, Default)]
 pub struct ScrupleAddress {
     pub id: u64,
     pub company_id: u64,
     pub address: String,
     pub created: DateTime<Utc>,
-    /// When it was handed to an order. An address is never handed out twice.
     pub assigned: Option<DateTime<Utc>>,
-    /// Id of the payment or top-up it was assigned to.
     pub reference: Option<Vec<u8>>,
     pub user_id: Option<u64>,
-    /// Quoted price of one XSL in msat.
     pub price_msat: Option<u64>,
     pub quoted_grains: Option<u64>,
     pub quote_expires: Option<DateTime<Utc>>,
@@ -2080,13 +2074,10 @@ pub struct ScrupleQuote {
 #[repr(u16)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrupleDepositStatus {
-    /// Seen, waiting for confirmations.
     #[default]
     Detected = 0,
     Settled = 1,
-    /// Left the chain. `settled` tells whether it had been credited before.
     Reverted = 2,
-    /// Worth less than one sat.
     Ignored = 3,
 }
 
@@ -2097,8 +2088,6 @@ pub struct ScrupleDeposit {
     pub txid: String,
     pub vout: u32,
     pub grains: u64,
-    /// Worth in msat, fixed when the deposit is first seen: at the quoted price
-    /// until the quote expires, at the current price after that.
     pub value_msat: u64,
     pub status: ScrupleDepositStatus,
     pub created: DateTime<Utc>,
@@ -2986,7 +2975,6 @@ pub enum PaymentMethod {
     /// A cryptocurrency (XMR, LTC, ETH, USDTTRC) paid through a third-party swap into our on-chain Bitcoin wallet
     FixedFloat,
     Gateway,
-    /// Scruple (XSL) paid to one of our pre-generated watch-only addresses
     Scruple,
 }
 
@@ -5260,29 +5248,19 @@ pub struct FixedFloatProviderConfig {
     pub afftax: Option<f32>,
 }
 
-/// Scruple (XSL) configuration: a scruple-electrum server watched for deposits
-/// to addresses generated offline. Holds no key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScrupleProviderConfig {
-    /// Base URL of the scruple-electrum server
     pub url: String,
-    /// `mainnet`, `testnet` or `devnet`
     pub network: String,
-    /// Confirmations required before a deposit is settled
     pub min_confirmations: u32,
-    /// Price of one XSL in msat, set by the operator. There is no market feed:
-    /// without it nothing can be quoted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_msat: Option<u64>,
-    /// How long a quoted amount is honoured
     #[serde(default = "default_scruple_quote_secs")]
     pub quote_secs: u32,
-    /// How often every address is checked besides the live subscription
     #[serde(default = "default_scruple_poll_secs")]
     pub poll_secs: u32,
     #[serde(default = "default_scruple_timeout_secs")]
     pub timeout_secs: u32,
-    /// Admins are told when fewer unused addresses than this are left
     #[serde(default = "default_scruple_low_addresses")]
     pub low_addresses: u32,
 }

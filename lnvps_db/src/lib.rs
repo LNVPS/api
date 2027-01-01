@@ -1746,16 +1746,12 @@ pub trait LNVpsDbBase: Send + Sync {
         note: &str,
     ) -> DbResult<Option<u64>>;
 
-    // ----- Scruple (XSL) watch-only addresses -----
-
-    /// Add pre-generated addresses, returning how many were new.
     async fn insert_scruple_addresses(
         &self,
         company_id: u64,
         addresses: &[String],
     ) -> DbResult<u64>;
 
-    /// Take the oldest unused address for `reference`, `None` when none is left.
     async fn assign_scruple_address(
         &self,
         company_id: u64,
@@ -1768,7 +1764,6 @@ pub trait LNVpsDbBase: Send + Sync {
 
     async fn count_free_scruple_addresses(&self, company_id: u64) -> DbResult<u64>;
 
-    /// Newest first. `assigned` filters on used or unused addresses.
     async fn list_scruple_addresses(
         &self,
         company_id: u64,
@@ -1777,12 +1772,10 @@ pub trait LNVpsDbBase: Send + Sync {
         offset: u64,
     ) -> DbResult<(Vec<ScrupleAddress>, u64)>;
 
-    /// Record a deposit once; the stored row is returned either way.
     async fn insert_scruple_deposit(&self, deposit: &ScrupleDeposit) -> DbResult<ScrupleDeposit>;
 
     async fn get_scruple_deposit(&self, txid: &str, vout: u32) -> DbResult<Option<ScrupleDeposit>>;
 
-    /// Settling also stamps `settled`, which a later revert keeps.
     async fn set_scruple_deposit_status(
         &self,
         id: u64,

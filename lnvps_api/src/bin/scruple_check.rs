@@ -16,35 +16,42 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Exit code 0 means the server answered, is on the right network and is in
-/// step with its node. Nothing is written to the database or the chain.
 #[derive(Parser)]
 #[clap(
     about = "Check Scruple (XSL) payments: the electrum server, price, address pool and deposits"
 )]
 struct Args {
-    /// API config file(s). Checks every Scruple payment method in the database.
-    #[clap(short, long)]
+    #[clap(
+        short,
+        long,
+        help = "API config file(s). Checks every Scruple payment method in the database"
+    )]
     config: Vec<PathBuf>,
 
-    /// Check this server instead, without a config or database.
-    #[clap(long, requires = "network", conflicts_with = "config")]
+    #[clap(
+        long,
+        requires = "network",
+        conflicts_with = "config",
+        help = "Check this server instead, without a config or database"
+    )]
     url: Option<String>,
 
-    /// mainnet, testnet or devnet, with --url.
-    #[clap(long)]
+    #[clap(long, help = "mainnet, testnet or devnet, with --url")]
     network: Option<String>,
 
-    /// Show the deposits on this address. Can be given more than once.
-    #[clap(long)]
+    #[clap(
+        long,
+        help = "Show the deposits on this address. Can be given more than once"
+    )]
     address: Vec<String>,
 
-    /// Print live deposits for this many seconds. They are not settled.
-    #[clap(long)]
+    #[clap(
+        long,
+        help = "Print live deposits for this many seconds. They are not settled"
+    )]
     watch: Option<u64>,
 
-    /// Print one JSON document per line.
-    #[clap(long)]
+    #[clap(long, help = "Print one JSON document per line")]
     json: bool,
 }
 

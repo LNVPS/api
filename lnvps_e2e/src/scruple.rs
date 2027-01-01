@@ -1,15 +1,3 @@
-//! Scruple (XSL) payments against a real testnet or devnet node.
-//!
-//! Needs a running `scruple-electrum`, a wallet with coins and something mining
-//! blocks, so it is ignored by default. Mainnet is refused. Environment:
-//!
-//! - `SCRUPLE_E2E_URL`: the scruple-electrum server
-//! - `SCRUPLE_E2E_NETWORK`: `testnet` or `devnet`
-//! - `SCRUPLE_E2E_BIN`: the `scruple` command line wallet
-//! - `SCRUPLE_E2E_DATA_DIR`: data directory of the node it sends through
-//! - `SCRUPLE_E2E_PAYER`: wallet file that pays
-//! - `SCRUPLE_E2E_ADDRESSES`: at least three unused receive addresses, comma separated
-
 #[cfg(test)]
 mod tests {
     use crate::client::*;
