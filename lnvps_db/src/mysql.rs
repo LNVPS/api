@@ -1,5 +1,5 @@
 use crate::{
-    AbuseAction,  AbuseCase, AbuseChallenge, AbuseChallengeOutcome, AccessPolicy, AccountCredit,
+    AbuseAction, AbuseCase, AbuseChallenge, AbuseChallengeOutcome, AccessPolicy, AccountCredit,
     AccountCreditDebit, AccountCreditEvent, AccountCreditTopup, AgentConversation,
     AgentConversationFilter, AgentConversationOverview, AgentMessage, App, AppBackupState,
     AppCluster, AppDeployment, AppDeploymentBackup, AppDeploymentFilter, AppDeploymentServiceUsage,
@@ -6890,7 +6890,7 @@ impl LNVpsDbBase for LNVpsDbMysql {
         paid_index: u32,
         floor_index: u32,
     ) -> DbResult<bool> {
-        EncryptionContext::get()
+        crate::EncryptionContext::get()
             .map_err(|_| anyhow!("Database encryption must be configured to store a seed"))?;
         let r = sqlx::query(
             "INSERT IGNORE INTO scruple_wallet \

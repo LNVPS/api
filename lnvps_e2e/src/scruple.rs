@@ -183,24 +183,6 @@ mod tests {
         let price = json!({ "config": { "type": "scruple", "price_msat": PRICE_MSAT } });
         data(admin.patch_auth(&base, &price).await.unwrap()).await;
         data(admin.patch_auth(&base, &enable).await.unwrap()).await;
-        assert!(!offered(&customer).await, "offered without addresses");
-
-        let addresses: Vec<String> = env("SCRUPLE_E2E_ADDRESSES")
-            .split(',')
-            .map(str::to_string)
-            .collect();
-        let imported = data(
-            admin
-                .post_auth(
-                    &format!("{base}/scruple/addresses/import"),
-                    &json!({ "addresses": addresses }),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        eprintln!("import: {imported}");
-        assert!(imported["imported"].as_u64().unwrap() >= 3);
         assert!(offered(&customer).await);
         let status = data(
             admin
@@ -211,6 +193,7 @@ mod tests {
         .await;
         eprintln!("status: {status}");
         assert_eq!(status["available"], true);
+        assert_eq!(status["has_seed"], true);
         assert_eq!(status["server"]["synced"], true);
 
         let topup = data(
@@ -302,5 +285,67 @@ mod tests {
             .await
             .unwrap();
         eprintln!("refund: {refund}");
+
+        let backup = data(
+            admin
+                .post_auth(&format!("{base}/scruple/seed/backup"), &json!({}))
+                .await
+                .unwrap(),
+        )
+        .await;
+        recover_and_check(
+            backup["mnemonic"].as_str().unwrap(),
+            &[
+                quote["address"].as_str().unwrap(),
+                vm_quote["address"].as_str().unwrap(),
+            ],
+        );
+        let restored = data(
+            admin
+                .post_auth(
+                    &format!("{base}/scruple/seed/restore"),
+                    &json!({ "mnemonic": backup["mnemonic"] }),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        eprintln!("restore: {restored}");
+        assert_eq!(restored["paid_index"], 2);
+        assert_eq!(restored["next_index"], 502);
+    }
+
+    fn recover_and_check(mnemonic: &str, paid: &[&str]) {
+        let dir = std::env::temp_dir().join(format!("scruple-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet = dir.join("recovered.json");
+        let _ = std::fs::remove_file(&wallet);
+        let wallet = wallet.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(env("SCRUPLE_E2E_BIN"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scruple {} failed", args[1]);
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        run(&["wallet", "recover", "--wallet", wallet, "--mnemonic", mnemonic]);
+        let network = env("SCRUPLE_E2E_NETWORK");
+        let listed = run(&["wallet", "list", "--network", &network, "--wallet", wallet]);
+        for address in paid {
+            assert!(listed.contains(address), "{address} was not recovered");
+        }
+        let balance = run(&[
+            "balance",
+            "--network",
+            &network,
+            "--data-dir",
+            &env("SCRUPLE_E2E_DATA_DIR"),
+            "--wallet",
+            wallet,
+        ]);
+        eprintln!("recovered wallet:\n{balance}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!balance.contains("spendable: \u{2108}0.00000000"), "{balance}");
     }
 }

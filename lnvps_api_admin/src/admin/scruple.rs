@@ -323,6 +323,6 @@ mod tests {
             reference: vec![1],
             ..Default::default()
         });
-        assert_eq!(a.reference.as_deref(), Some("01"));
+        assert_eq!(a.reference, "01");
     }
 }
