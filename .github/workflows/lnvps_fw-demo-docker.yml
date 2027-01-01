@@ -4,7 +4,7 @@ name: Build lnvps_fw demo image
 # dashboard fed by a simulated traffic generator, no eBPF datapath needed at
 # runtime) into a container image and pushes it to the registry. Manual dispatch
 # only — it exists purely to deploy the firewall dashboard for demonstration.
-# Uses the same registry + REGISTRY_TOKEN secret as the other image workflows.
+# Uses the same registry + push secret as the other image workflows.
 on:
   workflow_dispatch:
 
@@ -14,6 +14,8 @@ permissions:
 env:
   REGISTRY: registry.v0l.io
   IMAGE_NAME: registry.v0l.io/voidic/lnvps-fw-demo
+  DOCKER_BUILD_RECORD_UPLOAD: false
+  DOCKER_BUILD_SUMMARY: false
 
 jobs:
   build-image:
@@ -31,7 +33,7 @@ jobs:
         with:
           registry: ${{ env.REGISTRY }}
           username: registry
-          password: ${{ secrets.REGISTRY_TOKEN }}
+          password: ${{ secrets.REGISTRY_PUSH_TOKEN || secrets.REGISTRY_TOKEN }}
 
       - name: Docker metadata
         id: meta
@@ -45,6 +47,7 @@ jobs:
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
+          provenance: false
           context: lnvps_fw
           file: lnvps_fw/Dockerfile
           push: true

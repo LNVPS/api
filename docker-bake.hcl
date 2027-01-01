@@ -19,10 +19,6 @@ variable "REGISTRY_USER" {
   default = ""
 }
 
-variable "REGISTRY_PASS" {
-  default = ""
-}
-
 group "default" {
   targets = ["lnvps-api", "lnvps-api-admin", "lnvps-operator", "lnvps-nostr", "lnvps-agent"]
 }
@@ -33,8 +29,8 @@ target "_common" {
   args = {
     HOST_INFO_IMAGE = HOST_INFO_IMAGE
     REGISTRY_USER   = REGISTRY_USER
-    REGISTRY_PASS   = REGISTRY_PASS
   }
+  secret = ["type=env,id=registry_pass,env=REGISTRY_PASS"]
 }
 
 target "lnvps-api" {
