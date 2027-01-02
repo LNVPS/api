@@ -120,6 +120,20 @@ impl DbError {
     }
 }
 
+pub trait OptionalRow<T> {
+    fn optional_row(self) -> DbResult<Option<T>>;
+}
+
+impl<T> OptionalRow<T> for DbResult<T> {
+    fn optional_row(self) -> DbResult<Option<T>> {
+        match self {
+            Ok(row) => Ok(Some(row)),
+            Err(e) if e.is_row_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl From<DbError> for OpError<anyhow::Error> {
     fn from(e: DbError) -> OpError<Error> {
         match &e {
@@ -2566,6 +2580,15 @@ impl<T> LNVpsDb for T where T: LNVpsDbBase + Send + Sync {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_optional_row_keeps_real_errors() {
+        assert_eq!(DbResult::Ok(1).optional_row().unwrap(), Some(1));
+        let missing: DbResult<u8> = Err(DbError::row_not_found());
+        assert_eq!(missing.optional_row().unwrap(), None);
+        let failed: DbResult<u8> = Err(DbError::SqlxError(sqlx::Error::PoolClosed));
+        assert!(failed.optional_row().is_err());
+    }
 
     #[test]
     fn test_is_row_not_found() {

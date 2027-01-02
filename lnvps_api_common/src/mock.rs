@@ -115,6 +115,7 @@ pub struct MockDb {
     pub ip_order_audits: Arc<Mutex<Vec<IpOrderAudit>>>,
     pub audit_log: Arc<Mutex<Vec<lnvps_db::AuditEntry>>>,
     pub fail_audit_writes: Arc<std::sync::atomic::AtomicBool>,
+    pub fail_payment_reads: Arc<std::sync::atomic::AtomicBool>,
     pub role_assignments: Arc<Mutex<Vec<(u64, u64)>>>,
     pub ip_order_ranges: Arc<Mutex<Vec<IpOrderRange>>>,
     pub vm_addons: Arc<Mutex<HashMap<u64, VmAddon>>>,
@@ -654,6 +655,7 @@ impl Default for MockDb {
             ip_order_audits: Arc::new(Default::default()),
             audit_log: Arc::new(Default::default()),
             fail_audit_writes: Arc::new(Default::default()),
+            fail_payment_reads: Arc::new(Default::default()),
             role_assignments: Arc::new(Default::default()),
             ip_order_ranges: Arc::new(Default::default()),
             vm_addons: Arc::new(Default::default()),
@@ -735,6 +737,18 @@ fn reserved_credit(
         })
         .map(|d| d.amount)
         .sum()
+}
+
+impl MockDb {
+    fn check_payment_reads(&self) -> DbResult<()> {
+        if self
+            .fail_payment_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(anyhow!("payment read failed").into());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3656,10 +3670,10 @@ impl LNVpsDbBase for MockDb {
 
     async fn get_subscription(&self, id: u64) -> DbResult<Subscription> {
         let subscriptions = self.subscriptions.lock().await;
-        Ok(subscriptions
+        subscriptions
             .get(&id)
             .cloned()
-            .ok_or_else(|| anyhow!("Subscription not found: {}", id))?)
+            .ok_or_else(DbError::row_not_found)
     }
 
     async fn get_subscription_by_ext_id(&self, ext_id: &str) -> DbResult<Subscription> {
@@ -3937,12 +3951,13 @@ impl LNVpsDbBase for MockDb {
     }
 
     async fn get_subscription_payment(&self, id: &Vec<u8>) -> DbResult<SubscriptionPayment> {
+        self.check_payment_reads()?;
         let payments = self.subscription_payments.lock().await;
-        Ok(payments
+        payments
             .iter()
             .find(|p| &p.id == id)
             .cloned()
-            .context("Subscription payment not found")?)
+            .ok_or_else(DbError::row_not_found)
     }
 
     async fn list_refunds_for_payment(
@@ -3963,12 +3978,13 @@ impl LNVpsDbBase for MockDb {
         &self,
         ext_id: &str,
     ) -> DbResult<SubscriptionPayment> {
+        self.check_payment_reads()?;
         let payments = self.subscription_payments.lock().await;
-        Ok(payments
+        payments
             .iter()
             .find(|p| p.external_id.as_deref() == Some(ext_id))
             .cloned()
-            .context("Subscription payment not found")?)
+            .ok_or_else(DbError::row_not_found)
     }
 
     async fn list_subscription_payments_by_method(

@@ -22,8 +22,6 @@ pub(crate) mod invoice;
 pub(crate) mod onchain;
 #[cfg(feature = "revolut")]
 mod revolut;
-#[cfg(feature = "revolut")]
-pub(crate) mod revolut_orders;
 pub(crate) mod scruple;
 #[cfg(feature = "stripe")]
 mod stripe;

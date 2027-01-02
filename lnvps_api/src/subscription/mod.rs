@@ -24,9 +24,9 @@ use lnvps_api_common::{
     GatewayCryptoRequest, GatewayInvoice, GatewayInvoiceRequest, OffSessionRenewals, PaymentGateway,
 };
 use lnvps_db::{
-    LNVpsDb, LineItemType, PaymentMethod, RenewalSource, SettleOptions, Settlement, Subscription,
-    SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType, User, UserPaymentMethod,
-    VmAddonKind,
+    LNVpsDb, LineItemType, OptionalRow, PaymentMethod, RenewalSource, SettleOptions, Settlement,
+    Subscription, SubscriptionLineItem, SubscriptionPayment, SubscriptionPaymentType, User,
+    UserPaymentMethod, VmAddonKind,
 };
 use log::{debug, info, warn};
 use payments_rs::currency::{Currency, CurrencyAmount};
@@ -884,9 +884,14 @@ impl SubscriptionHandler {
         payment: &SubscriptionPayment,
         received: Option<u64>,
     ) -> Result<CompletePaymentResult> {
-        let max_prepay_days = match self.db.get_subscription(payment.subscription_id).await {
-            Ok(s) => Some(self.max_prepay_days_for(s.company_id).await?),
-            Err(_) => None,
+        let max_prepay_days = match self
+            .db
+            .get_subscription(payment.subscription_id)
+            .await
+            .optional_row()?
+        {
+            Some(s) => Some(self.max_prepay_days_for(s.company_id).await?),
+            None => None,
         };
         let settlement = self
             .db
@@ -902,15 +907,28 @@ impl SubscriptionHandler {
             .await;
         if let Settlement::Credited(amount) = settlement {
             self.notify_credited_order(payment, amount).await;
+            return Ok(CompletePaymentResult {
+                expired_competing_upgrades: Vec::new(),
+            });
         }
-        let settled = match self.db.get_subscription_payment(&payment.id).await {
-            Ok(p) if p.is_paid => p,
-            _ => {
-                return Ok(CompletePaymentResult {
-                    expired_competing_upgrades: Vec::new(),
-                });
-            }
-        };
+        let applied = self.apply_settled_payment(&payment.id).await;
+        if applied.is_err() && settlement == Settlement::Applied {
+            self.tx
+                .send(lnvps_api_common::WorkJob::ApplySubscriptionPayment {
+                    payment_id: hex::encode(&payment.id),
+                })
+                .await?;
+        }
+        applied
+    }
+
+    async fn apply_settled_payment(&self, id: &Vec<u8>) -> Result<CompletePaymentResult> {
+        let settled = self.db.get_subscription_payment(id).await?;
+        if !settled.is_paid {
+            return Ok(CompletePaymentResult {
+                expired_competing_upgrades: Vec::new(),
+            });
+        }
         self.apply_payment(&settled).await
     }
 
@@ -4019,6 +4037,38 @@ pub(crate) mod revolut_offline_tests {
     }
 
     #[tokio::test]
+    async fn a_failed_read_after_a_card_charge_keeps_its_credit_held() {
+        use std::sync::atomic::Ordering;
+        let (db, mut sub, _fake, user_id, sub_id) = gateway_setup("revolut", None).await;
+        let fiat = Arc::new(MockFiat::default());
+        *fiat.crash_after_charge.lock().unwrap() = true;
+        sub.set_revolut_for_test(fiat);
+        db.adjust_account_credit(user_id, "EUR", 100, "topup", None)
+            .await
+            .unwrap();
+        db.set_account_credit_auto_apply(user_id, true)
+            .await
+            .unwrap();
+        db.fail_payment_reads.store(true, Ordering::SeqCst);
+        assert!(
+            sub.renew_subscription_with_mode(
+                sub_id,
+                PaymentMethod::Revolut,
+                1,
+                RenewMode::Saved { method_id: None },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            db.get_account_credit_reserved(user_id, "EUR")
+                .await
+                .unwrap(),
+            100
+        );
+    }
+
+    #[tokio::test]
     async fn a_declined_card_charge_frees_its_credit() {
         let (db, mut sub, _fake, user_id, sub_id) = gateway_setup("revolut", None).await;
         let fiat = Arc::new(MockFiat::default());
@@ -6328,6 +6378,34 @@ mod credit_tests {
             db.get_account_credit(user_id, "BTC").await.unwrap().balance,
             5_000_000
         );
+    }
+
+    #[tokio::test]
+    async fn a_settled_payment_that_cannot_be_read_back_is_reported_and_applied_later() {
+        use lnvps_api_common::WorkJob;
+        use std::sync::atomic::Ordering;
+        let (db, sub, user_id, sub_id) = setup().await;
+        give_credit(&db, user_id, 0, false).await;
+        let payment = renew(&sub, sub_id).await.unwrap();
+
+        db.fail_payment_reads.store(true, Ordering::SeqCst);
+        assert!(sub.complete_payment(&payment).await.is_err());
+        db.fail_payment_reads.store(false, Ordering::SeqCst);
+
+        assert!(
+            db.get_subscription_payment(&payment.id)
+                .await
+                .unwrap()
+                .is_paid
+        );
+        let jobs = tokio::time::timeout(Duration::from_millis(50), sub.work_commander().recv())
+            .await
+            .expect("queued")
+            .unwrap();
+        assert!(matches!(
+            &jobs[0].job,
+            WorkJob::ApplySubscriptionPayment { payment_id } if *payment_id == hex::encode(&payment.id)
+        ));
     }
 
     #[tokio::test]

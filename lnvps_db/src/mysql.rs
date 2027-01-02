@@ -29,6 +29,8 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{Executor, MySqlPool, QueryBuilder, Row};
+use std::time::Duration;
+use try_procedure::{OpError, RetryPolicy, retry_async};
 
 /// Conversation row plus its message counters, shared by the by-id read and the
 /// listing so the two can never drift in what they report.
@@ -5292,19 +5294,19 @@ impl LNVpsDbBase for LNVpsDbMysql {
         payment: &SubscriptionPayment,
         options: crate::SettleOptions,
     ) -> DbResult<crate::Settlement> {
-        const ATTEMPTS: usize = 5;
-        for _ in 1..ATTEMPTS {
-            match self.try_settle_payment(payment, options).await {
-                Err(e) if is_lock_conflict(&e) => {
-                    log::warn!(
-                        "Settling payment {} again after a lock conflict: {e}",
-                        hex::encode(&payment.id)
-                    );
-                }
-                other => return other,
-            }
-        }
-        self.try_settle_payment(payment, options).await
+        let policy = RetryPolicy::default()
+            .with_min_delay(Duration::from_millis(20))
+            .with_max_delay(Duration::from_millis(200))
+            .with_max_retries(4);
+        retry_async(policy, || async {
+            self.try_settle_payment(payment, options)
+                .await
+                .map_err(|e| match is_lock_conflict(&e) {
+                    true => OpError::Transient(e),
+                    false => OpError::Fatal(e),
+                })
+        })
+        .await
     }
 
     async fn last_paid_subscription_invoice(&self) -> DbResult<Option<SubscriptionPayment>> {

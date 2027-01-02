@@ -4,7 +4,8 @@ use anyhow::{Error, Result, bail};
 use chrono::Utc;
 use lnvps_api_common::ChargeRejected;
 use lnvps_db::{
-    PaymentMethod, PaymentStatus, SubscriptionPayment, SubscriptionPaymentType, UserPaymentMethod,
+    OptionalRow, PaymentMethod, PaymentStatus, SubscriptionPayment, SubscriptionPaymentType,
+    UserPaymentMethod,
 };
 use log::warn;
 use payments_rs::currency::CurrencyAmount;
@@ -110,7 +111,14 @@ impl SubscriptionHandler {
         let charged = self
             .run_pending_charge(collecting.payment, charge, collecting.replayed)
             .await;
-        if charged.is_err() && self.db().get_subscription_payment(&id).await.is_err() {
+        if charged.is_err()
+            && self
+                .db()
+                .get_subscription_payment(&id)
+                .await
+                .optional_row()?
+                .is_none()
+        {
             let held = self.db().list_account_credit_debits_by_payment(&id).await?;
             self.release_credit(held.iter().map(|d| d.id).collect())
                 .await;

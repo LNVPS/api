@@ -6,7 +6,7 @@ use lnvps_api_common::{
     GATEWAY_DEPOSIT_KEY, GatewayEvent, GatewayInvoice, GatewayInvoiceRequest, PaymentGateway,
     RefundEvidence, WorkJob, build_refund_row, is_gateway_payment, refundable_remaining,
 };
-use lnvps_db::{LNVpsDb, PaymentMethod, SubscriptionPayment, SubscriptionPaymentType};
+use lnvps_db::{LNVpsDb, OptionalRow, PaymentMethod, SubscriptionPayment, SubscriptionPaymentType};
 use log::{info, warn};
 use payments_rs::lightning::{AddInvoiceRequest, LightningNode};
 use sha2::{Digest, Sha256};
@@ -148,7 +148,12 @@ async fn handle_refund_completed(
         return Ok(GatewayEventOutcome::Ignored);
     }
     let row_id = gateway_refund_row_id(&original.id, refund_id);
-    if db.get_subscription_payment(&row_id).await.is_ok() {
+    if db
+        .get_subscription_payment(&row_id)
+        .await
+        .optional_row()?
+        .is_some()
+    {
         return Ok(GatewayEventOutcome::Ignored);
     }
     let existing = db.list_refunds_for_payment(&original.id).await?;
@@ -240,7 +245,7 @@ pub async fn handle_gateway_event(
         warn!("Gateway event {} has a non hex reference", event.event_id);
         return Ok(GatewayEventOutcome::UnknownPayment);
     };
-    let Ok(payment) = db.get_subscription_payment(&id).await else {
+    let Some(payment) = db.get_subscription_payment(&id).await.optional_row()? else {
         if let Some(topup) = db.get_account_credit_topup_by_hash(&id).await? {
             if topup.is_paid {
                 return Ok(GatewayEventOutcome::AlreadySettled);
@@ -360,6 +365,23 @@ mod tests {
             db.get_subscription(existing.subscription_id).await?.expires,
             expiry
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_payment_read_is_an_error_not_an_unknown_payment() -> Result<()> {
+        let (db, _node, sub, existing, _vm) =
+            setup_renewal(86400, SubscriptionPaymentType::Renewal).await?;
+        let db_dyn: Arc<dyn LNVpsDb> = db.clone();
+        db.fail_payment_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let event = paid_event(&hex::encode(&existing.id));
+        assert!(handle_gateway_event(&db_dyn, &sub, &event).await.is_err());
+        let deposits =
+            super::super::onchain::OnChainPaymentHandler::for_settlement(db_dyn, sub.clone());
+        assert!(deposits.handle_detected("a", "tx", 0, 1_000).await.is_err());
+        assert!(deposits.handle_deposit("a", "tx", 0, 1_000).await.is_err());
+        assert!(deposits.handle_reverted("tx", 0).await.is_err());
         Ok(())
     }
 

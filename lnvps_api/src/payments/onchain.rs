@@ -49,7 +49,7 @@ use lnvps_api_common::sanctions::{
 };
 use lnvps_api_common::{CostResult, ScrupleData, WorkJob, round_msat_to_sat};
 use lnvps_db::{
-    AccountCreditTopup, AccountType, LNVpsDb, OnchainAddressOwner, PaymentMethod,
+    AccountCreditTopup, AccountType, LNVpsDb, OnchainAddressOwner, OptionalRow, PaymentMethod,
     SubscriptionPayment, SubscriptionPaymentType,
 };
 use log::{debug, error, info, warn};
@@ -509,7 +509,11 @@ impl OnChainPaymentHandler {
 
     pub(crate) async fn handle_reverted(&self, txid: &str, vout: u32) -> Result<()> {
         let key = deposit_key(txid, vout);
-        if let Ok(mut payment) = self.db.get_subscription_payment_by_ext_id(&key).await
+        if let Some(mut payment) = self
+            .db
+            .get_subscription_payment_by_ext_id(&key)
+            .await
+            .optional_row()?
             && !payment.is_closed()
         {
             payment.external_id = None;
@@ -779,7 +783,8 @@ impl OnChainPaymentHandler {
             .db
             .get_subscription_payment_by_ext_id(&key)
             .await
-            .is_ok()
+            .optional_row()?
+            .is_some()
         {
             return Ok(());
         }
@@ -897,14 +902,15 @@ impl OnChainPaymentHandler {
         {
             return Ok(());
         }
-        let priced = match self.db.get_subscription_payment_by_ext_id(&key).await {
-            Ok(p) if p.is_closed() => {
-                debug!("Skipping already processed deposit {}", key);
-                return Ok(());
-            }
-            Ok(p) => Some(p),
-            Err(_) => None,
-        };
+        let priced = self
+            .db
+            .get_subscription_payment_by_ext_id(&key)
+            .await
+            .optional_row()?;
+        if priced.as_ref().is_some_and(|p| p.is_closed()) {
+            debug!("Skipping already processed deposit {}", key);
+            return Ok(());
+        }
 
         let already_priced = priced.is_some();
         let mut payment = match priced {
