@@ -3666,6 +3666,7 @@ pub enum PaymentStatus {
     #[default]
     Pending = 0,
     Collecting = 1,
+    Credited = 2,
 }
 
 /// Subscription payment type (Purchase or Renewal)

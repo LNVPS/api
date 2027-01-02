@@ -15,6 +15,7 @@ mod model;
 mod mysql;
 #[cfg(feature = "nostr-domain")]
 pub mod nostr;
+mod settlement;
 
 #[cfg(feature = "nostr-domain")]
 use crate::nostr::LNVPSNostrDb;
@@ -27,6 +28,7 @@ pub use encryption::EncryptionContext;
 pub use model::*;
 #[cfg(feature = "mysql")]
 pub use mysql::*;
+pub use settlement::*;
 use try_procedure::OpError;
 
 /// Compute the email hash used for lookups: SHA-256 of lowercased, trimmed email.
@@ -115,6 +117,20 @@ impl DbError {
 
     pub fn row_not_found() -> Self {
         DbError::SqlxError(sqlx::Error::RowNotFound)
+    }
+}
+
+pub trait OptionalRow<T> {
+    fn optional_row(self) -> DbResult<Option<T>>;
+}
+
+impl<T> OptionalRow<T> for DbResult<T> {
+    fn optional_row(self) -> DbResult<Option<T>> {
+        match self {
+            Ok(row) => Ok(Some(row)),
+            Err(e) if e.is_row_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1229,7 +1245,18 @@ pub trait LNVpsDbBase: Send + Sync {
         company_id: u64,
         since: DateTime<Utc>,
     ) -> DbResult<(u64, Option<DateTime<Utc>>)>;
-    async fn subscription_payment_paid(&self, payment: &SubscriptionPayment) -> DbResult<()>;
+    async fn settle_subscription_payment(
+        &self,
+        payment: &SubscriptionPayment,
+        options: SettleOptions,
+    ) -> DbResult<Settlement>;
+    async fn subscription_payment_paid(
+        &self,
+        payment: &SubscriptionPayment,
+    ) -> DbResult<Settlement> {
+        self.settle_subscription_payment(payment, SettleOptions::default())
+            .await
+    }
     async fn last_paid_subscription_invoice(&self) -> DbResult<Option<SubscriptionPayment>>;
 
     // Available IP Space
@@ -1649,31 +1676,6 @@ pub trait LNVpsDbBase: Send + Sync {
         &self,
         subscription_payment_id: &Vec<u8>,
     ) -> DbResult<Vec<AccountCreditDebit>>;
-
-    /// Spend every unsettled debit on a payment. Each is settled on its own, so
-    /// a retry after a failure resumes with the ones left.
-    async fn settle_account_credit_debits(
-        &self,
-        subscription_payment_id: &Vec<u8>,
-    ) -> DbResult<Vec<AccountCreditDebit>> {
-        let mut settled = Vec::new();
-        while let Some(d) = self
-            .settle_account_credit_debit(subscription_payment_id)
-            .await?
-        {
-            settled.push(d);
-        }
-        Ok(settled)
-    }
-
-    /// Spend the debit on a payment. Idempotent: returns `None` when there is
-    /// no unsettled debit. An expired reservation may find its credit promised
-    /// elsewhere, so it is clamped to what is left unreserved, and the returned
-    /// row carries the amounts actually spent.
-    async fn settle_account_credit_debit(
-        &self,
-        subscription_payment_id: &Vec<u8>,
-    ) -> DbResult<Option<AccountCreditDebit>>;
 
     async fn insert_account_credit_topup(&self, topup: &AccountCreditTopup) -> DbResult<u64>;
 
@@ -2590,6 +2592,15 @@ impl<T> LNVpsDb for T where T: LNVpsDbBase + Send + Sync {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_optional_row_keeps_real_errors() {
+        assert_eq!(DbResult::Ok(1).optional_row().unwrap(), Some(1));
+        let missing: DbResult<u8> = Err(DbError::row_not_found());
+        assert_eq!(missing.optional_row().unwrap(), None);
+        let failed: DbResult<u8> = Err(DbError::SqlxError(sqlx::Error::PoolClosed));
+        assert!(failed.optional_row().is_err());
+    }
 
     #[test]
     fn test_is_row_not_found() {

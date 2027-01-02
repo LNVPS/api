@@ -76,7 +76,7 @@ pub(crate) fn payment_blocks_unpaid_deletion(
     now: DateTime<Utc>,
     onchain_grace: TimeDelta,
 ) -> bool {
-    !p.is_paid
+    !p.is_closed()
         && (p.expires > now
             || (matches!(
                 p.payment_method,
@@ -2878,7 +2878,7 @@ impl Worker {
             .await?;
         for mut payment in payments
             .into_iter()
-            .filter(|p| !p.is_paid && p.external_id.is_some() && p.expires < now)
+            .filter(|p| !p.is_closed() && p.external_id.is_some() && p.expires < now)
         {
             let Some(deposit) = payment.external_id.as_deref().and_then(OutPoint::parse) else {
                 continue;

@@ -121,6 +121,11 @@ impl PaymentMethodFactory {
                     api_version: revolut_config.api_version.clone(),
                     public_key: revolut_config.public_key.clone(),
                 })
+                .and_then(|api| {
+                    api.with_order_expiry(std::time::Duration::from_secs(
+                        crate::subscription::CARD_EXPIRE_SECS.into(),
+                    ))
+                })
                 .context("Failed to create Revolut API")?;
                 Ok(Arc::new(api))
             }
@@ -352,6 +357,50 @@ mod tests {
         config.processing_fee_base = Some(20);
         config.processing_fee_currency = Some("EUR".to_string());
         config
+    }
+
+    #[cfg(feature = "revolut")]
+    #[tokio::test]
+    async fn revolut_orders_expire_with_the_payment() -> Result<()> {
+        use payments_rs::currency::{Currency, CurrencyAmount};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "o1", "token": "t", "state": "pending",
+                "created_at": "2027-01-02T00:00:00Z", "updated_at": "2027-01-02T00:00:00Z",
+                "amount": 500, "currency": "EUR", "outstanding_amount": 500
+            })))
+            .mount(&server)
+            .await;
+        let config = PaymentMethodConfig::new_with_config(
+            1,
+            PaymentMethod::Revolut,
+            "Revolut".to_string(),
+            true,
+            ProviderConfig::Revolut(RevolutProviderConfig {
+                url: server.uri(),
+                token: "test-token".to_string(),
+                api_version: "2024-09-01".to_string(),
+                public_key: "pk_test_123".to_string(),
+                webhook_secret: None,
+            }),
+        );
+        PaymentMethodFactory::new(Arc::new(MockDb::default()))
+            .create_fiat_service(&config)
+            .await?
+            .create_order("d", CurrencyAmount::from_u64(Currency::EUR, 500), None)
+            .await?;
+
+        let sent: serde_json::Value = server.received_requests().await.unwrap()[0].body_json()?;
+        assert_eq!(
+            sent["expire_pending_after"],
+            format!("PT{}S", crate::subscription::CARD_EXPIRE_SECS)
+        );
+        Ok(())
     }
 
     #[tokio::test]

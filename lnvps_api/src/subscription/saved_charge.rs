@@ -1,16 +1,16 @@
 use super::SubscriptionHandler;
-use super::gateway_card::GATEWAY_CARD_EXTERNAL_DATA;
+use super::gateway_card::{CARD_EXPIRE_SECS, GATEWAY_CARD_EXTERNAL_DATA};
 use anyhow::{Error, Result, bail};
 use chrono::Utc;
 use lnvps_api_common::ChargeRejected;
 use lnvps_db::{
-    PaymentMethod, PaymentStatus, SubscriptionPayment, SubscriptionPaymentType, UserPaymentMethod,
+    OptionalRow, PaymentMethod, PaymentStatus, SubscriptionPayment, SubscriptionPaymentType,
+    UserPaymentMethod,
 };
 use log::warn;
 use payments_rs::currency::CurrencyAmount;
 
 const COLLECTING_REPLAY_SECS: i64 = 24 * 3600;
-const SAVED_CHARGE_EXPIRE_SECS: i64 = 3600;
 
 pub(crate) enum ChargeKind {
     Gateway(UserPaymentMethod),
@@ -64,16 +64,66 @@ pub(crate) fn charge_definitely_rejected(err: &Error) -> bool {
 impl SubscriptionHandler {
     pub(crate) async fn persist_and_charge(
         &self,
-        payment: SubscriptionPayment,
+        built: Result<SubscriptionPayment>,
         pending: Option<PendingCharge>,
+        reservation: Vec<u64>,
     ) -> Result<SubscriptionPayment> {
-        let Some(charge) = pending else {
-            self.db().insert_subscription_payment(&payment).await?;
-            return Ok(payment);
+        let persisted = async {
+            let payment = built?;
+            self.attach_credit(&reservation, &payment).await?;
+            match pending {
+                None => {
+                    self.db().insert_subscription_payment(&payment).await?;
+                    Ok((
+                        Collecting {
+                            payment,
+                            replayed: false,
+                        },
+                        None,
+                    ))
+                }
+                Some(charge) => Ok((self.begin_collecting(payment).await?, Some(charge))),
+            }
+        }
+        .await;
+        let (collecting, charge) = match persisted {
+            Ok(p) => p,
+            Err(e) => {
+                self.release_credit(reservation).await;
+                return Err(e);
+            }
         };
-        let collecting = self.begin_collecting(payment).await?;
-        self.run_pending_charge(collecting.payment, charge, collecting.replayed)
-            .await
+        let Some(mut charge) = charge else {
+            return Ok(collecting.payment);
+        };
+        if collecting.replayed {
+            self.release_credit(reservation).await;
+            let held = self
+                .db()
+                .list_account_credit_debits_by_payment(&collecting.payment.id)
+                .await?
+                .iter()
+                .map(|d| d.payment_amount)
+                .sum();
+            charge.amount = lnvps_db::collected_cash(&collecting.payment, held);
+        }
+        let id = collecting.payment.id.clone();
+        let charged = self
+            .run_pending_charge(collecting.payment, charge, collecting.replayed)
+            .await;
+        if charged.is_err()
+            && self
+                .db()
+                .get_subscription_payment(&id)
+                .await
+                .optional_row()?
+                .is_none()
+        {
+            let held = self.db().list_account_credit_debits_by_payment(&id).await?;
+            self.release_credit(held.iter().map(|d| d.id).collect())
+                .await;
+        }
+        charged
     }
 
     pub(crate) async fn begin_collecting(
@@ -175,7 +225,7 @@ impl SubscriptionHandler {
         };
         payment.external_id = Some(external_id);
         payment.external_data = external_data.into();
-        payment.expires = Utc::now() + chrono::Duration::seconds(SAVED_CHARGE_EXPIRE_SECS);
+        payment.expires = Utc::now() + chrono::Duration::seconds(CARD_EXPIRE_SECS.into());
         payment.status = PaymentStatus::Pending;
         self.db().update_subscription_payment(&payment).await?;
         Ok(payment)

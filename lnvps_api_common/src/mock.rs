@@ -115,6 +115,7 @@ pub struct MockDb {
     pub ip_order_audits: Arc<Mutex<Vec<IpOrderAudit>>>,
     pub audit_log: Arc<Mutex<Vec<lnvps_db::AuditEntry>>>,
     pub fail_audit_writes: Arc<std::sync::atomic::AtomicBool>,
+    pub fail_payment_reads: Arc<std::sync::atomic::AtomicBool>,
     pub role_assignments: Arc<Mutex<Vec<(u64, u64)>>>,
     pub ip_order_ranges: Arc<Mutex<Vec<IpOrderRange>>>,
     pub vm_addons: Arc<Mutex<HashMap<u64, VmAddon>>>,
@@ -654,6 +655,7 @@ impl Default for MockDb {
             ip_order_audits: Arc::new(Default::default()),
             audit_log: Arc::new(Default::default()),
             fail_audit_writes: Arc::new(Default::default()),
+            fail_payment_reads: Arc::new(Default::default()),
             role_assignments: Arc::new(Default::default()),
             ip_order_ranges: Arc::new(Default::default()),
             vm_addons: Arc::new(Default::default()),
@@ -735,6 +737,18 @@ fn reserved_credit(
         })
         .map(|d| d.amount)
         .sum()
+}
+
+impl MockDb {
+    fn check_payment_reads(&self) -> DbResult<()> {
+        if self
+            .fail_payment_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(anyhow!("payment read failed").into());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3656,10 +3670,10 @@ impl LNVpsDbBase for MockDb {
 
     async fn get_subscription(&self, id: u64) -> DbResult<Subscription> {
         let subscriptions = self.subscriptions.lock().await;
-        Ok(subscriptions
+        subscriptions
             .get(&id)
             .cloned()
-            .ok_or_else(|| anyhow!("Subscription not found: {}", id))?)
+            .ok_or_else(DbError::row_not_found)
     }
 
     async fn get_subscription_by_ext_id(&self, ext_id: &str) -> DbResult<Subscription> {
@@ -3937,12 +3951,13 @@ impl LNVpsDbBase for MockDb {
     }
 
     async fn get_subscription_payment(&self, id: &Vec<u8>) -> DbResult<SubscriptionPayment> {
+        self.check_payment_reads()?;
         let payments = self.subscription_payments.lock().await;
-        Ok(payments
+        payments
             .iter()
             .find(|p| &p.id == id)
             .cloned()
-            .context("Subscription payment not found")?)
+            .ok_or_else(DbError::row_not_found)
     }
 
     async fn list_refunds_for_payment(
@@ -3963,12 +3978,13 @@ impl LNVpsDbBase for MockDb {
         &self,
         ext_id: &str,
     ) -> DbResult<SubscriptionPayment> {
+        self.check_payment_reads()?;
         let payments = self.subscription_payments.lock().await;
-        Ok(payments
+        payments
             .iter()
             .find(|p| p.external_id.as_deref() == Some(ext_id))
             .cloned()
-            .context("Subscription payment not found")?)
+            .ok_or_else(DbError::row_not_found)
     }
 
     async fn list_subscription_payments_by_method(
@@ -3994,6 +4010,7 @@ impl LNVpsDbBase for MockDb {
                 !p.is_paid
                     && p.expires < now
                     && p.payment_type != lnvps_db::SubscriptionPaymentType::Refund
+                    && p.status != lnvps_db::PaymentStatus::Credited
                     && p.external_id
                         .as_deref()
                         .is_some_and(|e| e.starts_with("pgw:"))
@@ -4121,22 +4138,104 @@ impl LNVpsDbBase for MockDb {
         }
     }
 
-    async fn subscription_payment_paid(&self, payment: &SubscriptionPayment) -> DbResult<()> {
+    async fn settle_subscription_payment(
+        &self,
+        payment: &SubscriptionPayment,
+        options: lnvps_db::SettleOptions,
+    ) -> DbResult<lnvps_db::Settlement> {
+        let expires = self
+            .subscriptions
+            .lock()
+            .await
+            .get(&payment.subscription_id)
+            .and_then(|s| s.expires);
         // Mark payment as paid with timestamp. Idempotent: if the payment is already
         // paid (or unknown), do nothing and skip the expiry extension below.
         let mut payments = self.subscription_payments.lock().await;
-        match payments.iter_mut().find(|p| p.id == payment.id) {
-            Some(p) if !p.is_paid => {
-                p.is_paid = true;
-                p.paid_at = Some(Utc::now());
-                p.external_data = payment.external_data.clone();
+        let Some(row) = payments.iter_mut().find(|p| {
+            p.id == payment.id && !p.is_paid && p.status != lnvps_db::PaymentStatus::Credited
+        }) else {
+            return Ok(lnvps_db::Settlement::AlreadySettled);
+        };
+        let settled = {
+            let mut credits = self.account_credits.lock().await;
+            let mut debits = self.account_credit_debits.lock().await;
+            let mut events = self.account_credit_events.lock().await;
+            let mut spends = Vec::new();
+            let mut held_total = 0;
+            for (idx, held) in debits.iter().enumerate().filter(|(_, d)| {
+                d.subscription_payment_id.as_ref() == Some(&payment.id) && !d.settled
+            }) {
+                held_total += held.payment_amount;
+                let others = reserved_credit(&debits, held.user_id, &held.currency, Some(held.id));
+                let balance = credit_row(&mut credits, held.user_id, &held.currency).balance;
+                let mut spend = held.clone();
+                spend.clamp_to(balance.saturating_sub(others));
+                spends.push((idx, spend));
             }
-            _ => {
-                drop(payments);
-                return Ok(());
+            let spent_total = spends.iter().map(|(_, d)| d.payment_amount).sum();
+            let mut record = |user_id: u64, kind: &str, amount: i64, currency: &str| {
+                let id = events.len() as u64 + 1;
+                events.push(lnvps_db::AccountCreditEvent {
+                    id,
+                    user_id,
+                    kind: kind.to_string(),
+                    amount,
+                    currency: currency.to_string(),
+                    subscription_payment_id: Some(payment.id.clone()),
+                    note: None,
+                    created: Utc::now(),
+                });
+            };
+            let settled =
+                match lnvps_db::plan_settlement(payment, held_total, spent_total, expires, options)
+                {
+                    lnvps_db::SettlementPlan::CreditCash(cash) => {
+                        row.status = lnvps_db::PaymentStatus::Credited;
+                        row.expires = Utc::now();
+                        debits.retain(|d| {
+                            d.settled || d.subscription_payment_id.as_ref() != Some(&payment.id)
+                        });
+                        if cash > 0 {
+                            let credit =
+                                credit_row(&mut credits, payment.user_id, &payment.currency);
+                            credit.balance += cash;
+                            credit.updated = Utc::now();
+                            record(payment.user_id, "topup", cash as i64, &payment.currency);
+                        }
+                        return Ok(lnvps_db::Settlement::Credited(cash));
+                    }
+                    lnvps_db::SettlementPlan::Apply(settled) => *settled,
+                };
+            for (idx, mut spend) in spends {
+                spend.settled = true;
+                spend.settled_at = Some(Utc::now());
+                if spend.amount > 0 {
+                    let credit = credit_row(&mut credits, spend.user_id, &spend.currency);
+                    credit.balance -= spend.amount;
+                    credit.updated = Utc::now();
+                    record(
+                        spend.user_id,
+                        "spend",
+                        -(spend.amount as i64),
+                        &spend.currency,
+                    );
+                }
+                debits[idx] = spend;
             }
-        }
+            if spent_total < held_total {
+                row.amount = settled.amount;
+                row.tax = settled.tax;
+                row.time_value = settled.time_value;
+                row.tax_breakdown = settled.tax_breakdown.clone();
+            }
+            settled
+        };
+        row.is_paid = true;
+        row.paid_at = Some(Utc::now());
+        row.external_data = payment.external_data.clone();
         drop(payments);
+        let payment = &settled;
 
         // Same one-off rule as the real schema: a subscription that bills nothing
         // recurring never acquires an expiry, or a paid-once listing fee would
@@ -4211,7 +4310,7 @@ impl LNVpsDbBase for MockDb {
         }
         drop(vms);
 
-        Ok(())
+        Ok(lnvps_db::Settlement::Applied)
     }
 
     async fn last_paid_subscription_invoice(&self) -> DbResult<Option<SubscriptionPayment>> {
@@ -5341,7 +5440,7 @@ impl LNVpsDbBase for MockDb {
         {
             return Ok(None);
         }
-        let id = debits.len() as u64 + 1;
+        let id = debits.iter().map(|d| d.id).max().unwrap_or(0) + 1;
         debits.push(lnvps_db::AccountCreditDebit {
             id,
             subscription_payment_id: None,
@@ -5383,51 +5482,6 @@ impl LNVpsDbBase for MockDb {
             .filter(|d| d.subscription_payment_id.as_ref() == Some(subscription_payment_id))
             .cloned()
             .collect())
-    }
-
-    async fn settle_account_credit_debit(
-        &self,
-        subscription_payment_id: &Vec<u8>,
-    ) -> DbResult<Option<lnvps_db::AccountCreditDebit>> {
-        let mut credits = self.account_credits.lock().await;
-        let mut debits = self.account_credit_debits.lock().await;
-        let mut events = self.account_credit_events.lock().await;
-        let Some(idx) = debits.iter().position(|d| {
-            d.subscription_payment_id.as_ref() == Some(subscription_payment_id) && !d.settled
-        }) else {
-            return Ok(None);
-        };
-        let user_id = debits[idx].user_id;
-        let currency = debits[idx].currency.clone();
-        let row = credit_row(&mut credits, user_id, &currency);
-        let available = if debits[idx].expires > Utc::now() {
-            row.balance
-        } else {
-            row.balance.saturating_sub(reserved_credit(
-                &debits,
-                user_id,
-                &currency,
-                Some(debits[idx].id),
-            ))
-        };
-        let debit = &mut debits[idx];
-        debit.clamp_to(available);
-        debit.settled = true;
-        debit.settled_at = Some(Utc::now());
-        row.balance -= debit.amount;
-        row.updated = Utc::now();
-        let event_id = events.len() as u64 + 1;
-        events.push(lnvps_db::AccountCreditEvent {
-            id: event_id,
-            user_id,
-            kind: "spend".to_string(),
-            amount: -(debit.amount as i64),
-            currency: debit.currency.clone(),
-            subscription_payment_id: debit.subscription_payment_id.clone(),
-            note: None,
-            created: Utc::now(),
-        });
-        Ok(Some(debit.clone()))
     }
 
     async fn insert_account_credit_topup(
@@ -15724,7 +15778,7 @@ mod vpn_tests {
 #[cfg(test)]
 mod account_credit_tests {
     use super::*;
-    use lnvps_db::{AccountCreditDebit, AccountCreditTopup, LNVpsDbBase};
+    use lnvps_db::{AccountCreditDebit, AccountCreditTopup, LNVpsDbBase, SubscriptionPaymentType};
 
     fn hold(user_id: u64, amount: u64, expires_in: i64) -> AccountCreditDebit {
         AccountCreditDebit {
@@ -15743,6 +15797,46 @@ mod account_credit_tests {
             .await
             .unwrap();
         events.iter().map(|e| e.amount).sum()
+    }
+
+    async fn settle(db: &MockDb, id: &Vec<u8>) -> Vec<AccountCreditDebit> {
+        let order = SubscriptionPayment {
+            id: id.clone(),
+            subscription_id: 1,
+            user_id: 1,
+            created: Utc::now(),
+            expires: Utc::now(),
+            amount: 1000,
+            currency: "EUR".to_string(),
+            payment_method: PaymentMethod::Revolut,
+            payment_type: SubscriptionPaymentType::Renewal,
+            external_data: "".into(),
+            external_id: None,
+            is_paid: false,
+            rate: 1.0,
+            time_value: Some(1000),
+            metadata: None,
+            tax: 0,
+            processing_fee: 0,
+            paid_at: None,
+            tax_rate: None,
+            tax_country_code: None,
+            tax_treatment: None,
+            tax_evidence: None,
+            tax_breakdown: None,
+            refunded_payment_id: None,
+            renewal_source: None,
+            status: Default::default(),
+        };
+        if db.get_subscription_payment(id).await.is_err() {
+            db.insert_subscription_payment(&order).await.unwrap();
+        }
+        match db.subscription_payment_paid(&order).await.unwrap() {
+            lnvps_db::Settlement::Applied => {
+                db.list_account_credit_debits_by_payment(id).await.unwrap()
+            }
+            _ => Vec::new(),
+        }
     }
 
     #[tokio::test]
@@ -15788,9 +15882,7 @@ mod account_credit_tests {
         db.attach_account_credit_debit(id, &vec![1u8; 32], Utc::now() + TimeDelta::minutes(10))
             .await
             .unwrap();
-        db.settle_account_credit_debit(&vec![1u8; 32])
-            .await
-            .unwrap();
+        settle(&db, &vec![1u8; 32]).await;
 
         let (events, total) = db.list_account_credit_events(1, 10, 0).await.unwrap();
         assert_eq!(total, 3);
@@ -15919,25 +16011,15 @@ mod account_credit_tests {
             .unwrap();
         assert!(!row.settled);
 
-        let settled = db.settle_account_credit_debit(&pid).await.unwrap().unwrap();
+        let settled = settle(&db, &pid).await.remove(0);
         assert_eq!(settled.amount, 400);
         assert!(settled.settled);
         assert_eq!(db.get_account_credit(1, "BTC").await.unwrap().balance, 600);
         assert_eq!(db.get_account_credit_reserved(1, "BTC").await.unwrap(), 0);
 
-        assert!(
-            db.settle_account_credit_debit(&pid)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(settle(&db, &pid).await.is_empty());
         assert_eq!(db.get_account_credit(1, "BTC").await.unwrap().balance, 600);
-        assert!(
-            db.settle_account_credit_debit(&vec![2u8; 32])
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(settle(&db, &vec![2u8; 32]).await.is_empty());
     }
 
     #[tokio::test]
@@ -15960,11 +16042,7 @@ mod account_credit_tests {
             .unwrap()
             .unwrap();
 
-        let settled = db
-            .settle_account_credit_debit(&late)
-            .await
-            .unwrap()
-            .unwrap();
+        let settled = settle(&db, &late).await.remove(0);
         assert_eq!(settled.amount, 300, "only what the live order left over");
         assert_eq!(settled.payment_amount, 30, "payment figure scaled with it");
         assert_eq!(db.get_account_credit(1, "BTC").await.unwrap().balance, 700);

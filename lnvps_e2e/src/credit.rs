@@ -471,6 +471,74 @@ mod tests {
         payment
     }
 
+    async fn settle(db: &LNVpsDbMysql, user_id: u64, id: &Vec<u8>) -> Option<AccountCreditDebit> {
+        let now = Utc::now();
+        let order = match db.get_subscription_payment(id).await {
+            Ok(p) => p,
+            Err(_) => {
+                let (subscription_id, _) = db
+                    .insert_subscription_with_line_items(
+                        &lnvps_db::Subscription {
+                            id: 0,
+                            user_id,
+                            company_id: 1,
+                            name: "credit".to_string(),
+                            description: None,
+                            created: now,
+                            expires: None,
+                            is_active: true,
+                            is_setup: true,
+                            currency: "EUR".to_string(),
+                            interval_amount: 1,
+                            interval_type: lnvps_db::IntervalType::Month,
+                            setup_fee: 0,
+                            auto_renewal_enabled: false,
+                            external_id: None,
+                        },
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                let order = lnvps_db::SubscriptionPayment {
+                    id: id.clone(),
+                    subscription_id,
+                    user_id,
+                    created: now,
+                    expires: now,
+                    amount: 1_000,
+                    currency: "EUR".to_string(),
+                    payment_method: lnvps_db::PaymentMethod::Revolut,
+                    payment_type: lnvps_db::SubscriptionPaymentType::Renewal,
+                    external_data: "".into(),
+                    external_id: None,
+                    is_paid: false,
+                    rate: 1.0,
+                    time_value: Some(1_000),
+                    metadata: None,
+                    tax: 0,
+                    processing_fee: 0,
+                    paid_at: None,
+                    tax_rate: None,
+                    tax_country_code: None,
+                    tax_treatment: None,
+                    tax_evidence: None,
+                    tax_breakdown: None,
+                    refunded_payment_id: None,
+                    renewal_source: None,
+                    status: Default::default(),
+                };
+                db.insert_subscription_payment(&order).await.unwrap();
+                order
+            }
+        };
+        match db.subscription_payment_paid(&order).await.unwrap() {
+            lnvps_db::Settlement::Applied => {
+                db.get_account_credit_debit_by_payment(id).await.unwrap()
+            }
+            _ => None,
+        }
+    }
+
     #[tokio::test]
     async fn mysql_credit_is_held_settled_once_and_balances_with_the_ledger() {
         let (uid, _customer) = customer().await;
@@ -499,18 +567,9 @@ mod tests {
             "a clawback cannot take held credit"
         );
 
-        let spent = db
-            .settle_account_credit_debit(&payment)
-            .await
-            .unwrap()
-            .expect("settled");
+        let spent = settle(&db, uid, &payment).await.expect("settled");
         assert_eq!(spent.amount, 6_000_000);
-        assert!(
-            db.settle_account_credit_debit(&payment)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(settle(&db, uid, &payment).await.is_none());
         assert_eq!(
             db.get_account_credit(uid, "BTC").await.unwrap().balance,
             4_000_000
@@ -539,11 +598,7 @@ mod tests {
 
         let late = hold_on_payment(&db, uid, 8_000_000, -1).await;
         hold_on_payment(&db, uid, 7_000_000, 600).await;
-        let spent = db
-            .settle_account_credit_debit(&late)
-            .await
-            .unwrap()
-            .unwrap();
+        let spent = settle(&db, uid, &late).await.unwrap();
         assert_eq!(spent.amount, 3_000_000);
         assert_eq!(spent.payment_amount, 300);
         assert_eq!(
@@ -588,7 +643,7 @@ mod tests {
         for p in payments {
             let db = db.clone();
             tasks.push(tokio::spawn(async move {
-                db.settle_account_credit_debit(&p).await.unwrap();
+                settle(&db, uid, &p).await.unwrap();
             }));
         }
         for t in topups {

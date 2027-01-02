@@ -49,7 +49,7 @@ use lnvps_api_common::sanctions::{
 };
 use lnvps_api_common::{CostResult, ScrupleData, WorkJob, round_msat_to_sat};
 use lnvps_db::{
-    AccountCreditTopup, AccountType, LNVpsDb, OnchainAddressOwner, PaymentMethod,
+    AccountCreditTopup, AccountType, LNVpsDb, OnchainAddressOwner, OptionalRow, PaymentMethod,
     SubscriptionPayment, SubscriptionPaymentType,
 };
 use log::{debug, error, info, warn};
@@ -257,22 +257,6 @@ impl OnChainPaymentHandler {
 
     /// Find the payment a deposit belongs to: the most recent on-chain payment
     /// whose stored receive address matches.
-    /// Spend the credit held on `payment` and return what it covered, in msat.
-    async fn claim_credit_msat(&self, payment: &SubscriptionPayment) -> Result<u64> {
-        let settled = self.db.settle_account_credit_debits(&payment.id).await?;
-        if !settled.is_empty() {
-            return Ok(settled.iter().map(|d| d.payment_amount).sum());
-        }
-        Ok(self
-            .db
-            .list_account_credit_debits_by_payment(&payment.id)
-            .await?
-            .iter()
-            .filter(|d| d.settled)
-            .map(|d| d.payment_amount)
-            .sum())
-    }
-
     async fn topup_for_address(&self, address: &str) -> Result<Option<AccountCreditTopup>> {
         let mut topups = Vec::new();
         for method in DEPOSIT_METHODS {
@@ -509,7 +493,6 @@ impl OnChainPaymentHandler {
             )
             .await?;
         }
-        self.claim_credit_msat(&payment).await?;
         info!(
             "Settling fixed price payment {} with {} msat from {}",
             hex::encode(&payment.id),
@@ -518,14 +501,20 @@ impl OnChainPaymentHandler {
         );
         payment.external_id = Some(key);
         self.db.update_subscription_payment(&payment).await?;
-        self.sub_handler.complete_payment(&payment).await?;
+        self.sub_handler
+            .complete_received_payment(&payment, Some(amount_msat.min(due)))
+            .await?;
         Ok(())
     }
 
     pub(crate) async fn handle_reverted(&self, txid: &str, vout: u32) -> Result<()> {
         let key = deposit_key(txid, vout);
-        if let Ok(mut payment) = self.db.get_subscription_payment_by_ext_id(&key).await
-            && !payment.is_paid
+        if let Some(mut payment) = self
+            .db
+            .get_subscription_payment_by_ext_id(&key)
+            .await
+            .optional_row()?
+            && !payment.is_closed()
         {
             payment.external_id = None;
             self.db.update_subscription_payment(&payment).await?;
@@ -794,7 +783,8 @@ impl OnChainPaymentHandler {
             .db
             .get_subscription_payment_by_ext_id(&key)
             .await
-            .is_ok()
+            .optional_row()?
+            .is_some()
         {
             return Ok(());
         }
@@ -807,7 +797,7 @@ impl OnChainPaymentHandler {
         };
         // Address-reuse deposits are handled at confirmation; only a pending
         // payment is re-priced here.
-        if payment.is_paid {
+        if payment.is_closed() {
             return Ok(());
         }
         // Deposits to deleted VMs are ignored; Confirmed sends the admin alert.
@@ -912,14 +902,15 @@ impl OnChainPaymentHandler {
         {
             return Ok(());
         }
-        let priced = match self.db.get_subscription_payment_by_ext_id(&key).await {
-            Ok(p) if p.is_paid => {
-                debug!("Skipping already processed deposit {}", key);
-                return Ok(());
-            }
-            Ok(p) => Some(p),
-            Err(_) => None,
-        };
+        let priced = self
+            .db
+            .get_subscription_payment_by_ext_id(&key)
+            .await
+            .optional_row()?;
+        if priced.as_ref().is_some_and(|p| p.is_closed()) {
+            debug!("Skipping already processed deposit {}", key);
+            return Ok(());
+        }
 
         let already_priced = priced.is_some();
         let mut payment = match priced {
@@ -984,12 +975,20 @@ impl OnChainPaymentHandler {
                 .await;
         }
 
-        if !payment.is_paid && has_fixed_price(&payment) {
+        if payment.status == lnvps_db::PaymentStatus::Credited {
+            self.credit_unclaimed_deposit(
+                payment.user_id,
+                payment.payment_method,
+                &key,
+                amount_msat,
+            )
+            .await?;
+        } else if !payment.is_paid && has_fixed_price(&payment) {
             self.settle_fixed_price(payment, key, amount_msat).await?;
         } else if !payment.is_paid {
             // Price now unless Detected already did (and for the same gross
             // amount — a replaced tx could change the output value).
-            let gross = amount_msat + self.claim_credit_msat(&payment).await?;
+            let gross = amount_msat + self.held_credit_msat(&payment).await?;
             let priced_gross = payment.amount + payment.tax + payment.processing_fee;
             if !already_priced || priced_gross != gross {
                 self.regenerate(&mut payment, gross).await?;
@@ -1003,7 +1002,9 @@ impl OnChainPaymentHandler {
             );
             payment.external_id = Some(key);
             self.db.update_subscription_payment(&payment).await?;
-            self.sub_handler.complete_payment(&payment).await?;
+            self.sub_handler
+                .complete_received_payment(&payment, Some(amount_msat))
+                .await?;
         } else if !address_is_reusable(payment.payment_method) {
             debug!(
                 "Deposit {} to settled swap address of payment {}, ignoring",
@@ -1055,7 +1056,9 @@ impl OnChainPaymentHandler {
             };
             self.regenerate(&mut renewal, amount_msat).await?;
             self.db.insert_subscription_payment(&renewal).await?;
-            self.sub_handler.complete_payment(&renewal).await?;
+            self.sub_handler
+                .complete_received_payment(&renewal, Some(amount_msat))
+                .await?;
         }
         Ok(())
     }
