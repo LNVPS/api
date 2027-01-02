@@ -442,6 +442,25 @@ async fn an_order_whose_deposit_was_credited_instead_is_not_listed() {
     assert!(f.pending().await.is_empty());
 }
 
+#[tokio::test]
+async fn an_order_closed_by_crediting_the_money_is_not_listed() {
+    let f = fixture().await;
+    let mut p = f
+        .payment(
+            4,
+            PaymentMethod::OnChain,
+            SubscriptionPaymentType::Renewal,
+            ADDRESS,
+            0,
+        )
+        .await;
+    p.external_id = Some("ab:0".to_string());
+    f.db.update_subscription_payment(&p).await.unwrap();
+    f.db.subscription_payments.lock().await[0].status = lnvps_db::PaymentStatus::Credited;
+
+    assert!(f.pending().await.is_empty());
+}
+
 #[derive(Clone)]
 struct Chain {
     hash: String,

@@ -107,7 +107,7 @@ pub(crate) async fn pending_payments(
     }
 
     for payment in &payments {
-        if payment.is_paid
+        if payment.is_closed()
             || !paid_on_chain(payment.payment_method)
             || payment.payment_type == SubscriptionPaymentType::Refund
             || payment.external_data.as_str() == crate::subscription::CREDIT_FUNDED_MARKER
