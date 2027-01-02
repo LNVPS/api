@@ -1751,21 +1751,15 @@ pub trait LNVpsDbBase: Send + Sync {
         company_id: u64,
         seed: &EncryptedString,
         paid_index: u32,
-        floor_index: u32,
     ) -> DbResult<bool>;
 
     async fn get_scruple_wallet(&self, company_id: u64) -> DbResult<Option<ScrupleWallet>>;
 
-    async fn advance_scruple_wallet(
-        &self,
-        company_id: u64,
-        paid_index: u32,
-        floor_index: u32,
-    ) -> DbResult<()>;
+    async fn advance_scruple_wallet(&self, company_id: u64, paid_index: u32) -> DbResult<()>;
 
-    async fn last_paid_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>>;
+    async fn list_scruple_slots(&self, company_id: u64) -> DbResult<Vec<ScrupleSlot>>;
 
-    async fn reserve_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>>;
+    async fn reuse_scruple_address(&self, slot: &ScrupleSlot, reference: &[u8]) -> DbResult<bool>;
 
     async fn insert_scruple_address(
         &self,
@@ -1773,7 +1767,7 @@ pub trait LNVpsDbBase: Send + Sync {
         derivation_index: u32,
         address: &str,
         reference: &[u8],
-    ) -> DbResult<()>;
+    ) -> DbResult<bool>;
 
     async fn set_scruple_quote(&self, address: &str, quote: &ScrupleQuote) -> DbResult<()>;
 

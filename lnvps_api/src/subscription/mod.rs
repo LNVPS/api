@@ -530,7 +530,8 @@ impl SubscriptionHandler {
                     title: Some("Scruple addresses are running out".to_string()),
                     message: format!(
                         "Company {company_id} can hand out {} more Scruple addresses until one of \
-                         the ones already given out is paid. The method stops being offered at 0.",
+                         the ones already given out is paid or expires. The method stops being \
+                         offered at 0.",
                         order.addresses_left
                     ),
                 })

@@ -1,9 +1,10 @@
 use crate::comma_separated::CommaSeparated;
 use crate::encrypted_string::EncryptedString;
 use anyhow::{Result, anyhow, bail};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Type};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -2062,31 +2063,69 @@ pub struct ScrupleAddress {
     pub quote_expires: Option<DateTime<Utc>>,
 }
 
-pub const SCRUPLE_RECOVERY_GAP: u32 = 1000;
-pub const SCRUPLE_ISSUE_WINDOW: u32 = SCRUPLE_RECOVERY_GAP / 2;
+pub const SCRUPLE_GAP_LIMIT: u32 = 20;
+const SCRUPLE_UNQUOTED_HOLD: TimeDelta = TimeDelta::days(1);
 
 #[derive(FromRow, Clone, Debug, Default)]
 pub struct ScrupleWallet {
     pub company_id: u64,
     pub seed: EncryptedString,
     pub next_index: u32,
-    pub floor_index: u32,
     pub paid_index: u32,
     pub created: DateTime<Utc>,
 }
 
-impl ScrupleWallet {
-    pub fn issue_limit(&self, last_paid: Option<u32>) -> u32 {
-        let paid = last_paid
-            .map_or(0, |i| i.saturating_add(1))
-            .max(self.paid_index);
-        paid.max(self.floor_index)
-            .saturating_add(SCRUPLE_ISSUE_WINDOW)
-            .min(paid.saturating_add(SCRUPLE_RECOVERY_GAP))
-    }
+#[derive(FromRow, Clone, Debug, Default)]
+pub struct ScrupleSlot {
+    pub id: u64,
+    pub derivation_index: u32,
+    pub address: String,
+    pub reference: Vec<u8>,
+    pub created: DateTime<Utc>,
+    pub quote_expires: Option<DateTime<Utc>>,
+    pub paid: bool,
+    pub deposited: bool,
+}
 
-    pub fn addresses_left(&self, last_paid: Option<u32>) -> u32 {
-        self.issue_limit(last_paid).saturating_sub(self.next_index)
+impl ScrupleSlot {
+    fn released(&self) -> DateTime<Utc> {
+        self.quote_expires
+            .unwrap_or(self.created + SCRUPLE_UNQUOTED_HOLD)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ScrupleChoice<'a> {
+    New(u32),
+    Reuse(&'a ScrupleSlot),
+}
+
+impl ScrupleWallet {
+    pub fn choices<'a>(
+        &self,
+        slots: &'a [ScrupleSlot],
+        now: DateTime<Utc>,
+    ) -> Vec<ScrupleChoice<'a>> {
+        let by_index: BTreeMap<u32, &ScrupleSlot> =
+            slots.iter().map(|s| (s.derivation_index, s)).collect();
+        let mut start = self.paid_index;
+        for (&i, slot) in by_index.range(self.paid_index..) {
+            if slot.paid && i < start.saturating_add(SCRUPLE_GAP_LIMIT) {
+                start = i.saturating_add(1);
+            }
+        }
+        let window = start..start.saturating_add(SCRUPLE_GAP_LIMIT);
+        let mut expired: Vec<&ScrupleSlot> = by_index
+            .range(window.clone())
+            .map(|(_, s)| *s)
+            .filter(|s| !s.deposited && s.released() < now)
+            .collect();
+        expired.sort_by_key(|s| s.released());
+        window
+            .filter(|i| !by_index.contains_key(i))
+            .map(ScrupleChoice::New)
+            .chain(expired.into_iter().map(ScrupleChoice::Reuse))
+            .collect()
     }
 }
 
@@ -5306,7 +5345,7 @@ fn default_scruple_timeout_secs() -> u32 {
 }
 
 fn default_scruple_low_addresses() -> u32 {
-    20
+    5
 }
 
 /// Typed provider configuration enum

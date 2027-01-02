@@ -13,7 +13,7 @@ use crate::{
     PaymentMethodConfig, PaymentType, Referral, ReferralCostUsage, ReferralPayout, Region,
     RegionStats, Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind,
     RouterTunnelTraffic, ScrupleAddress, ScrupleDeposit, ScrupleDepositStatus, ScrupleQuote,
-    ScrupleWallet, Subscription, SubscriptionLineItem, SubscriptionPayment,
+    ScrupleSlot, ScrupleWallet, Subscription, SubscriptionLineItem, SubscriptionPayment,
     SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User,
     UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan,
     VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy,
@@ -177,6 +177,16 @@ async fn record_onchain_address_owners(
         let Some(address) = p.onchain_receive_address() else {
             continue;
         };
+        if p.payment_method == PaymentMethod::Scruple {
+            let holder: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT reference FROM scruple_address WHERE address = ?")
+                    .bind(&address)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            if holder.is_some_and(|h| h != p.id) {
+                continue;
+            }
+        }
         let covered: Option<u64> = sqlx::query_scalar(
             "SELECT payment_amount FROM account_credit_debit WHERE subscription_payment_id = ?",
         )
@@ -6887,18 +6897,16 @@ impl LNVpsDbBase for LNVpsDbMysql {
         company_id: u64,
         seed: &EncryptedString,
         paid_index: u32,
-        floor_index: u32,
     ) -> DbResult<bool> {
         crate::EncryptionContext::get()
             .map_err(|_| anyhow!("Database encryption must be configured to store a seed"))?;
         let r = sqlx::query(
             "INSERT IGNORE INTO scruple_wallet \
-             (company_id, seed, next_index, floor_index, paid_index) VALUES (?, ?, ?, ?, ?)",
+             (company_id, seed, next_index, paid_index) VALUES (?, ?, ?, ?)",
         )
         .bind(company_id)
         .bind(seed)
-        .bind(floor_index)
-        .bind(floor_index)
+        .bind(paid_index)
         .bind(paid_index)
         .execute(&self.db)
         .await?;
@@ -6914,57 +6922,55 @@ impl LNVpsDbBase for LNVpsDbMysql {
         )
     }
 
-    async fn advance_scruple_wallet(
-        &self,
-        company_id: u64,
-        paid_index: u32,
-        floor_index: u32,
-    ) -> DbResult<()> {
+    async fn advance_scruple_wallet(&self, company_id: u64, paid_index: u32) -> DbResult<()> {
         sqlx::query(
             "UPDATE scruple_wallet SET paid_index = GREATEST(paid_index, ?), \
-             floor_index = GREATEST(floor_index, ?), next_index = GREATEST(next_index, ?) \
-             WHERE company_id = ?",
+             next_index = GREATEST(next_index, ?) WHERE company_id = ?",
         )
         .bind(paid_index)
-        .bind(floor_index)
-        .bind(floor_index)
+        .bind(paid_index)
         .bind(company_id)
         .execute(&self.db)
         .await?;
         Ok(())
     }
 
-    async fn last_paid_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>> {
-        Ok(sqlx::query_scalar(
-            "SELECT MAX(a.derivation_index) FROM scruple_deposit d \
-             JOIN scruple_address a ON a.id = d.scruple_address_id \
-             WHERE a.company_id = ? AND d.status <> ?",
+    async fn list_scruple_slots(&self, company_id: u64) -> DbResult<Vec<ScrupleSlot>> {
+        Ok(sqlx::query_as(
+            "SELECT a.id, a.derivation_index, a.address, a.reference, a.created, a.quote_expires, \
+             EXISTS(SELECT 1 FROM scruple_deposit d WHERE d.scruple_address_id = a.id \
+                    AND d.status <> ?) AS paid, \
+             EXISTS(SELECT 1 FROM scruple_deposit d WHERE d.scruple_address_id = a.id) AS deposited \
+             FROM scruple_address a WHERE a.company_id = ?",
         )
-        .bind(company_id)
         .bind(ScrupleDepositStatus::Reverted)
-        .fetch_one(&self.db)
+        .bind(company_id)
+        .fetch_all(&self.db)
         .await?)
     }
 
-    async fn reserve_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>> {
-        let Some(wallet) = self.get_scruple_wallet(company_id).await? else {
-            return Ok(None);
-        };
-        let limit = wallet.issue_limit(self.last_paid_scruple_index(company_id).await?);
+    async fn reuse_scruple_address(&self, slot: &ScrupleSlot, reference: &[u8]) -> DbResult<bool> {
+        let mut tx = self.db.begin().await?;
         let r = sqlx::query(
-            "UPDATE scruple_wallet SET next_index = LAST_INSERT_ID(next_index) + 1 \
-             WHERE company_id = ? AND next_index < ?",
+            "UPDATE scruple_address SET reference = ?, user_id = NULL, price_msat = NULL, \
+             quoted_grains = NULL, quote_expires = NULL, created = NOW() \
+             WHERE id = ? AND reference = ? AND NOT EXISTS \
+             (SELECT 1 FROM scruple_deposit d WHERE d.scruple_address_id = scruple_address.id)",
         )
-        .bind(company_id)
-        .bind(limit)
-        .execute(&self.db)
+        .bind(reference)
+        .bind(slot.id)
+        .bind(&slot.reference)
+        .execute(&mut *tx)
         .await?;
         if r.rows_affected() == 0 {
-            return Ok(None);
+            return Ok(false);
         }
-        Ok(Some(
-            u32::try_from(r.last_insert_id()).map_err(|e| anyhow!(e))?,
-        ))
+        sqlx::query("DELETE FROM onchain_address_owner WHERE address_hash = ?")
+            .bind(crate::onchain_address_hash(&slot.address))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn insert_scruple_address(
@@ -6973,8 +6979,9 @@ impl LNVpsDbBase for LNVpsDbMysql {
         derivation_index: u32,
         address: &str,
         reference: &[u8],
-    ) -> DbResult<()> {
-        sqlx::query(
+    ) -> DbResult<bool> {
+        let mut tx = self.db.begin().await?;
+        let r = sqlx::query(
             "INSERT INTO scruple_address (company_id, derivation_index, address, reference) \
              VALUES (?, ?, ?, ?)",
         )
@@ -6982,9 +6989,21 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .bind(derivation_index)
         .bind(address)
         .bind(reference)
-        .execute(&self.db)
+        .execute(&mut *tx)
+        .await;
+        match r {
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(false),
+            r => r?,
+        };
+        sqlx::query(
+            "UPDATE scruple_wallet SET next_index = GREATEST(next_index, ?) WHERE company_id = ?",
+        )
+        .bind(derivation_index.saturating_add(1))
+        .bind(company_id)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn set_scruple_quote(&self, address: &str, quote: &ScrupleQuote) -> DbResult<()> {

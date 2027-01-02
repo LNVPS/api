@@ -189,6 +189,16 @@ impl MockDb {
                 continue;
             };
             let hash = lnvps_db::onchain_address_hash(&address);
+            if p.payment_method == lnvps_db::PaymentMethod::Scruple
+                && self
+                    .scruple_addresses
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|a| a.address == address && a.reference != p.id)
+            {
+                continue;
+            }
             if owners.iter().any(|o| o.address_hash == hash) {
                 continue;
             }
@@ -5650,7 +5660,6 @@ impl LNVpsDbBase for MockDb {
         company_id: u64,
         seed: &lnvps_db::EncryptedString,
         paid_index: u32,
-        floor_index: u32,
     ) -> DbResult<bool> {
         let mut wallets = self.scruple_wallets.lock().await;
         if wallets.contains_key(&company_id) {
@@ -5661,8 +5670,7 @@ impl LNVpsDbBase for MockDb {
             lnvps_db::ScrupleWallet {
                 company_id,
                 seed: seed.clone(),
-                next_index: floor_index,
-                floor_index,
+                next_index: paid_index,
                 paid_index,
                 created: Utc::now(),
             },
@@ -5677,47 +5685,67 @@ impl LNVpsDbBase for MockDb {
         Ok(self.scruple_wallets.lock().await.get(&company_id).cloned())
     }
 
-    async fn advance_scruple_wallet(
-        &self,
-        company_id: u64,
-        paid_index: u32,
-        floor_index: u32,
-    ) -> DbResult<()> {
+    async fn advance_scruple_wallet(&self, company_id: u64, paid_index: u32) -> DbResult<()> {
         if let Some(w) = self.scruple_wallets.lock().await.get_mut(&company_id) {
             w.paid_index = w.paid_index.max(paid_index);
-            w.floor_index = w.floor_index.max(floor_index);
-            w.next_index = w.next_index.max(floor_index);
+            w.next_index = w.next_index.max(paid_index);
         }
         Ok(())
     }
 
-    async fn last_paid_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>> {
+    async fn list_scruple_slots(&self, company_id: u64) -> DbResult<Vec<lnvps_db::ScrupleSlot>> {
         let addresses = self.scruple_addresses.lock().await;
-        Ok(self
-            .scruple_deposits
-            .lock()
-            .await
+        let deposits = self.scruple_deposits.lock().await;
+        Ok(addresses
             .iter()
-            .filter(|d| d.status != lnvps_db::ScrupleDepositStatus::Reverted)
-            .filter_map(|d| {
-                addresses
-                    .iter()
-                    .find(|a| a.id == d.scruple_address_id && a.company_id == company_id)
+            .filter(|a| a.company_id == company_id)
+            .map(|a| {
+                let mut mine = deposits.iter().filter(|d| d.scruple_address_id == a.id);
+                lnvps_db::ScrupleSlot {
+                    id: a.id,
+                    derivation_index: a.derivation_index,
+                    address: a.address.clone(),
+                    reference: a.reference.clone(),
+                    created: a.created,
+                    quote_expires: a.quote_expires,
+                    paid: mine
+                        .clone()
+                        .any(|d| d.status != lnvps_db::ScrupleDepositStatus::Reverted),
+                    deposited: mine.next().is_some(),
+                }
             })
-            .map(|a| a.derivation_index)
-            .max())
+            .collect())
     }
 
-    async fn reserve_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>> {
-        let last_paid = self.last_paid_scruple_index(company_id).await?;
-        let mut wallets = self.scruple_wallets.lock().await;
-        Ok(wallets
-            .get_mut(&company_id)
-            .filter(|w| w.addresses_left(last_paid) > 0)
-            .map(|w| {
-                w.next_index += 1;
-                w.next_index - 1
-            }))
+    async fn reuse_scruple_address(
+        &self,
+        slot: &lnvps_db::ScrupleSlot,
+        reference: &[u8],
+    ) -> DbResult<bool> {
+        let mut addresses = self.scruple_addresses.lock().await;
+        let deposits = self.scruple_deposits.lock().await;
+        let Some(a) = addresses
+            .iter_mut()
+            .find(|a| a.id == slot.id && a.reference == slot.reference)
+            .filter(|a| !deposits.iter().any(|d| d.scruple_address_id == a.id))
+        else {
+            return Ok(false);
+        };
+        *a = lnvps_db::ScrupleAddress {
+            id: a.id,
+            company_id: a.company_id,
+            derivation_index: a.derivation_index,
+            address: a.address.clone(),
+            reference: reference.to_vec(),
+            created: Utc::now(),
+            ..Default::default()
+        };
+        let hash = lnvps_db::onchain_address_hash(&slot.address);
+        self.onchain_address_owners
+            .lock()
+            .await
+            .retain(|o| o.address_hash != hash);
+        Ok(true)
     }
 
     async fn insert_scruple_address(
@@ -5726,10 +5754,13 @@ impl LNVpsDbBase for MockDb {
         derivation_index: u32,
         address: &str,
         reference: &[u8],
-    ) -> DbResult<()> {
+    ) -> DbResult<bool> {
         let mut rows = self.scruple_addresses.lock().await;
-        if rows.iter().any(|r| r.address == address) {
-            return Err(anyhow!("Duplicate Scruple address").into());
+        if rows.iter().any(|r| {
+            r.address == address
+                || (r.company_id == company_id && r.derivation_index == derivation_index)
+        }) {
+            return Ok(false);
         }
         let id = rows.len() as u64 + 1;
         rows.push(lnvps_db::ScrupleAddress {
@@ -5741,7 +5772,10 @@ impl LNVpsDbBase for MockDb {
             created: Utc::now(),
             ..Default::default()
         });
-        Ok(())
+        if let Some(w) = self.scruple_wallets.lock().await.get_mut(&company_id) {
+            w.next_index = w.next_index.max(derivation_index.saturating_add(1));
+        }
+        Ok(true)
     }
 
     async fn set_scruple_quote(

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Scruple addresses are now issued where a wallet restore with the same words finds them (gap limit 20), not 500 numbers ahead after a seed restore. At most 20 unpaid quotes can be live at once; expired unpaid addresses are issued again. `low_addresses` now defaults to 5. Seed restore scans with gap limit 20. `addresses_left` on the admin status counts free and expired addresses. No migration.
 - `POST /api/admin/v1/vm_os_images` now saves `sha2` and `sha2_url`. No request or response change, no migration.
 
 ### Added

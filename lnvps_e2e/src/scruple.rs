@@ -314,7 +314,7 @@ mod tests {
         .await;
         eprintln!("restore: {restored} after {:?}", started.elapsed());
         assert_eq!(restored["paid_index"], 2);
-        assert_eq!(restored["next_index"], 502);
+        assert_eq!(restored["next_index"], 2);
     }
 
     fn recover_and_check(mnemonic: &str, paid: &[&str]) {
