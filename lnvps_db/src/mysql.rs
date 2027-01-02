@@ -5006,16 +5006,36 @@ impl LNVpsDbBase for LNVpsDbMysql {
     }
 
     async fn subscription_payment_paid(&self, payment: &SubscriptionPayment) -> DbResult<()> {
+        let held: Vec<(u64, u64, String)> = sqlx::query_as(
+            "SELECT id, user_id, currency FROM account_credit_debit \
+             WHERE subscription_payment_id = ? AND settled = 0",
+        )
+        .bind(&payment.id)
+        .fetch_all(&self.db)
+        .await?;
         let mut tx = self.db.begin().await?;
+        let mut balances = std::collections::BTreeMap::new();
+        if !held.is_empty() {
+            let mut owners: Vec<(u64, String)> =
+                held.iter().map(|(_, u, c)| (*u, c.clone())).collect();
+            owners.push((payment.user_id, payment.currency.clone()));
+            owners.sort();
+            owners.dedup();
+            for (user_id, currency) in owners {
+                let balance = lock_account_credit(&mut tx, user_id, &currency).await?;
+                balances.insert((user_id, currency), balance);
+            }
+        }
 
         // Mark payment as paid. The `AND is_paid = 0` guard makes this idempotent:
         // duplicate webhook deliveries / replayed settle events affect 0 rows and
         // are skipped below, so the subscription expiry is never extended twice.
         let paid = sqlx::query(
-            "UPDATE subscription_payment SET is_paid = 1, external_data = ?, paid_at = NOW() WHERE id = ? AND is_paid = 0",
+            "UPDATE subscription_payment SET is_paid = 1, external_data = ?, paid_at = NOW() WHERE id = ? AND is_paid = 0 AND status <> ?",
         )
         .bind(&payment.external_data)
         .bind(&payment.id)
+        .bind(crate::PaymentStatus::Credited)
         .execute(tx.as_mut())
         .await?;
 
@@ -5024,6 +5044,137 @@ impl LNVpsDbBase for LNVpsDbMysql {
             tx.commit().await?;
             return Ok(());
         }
+
+        let mut debits = Vec::new();
+        for (id, user_id, currency) in &held {
+            let debit: Option<AccountCreditDebit> = sqlx::query_as(
+                "SELECT * FROM account_credit_debit WHERE id = ? AND settled = 0 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(mut debit) = debit else {
+                continue;
+            };
+            let held_amount = debit.payment_amount;
+            let others = account_credit_reserved(&mut *tx, *user_id, currency, Some(*id)).await?;
+            debit.clamp_to(balances[&(*user_id, currency.clone())].saturating_sub(others));
+            debits.push((debit, held_amount));
+        }
+        let held_total: u64 = debits.iter().map(|(_, h)| h).sum();
+        let spent_total: u64 = debits.iter().map(|(d, _)| d.payment_amount).sum();
+        let mut settled = payment.clone();
+        match crate::plan_settlement(payment, held_total, spent_total) {
+            crate::SettlementPlan::CreditCash(cash) => {
+                sqlx::query(
+                    "UPDATE subscription_payment SET is_paid = 0, paid_at = NULL, status = ? WHERE id = ?",
+                )
+                .bind(crate::PaymentStatus::Credited)
+                .bind(&payment.id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "DELETE FROM account_credit_debit WHERE subscription_payment_id = ? AND settled = 0",
+                )
+                .bind(&payment.id)
+                .execute(&mut *tx)
+                .await?;
+                if cash > 0 {
+                    sqlx::query(
+                        "UPDATE account_credit SET balance = balance + ?, updated = NOW() \
+                         WHERE user_id = ? AND currency = ?",
+                    )
+                    .bind(cash)
+                    .bind(payment.user_id)
+                    .bind(&payment.currency)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO account_credit_event \
+                         (user_id, kind, amount, currency, subscription_payment_id, note) \
+                         VALUES (?, 'topup', ?, ?, ?, 'Payment received for an order that was not applied')",
+                    )
+                    .bind(payment.user_id)
+                    .bind(i64::try_from(cash).map_err(|e| anyhow!(e))?)
+                    .bind(&payment.currency)
+                    .bind(&payment.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+                log::warn!(
+                    "Payment {} not applied: held credit covers {} of {} {}, credited {} received",
+                    hex::encode(&payment.id),
+                    spent_total,
+                    held_total,
+                    payment.currency,
+                    cash
+                );
+                return Ok(());
+            }
+            crate::SettlementPlan::Apply {
+                amount,
+                tax,
+                time_value,
+            } => {
+                settled.amount = amount;
+                settled.tax = tax;
+                settled.time_value = time_value;
+            }
+        }
+        for (debit, _) in &debits {
+            sqlx::query(
+                "UPDATE account_credit_debit \
+                 SET settled = 1, settled_at = NOW(), amount = ?, payment_amount = ? WHERE id = ?",
+            )
+            .bind(debit.amount)
+            .bind(debit.payment_amount)
+            .bind(debit.id)
+            .execute(&mut *tx)
+            .await?;
+            if debit.amount == 0 {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE account_credit SET balance = balance - ?, updated = NOW() \
+                 WHERE user_id = ? AND currency = ?",
+            )
+            .bind(debit.amount)
+            .bind(debit.user_id)
+            .bind(&debit.currency)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO account_credit_event \
+                 (user_id, kind, amount, currency, subscription_payment_id) \
+                 VALUES (?, 'spend', ?, ?, ?)",
+            )
+            .bind(debit.user_id)
+            .bind(-i64::try_from(debit.amount).map_err(|e| anyhow!(e))?)
+            .bind(&debit.currency)
+            .bind(&payment.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if spent_total < held_total {
+            log::warn!(
+                "Held credit on payment {} covers {} of {} {}, bill and time reduced",
+                hex::encode(&payment.id),
+                spent_total,
+                held_total,
+                payment.currency
+            );
+            sqlx::query(
+                "UPDATE subscription_payment SET amount = ?, tax = ?, time_value = ? WHERE id = ?",
+            )
+            .bind(settled.amount)
+            .bind(settled.tax)
+            .bind(settled.time_value)
+            .bind(&payment.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let payment = &settled;
 
         // Un-delete any VM linked to this subscription (e.g. auto-cleaned up before
         // payment arrived). This handles payment methods with longer timeouts.

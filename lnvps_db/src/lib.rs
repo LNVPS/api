@@ -11,6 +11,7 @@ pub mod comma_separated;
 pub mod encrypted_string;
 pub mod encryption;
 mod model;
+mod settlement;
 #[cfg(feature = "mysql")]
 mod mysql;
 #[cfg(feature = "nostr-domain")]
@@ -25,6 +26,7 @@ pub use comma_separated::CommaSeparated;
 pub use encrypted_string::EncryptedString;
 pub use encryption::EncryptionContext;
 pub use model::*;
+pub use settlement::*;
 #[cfg(feature = "mysql")]
 pub use mysql::*;
 use try_procedure::OpError;
