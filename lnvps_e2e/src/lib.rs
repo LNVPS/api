@@ -30,6 +30,7 @@ pub mod soft_authenticator;
 /// A disposable marketplace-node stack on real namespaces.
 pub mod stack;
 mod user_api;
+mod vm_user_data;
 mod vpn;
 mod webauthn;
 pub mod worker;
