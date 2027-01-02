@@ -1760,6 +1760,7 @@ async fn admin_complete_vm_payment(
 
     // Mark as paid (atomically sets is_paid, paid_at, extends VM expiry via time_value)
     this.db.subscription_payment_paid(&payment).await?;
+    crate::admin::subscriptions::ensure_payment_applied(&this.db, &payment_id_bytes).await?;
 
     info!(
         "Admin {} manually completed VM payment {} for VM {}",
@@ -2773,6 +2774,131 @@ mod tests {
 mod audit_tests {
     use super::*;
     use crate::admin::test_support::{Fixture, admin, fixture};
+
+    #[tokio::test]
+    async fn an_order_short_of_credit_is_not_completed_by_hand() {
+        let f = fixture().await;
+        let vm = f.state.db.get_vm(f.vm_id).await.unwrap();
+        let (subscription_id, lines) = f
+            .state
+            .db
+            .insert_subscription_with_line_items(
+                &lnvps_db::Subscription {
+                    id: 0,
+                    user_id: f.owner_id,
+                    company_id: 1,
+                    name: "s".to_string(),
+                    description: None,
+                    created: chrono::Utc::now(),
+                    expires: None,
+                    is_active: true,
+                    is_setup: true,
+                    currency: "EUR".to_string(),
+                    interval_amount: 1,
+                    interval_type: lnvps_db::IntervalType::Month,
+                    setup_fee: 0,
+                    auto_renewal_enabled: false,
+                    external_id: None,
+                },
+                vec![lnvps_db::SubscriptionLineItem {
+                    id: 0,
+                    subscription_id: 0,
+                    subscription_type: lnvps_db::LineItemType::Vps,
+                    name: "vm".to_string(),
+                    description: None,
+                    amount: 1_000,
+                    setup_amount: 0,
+                    configuration: None,
+                    deactivated_at: None,
+                    parent_line_item_id: None,
+                }],
+            )
+            .await
+            .unwrap();
+        f.mock
+            .vms
+            .lock()
+            .await
+            .get_mut(&vm.id)
+            .unwrap()
+            .subscription_line_item_id = lines[0];
+        for by_subscription in [true, false] {
+            let id = vec![u8::from(by_subscription) + 1; 32];
+            f.state
+                .db
+                .insert_subscription_payment(&lnvps_db::SubscriptionPayment {
+                    id: id.clone(),
+                    subscription_id,
+                    user_id: f.owner_id,
+                    created: chrono::Utc::now(),
+                    expires: chrono::Utc::now(),
+                    amount: 1_000,
+                    currency: "EUR".to_string(),
+                    payment_method: lnvps_db::PaymentMethod::Revolut,
+                    payment_type: lnvps_db::SubscriptionPaymentType::Upgrade,
+                    external_data: "".into(),
+                    external_id: None,
+                    is_paid: false,
+                    rate: 1.0,
+                    time_value: Some(0),
+                    metadata: None,
+                    tax: 0,
+                    processing_fee: 0,
+                    paid_at: None,
+                    tax_rate: None,
+                    tax_country_code: None,
+                    tax_treatment: None,
+                    tax_evidence: None,
+                    tax_breakdown: None,
+                    refunded_payment_id: None,
+                    renewal_source: None,
+                    status: Default::default(),
+                })
+                .await
+                .unwrap();
+            f.mock
+                .account_credit_debits
+                .lock()
+                .await
+                .push(lnvps_db::AccountCreditDebit {
+                    id: id[0].into(),
+                    user_id: f.owner_id,
+                    subscription_payment_id: Some(id.clone()),
+                    amount: 900,
+                    currency: "EUR".to_string(),
+                    payment_amount: 900,
+                    ..Default::default()
+                });
+            let auth = admin(
+                7,
+                &[
+                    (AdminResource::Payments, AdminAction::Update),
+                    (AdminResource::SubscriptionPayments, AdminAction::Update),
+                ],
+            );
+            let refused = if by_subscription {
+                crate::admin::subscriptions::admin_complete_subscription_payment(
+                    auth,
+                    State(f.state.clone()),
+                    Path(hex::encode(&id)),
+                )
+                .await
+                .is_err()
+            } else {
+                admin_complete_vm_payment(
+                    auth,
+                    State(f.state.clone()),
+                    Path((f.vm_id, hex::encode(&id))),
+                )
+                .await
+                .is_err()
+            };
+            assert!(refused);
+            assert_eq!(f.queued_jobs().await, 0);
+        }
+        let credit = f.state.db.get_account_credit(f.owner_id, "EUR").await;
+        assert_eq!(credit.unwrap().balance, 200);
+    }
     use lnvps_api_common::{ClientInfo, MOCK_SUPER_ADMIN_USER};
     use lnvps_db::{
         IntervalType, LNVpsDbBase, LineItemType, PaymentMethod, Subscription, SubscriptionLineItem,

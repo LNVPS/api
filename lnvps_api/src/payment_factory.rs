@@ -115,12 +115,16 @@ impl PaymentMethodFactory {
         match provider_config {
             #[cfg(feature = "revolut")]
             ProviderConfig::Revolut(revolut_config) => {
-                let api = payments_rs::fiat::RevolutApi::new(payments_rs::fiat::RevolutConfig {
-                    url: Some(revolut_config.url.clone()),
-                    token: revolut_config.token.clone(),
-                    api_version: revolut_config.api_version.clone(),
-                    public_key: revolut_config.public_key.clone(),
-                })
+                let api = crate::payments::revolut_orders::RevolutOrders::new(
+                    revolut_config.url.clone(),
+                    payments_rs::fiat::RevolutConfig {
+                        url: None,
+                        token: revolut_config.token.clone(),
+                        api_version: revolut_config.api_version.clone(),
+                        public_key: revolut_config.public_key.clone(),
+                    },
+                    crate::subscription::CARD_EXPIRE_SECS,
+                )
                 .context("Failed to create Revolut API")?;
                 Ok(Arc::new(api))
             }

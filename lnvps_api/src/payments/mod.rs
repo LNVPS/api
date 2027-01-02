@@ -16,10 +16,14 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 pub mod gateway;
+#[cfg(all(test, feature = "revolut"))]
+mod held_credit_tests;
 pub(crate) mod invoice;
 pub(crate) mod onchain;
 #[cfg(feature = "revolut")]
 mod revolut;
+#[cfg(feature = "revolut")]
+pub(crate) mod revolut_orders;
 pub(crate) mod scruple;
 #[cfg(feature = "stripe")]
 mod stripe;

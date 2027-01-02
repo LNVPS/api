@@ -252,7 +252,7 @@ pub async fn handle_gateway_event(
         }
         return Ok(GatewayEventOutcome::UnknownPayment);
     };
-    if payment.is_paid {
+    if payment.is_closed() {
         return Ok(GatewayEventOutcome::AlreadySettled);
     }
     let result = sub_handler.complete_payment(&payment).await?;

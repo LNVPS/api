@@ -226,7 +226,7 @@ impl RevolutPaymentHandler {
         Ok(())
     }
 
-    async fn try_complete_payment(&self, ext_id: &str) -> Result<()> {
+    pub(super) async fn try_complete_payment(&self, ext_id: &str) -> Result<()> {
         let mut payment = self.db.get_subscription_payment_by_ext_id(ext_id).await?;
 
         // Verify the Revolut order is completed and store order JSON

@@ -26,7 +26,7 @@ impl NodeInvoiceHandler {
         }
     }
 
-    async fn mark_paid(&self, id: &Vec<u8>) -> Result<()> {
+    pub(super) async fn mark_paid(&self, id: &Vec<u8>) -> Result<()> {
         if let Some(topup) = self.db.get_account_credit_topup_by_hash(id).await? {
             if !topup.is_paid {
                 info!(
@@ -50,7 +50,7 @@ impl NodeInvoiceHandler {
         self.complete(&payment).await
     }
 
-    async fn mark_paid_ext_id(&self, external_id: &str) -> Result<()> {
+    pub(super) async fn mark_paid_ext_id(&self, external_id: &str) -> Result<()> {
         let payment = self
             .db
             .get_subscription_payment_by_ext_id(external_id)
