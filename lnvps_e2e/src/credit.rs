@@ -147,6 +147,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn topup_in_the_credit_currency_says_what_to_send() {
+        let _admin = setup().await;
+        let (_uid, customer) = customer().await;
+
+        let body = json_ok(
+            customer
+                .post_auth(
+                    "/api/v1/account/credit/topup",
+                    &json!({"credit_amount": 1_000}),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(body["data"]["amount"].as_u64().unwrap() >= 1_000);
+        assert_eq!(body["data"]["currency"], "BTC");
+        assert_eq!(
+            body["data"]["requested"],
+            json!({"amount": 1_000, "currency": "EUR", "estimate": true})
+        );
+    }
+
     /// The admin can read a user's credit and ledger, and adjusting the balance
     /// moves it with a ledger row to show for it. A clawback past the balance is
     /// refused and leaves it untouched.

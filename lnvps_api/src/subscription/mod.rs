@@ -622,6 +622,22 @@ impl SubscriptionHandler {
             .unwrap_or(Currency::BTC)
     }
 
+    pub async fn credit_to_msat(
+        &self,
+        user_id: u64,
+        credit_amount: u64,
+    ) -> Result<(Currency, u64)> {
+        let currency = self.topup_currency(user_id).await;
+        let msat = self
+            .pe
+            .convert_currency(
+                CurrencyAmount::from_u64(currency, credit_amount),
+                Currency::BTC,
+            )
+            .await?;
+        Ok((currency, msat.value()))
+    }
+
     pub async fn settle_credit_topup(
         &self,
         id: u64,
