@@ -6896,6 +6896,19 @@ impl LNVpsDbBase for LNVpsDbMysql {
         Ok(Some(topup))
     }
 
+    async fn list_unpaid_account_credit_topups(
+        &self,
+        user_id: u64,
+    ) -> DbResult<Vec<AccountCreditTopup>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM account_credit_topup WHERE user_id = ? AND is_paid = 0 \
+             ORDER BY created DESC, id DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
     async fn list_account_credit_topups(
         &self,
         user_id: u64,
@@ -6929,6 +6942,20 @@ impl LNVpsDbBase for LNVpsDbMysql {
                 .fetch_optional(&self.db)
                 .await?,
         )
+    }
+
+    async fn list_pending_onchain_address_owners(
+        &self,
+        user_id: u64,
+    ) -> DbResult<Vec<OnchainAddressOwner>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM onchain_address_owner WHERE user_id = ? \
+             AND notified_outpoint IS NOT NULL \
+             AND NOT (notified_outpoint <=> credited_outpoint) ORDER BY id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.db)
+        .await?)
     }
 
     async fn mark_onchain_address_owner_notified(&self, id: u64, outpoint: &str) -> DbResult<bool> {
@@ -7205,6 +7232,18 @@ impl LNVpsDbBase for LNVpsDbMysql {
         .execute(&self.db)
         .await?;
         Ok(())
+    }
+
+    async fn list_detected_scruple_deposits(&self, user_id: u64) -> DbResult<Vec<ScrupleDeposit>> {
+        Ok(sqlx::query_as(
+            "SELECT d.*, a.address, a.user_id, a.reference FROM scruple_deposit d \
+             JOIN scruple_address a ON a.id = d.scruple_address_id \
+             WHERE a.user_id = ? AND d.status = ? ORDER BY d.id",
+        )
+        .bind(user_id)
+        .bind(ScrupleDepositStatus::Detected)
+        .fetch_all(&self.db)
+        .await?)
     }
 
     async fn list_scruple_deposits(

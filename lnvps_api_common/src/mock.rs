@@ -5591,6 +5591,20 @@ impl LNVpsDbBase for MockDb {
         Ok(Some(settled))
     }
 
+    async fn list_unpaid_account_credit_topups(
+        &self,
+        user_id: u64,
+    ) -> DbResult<Vec<lnvps_db::AccountCreditTopup>> {
+        let topups = self.account_credit_topups.lock().await;
+        let mut unpaid: Vec<lnvps_db::AccountCreditTopup> = topups
+            .iter()
+            .filter(|t| t.user_id == user_id && !t.is_paid)
+            .cloned()
+            .collect();
+        unpaid.sort_by_key(|t| std::cmp::Reverse((t.created, t.id)));
+        Ok(unpaid)
+    }
+
     async fn list_account_credit_topups(
         &self,
         user_id: u64,
@@ -5626,6 +5640,22 @@ impl LNVpsDbBase for MockDb {
             .iter()
             .find(|o| o.address_hash == hash)
             .cloned())
+    }
+
+    async fn list_pending_onchain_address_owners(
+        &self,
+        user_id: u64,
+    ) -> DbResult<Vec<lnvps_db::OnchainAddressOwner>> {
+        let owners = self.onchain_address_owners.lock().await;
+        Ok(owners
+            .iter()
+            .filter(|o| {
+                o.user_id == user_id
+                    && o.notified_outpoint.is_some()
+                    && o.notified_outpoint != o.credited_outpoint
+            })
+            .cloned()
+            .collect())
     }
 
     async fn mark_onchain_address_owner_notified(&self, id: u64, outpoint: &str) -> DbResult<bool> {
@@ -5895,6 +5925,20 @@ impl LNVpsDbBase for MockDb {
             }
         }
         Ok(())
+    }
+
+    async fn list_detected_scruple_deposits(
+        &self,
+        user_id: u64,
+    ) -> DbResult<Vec<lnvps_db::ScrupleDeposit>> {
+        let rows = self.scruple_deposits.lock().await;
+        Ok(rows
+            .iter()
+            .filter(|d| {
+                d.user_id == Some(user_id) && d.status == lnvps_db::ScrupleDepositStatus::Detected
+            })
+            .cloned()
+            .collect())
     }
 
     async fn list_scruple_deposits(

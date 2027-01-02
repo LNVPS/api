@@ -926,6 +926,52 @@ for the other methods; `outpoint` appears once the deposit is seen in the mempoo
 - **Response**: the top-up object above with the current `is_paid` and, for
   on-chain and swap top-ups, the received `amount` once a deposit is seen.
 
+#### Pending Payments
+- **GET** `/api/v1/account/payments/pending`
+- **Auth**: Required
+- **Notes**: Your unpaid credit top-ups and on-chain orders (purchases,
+  renewals, upgrades and add-on changes paid by `onchain`, `fixedfloat` or
+  `scruple`) that are still open or have a deposit seen but not yet credited,
+  newest first. A top-up by `lightning` is listed until its invoice expires.
+  Poll it to show "received, waiting for confirmations".
+- **Response**: an array (not paginated):
+```json
+{
+  "data": [
+    {
+      "type": "topup",
+      "id": "3f1c...",
+      "method": "scruple",
+      "data": { "scruple": { "address": "txsl1...", "amount": "0.10000000", "grains": 10000000, "price_msat": 20000000, "outpoint": "ab12...:0" } },
+      "amount": 2000000,
+      "currency": "BTC",
+      "created": "2027-01-02T12:00:00Z",
+      "expires": "2027-01-02T13:00:00Z",
+      "deposits": [
+        { "outpoint": "ab12...:0", "amount_msat": 2000000, "grains": 10000000, "confirmations": 2, "required_confirmations": 6 }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `type` | `topup`, `purchase`, `renewal`, `upgrade`, `addon_change`, or `deposit` (money seen for an order that no longer exists; it will be credited to your balance) |
+| `id` | The top-up `payment_hash` or the payment `id`. A `deposit` with neither uses the outpoint |
+| `subscription_id` | Set for orders, absent for top-ups |
+| `method`, `data` | As on a payment. `data` is absent for `deposit` |
+| `amount` | In minor units of `currency`: what to pay (net of credit, fees included) while nothing is seen, what arrived once it is. Absent when not recorded |
+| `expires` | When the quote stops being offered. Absent for a further deposit to an already used Scruple address. A deposit seen in time is still credited after it |
+| `deposits` | Empty while waiting for payment |
+| `deposits[].amount_msat` | Value received in msat. Absent when not recorded (`onchain` upgrades and add-on changes) |
+| `deposits[].grains` | Scruple only |
+| `deposits[].confirmations` | Scruple only, read from the chain. Absent if it cannot be read, and always absent for Bitcoin, where confirmations are not recorded |
+| `deposits[].required_confirmations` | Confirmations needed before it is credited. Absent if not known |
+
+A further Bitcoin deposit to an address that has already been paid once is not
+listed before it confirms.
+
 #### Credit Ledger
 - **GET** `/api/v1/account/credit/events?limit=50&offset=0`
 - **Auth**: Required

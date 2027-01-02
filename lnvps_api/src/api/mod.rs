@@ -15,6 +15,7 @@ pub(crate) mod model;
 #[cfg(feature = "nostr-domain")]
 mod nostr_domain;
 mod oauth;
+mod pending;
 mod referral;
 // Public for the same reason `marketplace` is: the e2e harness carries the
 // document across the wire format both ends actually use.
@@ -48,6 +49,7 @@ pub use marketplace::router as marketplace_router;
 #[cfg(feature = "nostr-domain")]
 pub use nostr_domain::router as nostr_domain_router;
 pub use oauth::router as oauth_router;
+pub use pending::router as pending_payments_router;
 pub use referral::router as referral_router;
 pub use routes::routes as main_router;
 pub use routeserver::router as routeserver_router;

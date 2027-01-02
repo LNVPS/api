@@ -1733,10 +1733,20 @@ pub trait LNVpsDbBase: Send + Sync {
         offset: u64,
     ) -> DbResult<(Vec<AccountCreditTopup>, u64)>;
 
+    async fn list_unpaid_account_credit_topups(
+        &self,
+        user_id: u64,
+    ) -> DbResult<Vec<AccountCreditTopup>>;
+
     async fn get_onchain_address_owner(
         &self,
         address: &str,
     ) -> DbResult<Option<OnchainAddressOwner>>;
+
+    async fn list_pending_onchain_address_owners(
+        &self,
+        user_id: u64,
+    ) -> DbResult<Vec<OnchainAddressOwner>>;
 
     async fn mark_onchain_address_owner_notified(&self, id: u64, outpoint: &str) -> DbResult<bool>;
 
@@ -1791,6 +1801,8 @@ pub trait LNVpsDbBase: Send + Sync {
         id: u64,
         status: ScrupleDepositStatus,
     ) -> DbResult<()>;
+
+    async fn list_detected_scruple_deposits(&self, user_id: u64) -> DbResult<Vec<ScrupleDeposit>>;
 
     async fn list_scruple_deposits(
         &self,

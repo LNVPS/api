@@ -576,6 +576,7 @@ async fn main() -> Result<(), Error> {
             .merge(ip_space_router())
             .merge(referral_router())
             .merge(credit_router())
+            .merge(pending_payments_router())
             .merge(abuse_router())
             .merge(marketplace_router())
             .merge(apps_router())

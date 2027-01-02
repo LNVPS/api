@@ -1,7 +1,7 @@
 use chrono::{TimeDelta, Utc};
 use lnvps_db::{
-    EncryptedString, EncryptionContext, LNVpsDbBase, LNVpsDbMysql, PaymentMethod, ScrupleDeposit,
-    ScrupleDepositStatus, ScrupleQuote,
+    AccountCreditTopup, EncryptedString, EncryptionContext, LNVpsDbBase, LNVpsDbMysql,
+    PaymentMethod, ScrupleDeposit, ScrupleDepositStatus, ScrupleQuote,
 };
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::{Executor, Row};
@@ -160,6 +160,53 @@ async fn scruple_wallet_addresses_and_deposits_round_trip() {
         0
     );
     assert_eq!(db.list_scruple_deposits(2, None, 10, 0).await.unwrap().1, 0);
+    let detected = db.list_detected_scruple_deposits(user).await.unwrap();
+    assert!(detected.is_empty());
+    db.set_scruple_deposit_status(first.id, ScrupleDepositStatus::Detected)
+        .await
+        .unwrap();
+    let detected = db.list_detected_scruple_deposits(user).await.unwrap();
+    assert_eq!(detected.len(), 1);
+    assert_eq!(detected[0].address, "txsl17");
+    assert!(
+        db.list_detected_scruple_deposits(user + 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for n in [1u8, 2] {
+        let id = db
+            .insert_account_credit_topup(&AccountCreditTopup {
+                user_id: user,
+                amount: 1000,
+                currency: "BTC".to_string(),
+                payment_method: PaymentMethod::Scruple,
+                invoice_hash: vec![n; 32],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if n == 2 {
+            db.settle_account_credit_topup(id, "BTC", 1000)
+                .await
+                .unwrap();
+        }
+    }
+    let unpaid = db.list_unpaid_account_credit_topups(user).await.unwrap();
+    assert_eq!(unpaid.len(), 1);
+    assert_eq!(unpaid[0].invoice_hash, vec![1; 32]);
+
+    db.mark_onchain_address_owner_notified(0, "x:0")
+        .await
+        .unwrap();
+    assert!(
+        db.list_pending_onchain_address_owners(user)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     let (rows, total) = db.list_scruple_addresses(1, 1, 0).await.unwrap();
     assert_eq!((rows[0].derivation_index, total), (7, 2));
 }

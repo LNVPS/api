@@ -170,6 +170,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_onchain_topup_is_listed_as_pending_until_it_confirms() {
+        let _admin = setup().await;
+        let (_uid, customer) = customer().await;
+        let pending = async || {
+            let path = "/api/v1/account/payments/pending";
+            json_ok(customer.get_auth(path).await.unwrap()).await["data"].clone()
+        };
+        let until = async |done: &dyn Fn(&Value) -> bool| {
+            for _ in 0..60 {
+                let v = pending().await;
+                if done(&v) {
+                    return v;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            panic!("timed out: {}", pending().await);
+        };
+
+        let topup = json_ok(
+            customer
+                .post_auth(
+                    "/api/v1/account/credit/topup",
+                    &json!({"amount": 10_000_000, "method": "onchain"}),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let open = pending().await;
+        eprintln!("open: {open}");
+        assert_eq!(open[0]["id"], topup["data"]["payment_hash"]);
+        assert_eq!(open[0]["deposits"], json!([]));
+
+        let address = topup["data"]["data"]["onchain"]["address"]
+            .as_str()
+            .unwrap();
+        crate::onchain::send_onchain(address, 25_000).await.unwrap();
+        let seen = until(&|v| v[0]["deposits"][0]["outpoint"].is_string()).await;
+        eprintln!("seen: {seen}");
+        assert_eq!(seen[0]["amount"], 25_000_000);
+        assert_eq!(seen[0]["deposits"][0]["amount_msat"], 25_000_000);
+        assert_eq!(seen[0]["deposits"][0]["required_confirmations"], 1);
+
+        crate::onchain::mine_blocks(3).await.unwrap();
+        let done = until(&|v| v.as_array().is_some_and(Vec::is_empty)).await;
+        eprintln!("confirmed: {done}");
+    }
+
     /// The admin can read a user's credit and ledger, and adjusting the balance
     /// moves it with a ledger row to show for it. A clawback past the balance is
     /// refused and leaves it untouched.

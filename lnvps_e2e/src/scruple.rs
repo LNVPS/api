@@ -143,7 +143,7 @@ mod tests {
                             "type": "scruple",
                             "url": env("SCRUPLE_E2E_URL"),
                             "network": env("SCRUPLE_E2E_NETWORK"),
-                            "min_confirmations": 1,
+                            "min_confirmations": 3,
                             "poll_secs": 10,
                         }
                     }),
@@ -230,6 +230,20 @@ mod tests {
         poll(&customer, &topup_path, "top-up seen", |v| {
             v["data"]["scruple"]["outpoint"].is_string()
         })
+        .await;
+        poll(
+            &customer,
+            "/api/v1/account/payments/pending",
+            "pending top-up",
+            |v| {
+                v.as_array().unwrap().iter().any(|p| {
+                    p["id"] == topup["payment_hash"]
+                        && p["type"] == "topup"
+                        && p["deposits"][0]["confirmations"].is_u64()
+                        && p["deposits"][0]["required_confirmations"] == 3
+                })
+            },
+        )
         .await;
         poll(&customer, &topup_path, "top-up paid", |v| {
             v["is_paid"] == true
