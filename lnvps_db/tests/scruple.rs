@@ -37,7 +37,7 @@ async fn scruple_wallet_addresses_and_deposits_round_trip() {
     let user = db.upsert_user(&[9u8; 32]).await.unwrap();
 
     assert!(db.get_scruple_wallet(1).await.unwrap().is_none());
-    assert!(db.list_scruple_slots(1).await.unwrap().is_empty());
+    assert!(db.list_scruple_indexes(1, 0).await.unwrap().is_empty());
     let seed = EncryptedString::from(PHRASE);
     assert!(db.create_scruple_wallet(1, &seed, 0).await.unwrap());
     let other = EncryptedString::from("another phrase");
@@ -92,6 +92,10 @@ async fn scruple_wallet_addresses_and_deposits_round_trip() {
         db.get_scruple_wallet(1).await.unwrap().unwrap().next_index,
         8
     );
+    let mut issued = db.list_scruple_indexes(1, 0).await.unwrap();
+    issued.sort();
+    assert_eq!(issued, vec![0, 7]);
+    assert_eq!(db.list_scruple_indexes(1, 1).await.unwrap(), vec![7]);
     db.set_scruple_quote(
         "txsl17",
         &ScrupleQuote {
@@ -106,18 +110,8 @@ async fn scruple_wallet_addresses_and_deposits_round_trip() {
     let a = db.get_scruple_address("txsl17").await.unwrap().unwrap();
     assert_eq!((a.user_id, a.quoted_grains), (Some(user), Some(5)));
     assert_eq!((a.derivation_index, a.reference), (7, vec![2; 32]));
-    assert_eq!(
-        db.get_scruple_address("nope").await.unwrap().map(|a| a.id),
-        None
-    );
-    let slots = db.list_scruple_slots(1).await.unwrap();
-    assert_eq!(slots.len(), 2);
-    assert!(slots.iter().all(|s| !s.paid && !s.deposited));
-    let free = slots.iter().find(|s| s.derivation_index == 0).unwrap();
-    assert!(db.reuse_scruple_address(free, &[4; 32]).await.unwrap());
-    assert!(!db.reuse_scruple_address(free, &[5; 32]).await.unwrap());
-    let reused = db.get_scruple_address("txsl10").await.unwrap().unwrap();
-    assert_eq!((reused.reference, reused.user_id), (vec![4; 32], None));
+    assert!(db.get_scruple_address("nope").await.unwrap().is_none());
+    assert_eq!(db.last_paid_scruple_index(1).await.unwrap(), None);
 
     let wanted = ScrupleDeposit {
         scruple_address_id: a.id,
@@ -138,10 +132,8 @@ async fn scruple_wallet_addresses_and_deposits_round_trip() {
         .await
         .unwrap();
     assert_eq!((again.id, again.value_msat), (first.id, 7000));
-    let slots = db.list_scruple_slots(1).await.unwrap();
-    let used = slots.iter().find(|s| s.derivation_index == 7).unwrap();
-    assert!(used.paid && used.deposited);
-    assert!(!db.reuse_scruple_address(used, &[6; 32]).await.unwrap());
+    assert_eq!(db.last_paid_scruple_index(1).await.unwrap(), Some(7));
+    assert_eq!(db.last_paid_scruple_index(2).await.unwrap(), None);
 
     for status in [
         ScrupleDepositStatus::Settled,
@@ -158,9 +150,7 @@ async fn scruple_wallet_addresses_and_deposits_round_trip() {
         .unwrap();
     assert_eq!(d.status, ScrupleDepositStatus::Reverted);
     assert!(d.settled.is_some());
-    let slots = db.list_scruple_slots(1).await.unwrap();
-    let used = slots.iter().find(|s| s.derivation_index == 7).unwrap();
-    assert!(!used.paid && used.deposited);
+    assert_eq!(db.last_paid_scruple_index(1).await.unwrap(), None);
 
     let (rows, total) = db.list_scruple_deposits(1, None, 10, 0).await.unwrap();
     assert_eq!((rows.len(), total), (1, 1));

@@ -361,59 +361,6 @@ async fn a_payment_for_a_removed_order_is_credited_to_its_owner() {
 }
 
 #[tokio::test]
-async fn a_reused_address_pays_the_order_that_holds_it_now() {
-    for order_removed in [false, true] {
-        let f = fixture().await;
-        let old = f
-            .sub
-            .new_credit_topup_scruple(f.user_id, [7; 32], 4_000_000)
-            .await
-            .unwrap();
-        let address = ScrupleData::parse(&old.external_data).unwrap().address;
-        f.db.insert_account_credit_topup(&AccountCreditTopup {
-            user_id: f.user_id,
-            amount: 4_000_000,
-            currency: "BTC".into(),
-            payment_method: PaymentMethod::Scruple,
-            invoice_hash: vec![7; 32],
-            external_data: old.external_data,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        for i in 1..lnvps_db::SCRUPLE_GAP_LIMIT {
-            f.db.insert_scruple_address(1, i, &format!("other{i}"), &[i as u8; 32])
-                .await
-                .unwrap();
-        }
-        f.expire_quote(&address).await;
-
-        let (order, data) = f.order().await;
-        assert_eq!(data.address, address);
-        if order_removed {
-            f.db.hard_delete_vm(f.vm_id).await.unwrap();
-        }
-        f.handler
-            .handle(&confirmed(&address, "t1", data.grains))
-            .await
-            .unwrap();
-
-        assert!(
-            f.db.account_credit_topups.lock().await[0]
-                .external_id
-                .is_none()
-        );
-        if order_removed {
-            let owner = f.db.get_onchain_address_owner(&address).await.unwrap();
-            assert_eq!(owner.unwrap().payment_id, Some(order.id));
-        } else {
-            assert!(f.payment(&order.id).await.is_paid);
-            assert!(f.credited().await.is_empty());
-        }
-    }
-}
-
-#[tokio::test]
 async fn a_credit_topup_is_credited_once() {
     let f = fixture().await;
     let order = f
@@ -545,8 +492,8 @@ async fn a_deposit_that_cannot_be_priced_is_retried_then_credited() {
 #[tokio::test]
 async fn running_out_of_addresses_warns_and_stops_new_orders() {
     let f = fixture().await;
-    for i in 0..lnvps_db::SCRUPLE_GAP_LIMIT - 2 {
-        f.db.insert_scruple_address(1, i, &format!("other{i}"), &[100 + i as u8; 32])
+    for i in 0..lnvps_db::SCRUPLE_RECOVERY_GAP - 2 {
+        f.db.insert_scruple_address(1, i, &format!("other{i}"), &[0; 32])
             .await
             .unwrap();
     }

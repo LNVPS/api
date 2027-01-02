@@ -1759,9 +1759,9 @@ pub trait LNVpsDbBase: Send + Sync {
 
     async fn advance_scruple_wallet(&self, company_id: u64, paid_index: u32) -> DbResult<()>;
 
-    async fn list_scruple_slots(&self, company_id: u64) -> DbResult<Vec<ScrupleSlot>>;
+    async fn last_paid_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>>;
 
-    async fn reuse_scruple_address(&self, slot: &ScrupleSlot, reference: &[u8]) -> DbResult<bool>;
+    async fn list_scruple_indexes(&self, company_id: u64, from: u32) -> DbResult<Vec<u32>>;
 
     async fn insert_scruple_address(
         &self,

@@ -257,16 +257,7 @@ impl OnChainPaymentHandler {
 
     /// Find the payment a deposit belongs to: the most recent on-chain payment
     /// whose stored receive address matches.
-    async fn address_holder(&self, address: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .db
-            .get_scruple_address(address)
-            .await?
-            .map(|a| a.reference))
-    }
-
     async fn topup_for_address(&self, address: &str) -> Result<Option<AccountCreditTopup>> {
-        let holder = self.address_holder(address).await?;
         let mut topups = Vec::new();
         for method in DEPOSIT_METHODS {
             topups.extend(self.db.list_account_credit_topups_by_method(method).await?);
@@ -275,7 +266,6 @@ impl OnChainPaymentHandler {
             .into_iter()
             .filter(|t| !lnvps_api_common::is_gateway_payment(t.external_id.as_deref()))
             .filter(|t| topup_receive_address(t).as_deref() == Some(address))
-            .filter(|t| holder.as_ref().is_none_or(|h| *h == t.invoice_hash))
             .max_by_key(|t| t.created))
     }
 
@@ -703,7 +693,6 @@ impl OnChainPaymentHandler {
     }
 
     async fn payment_for_address(&self, address: &str) -> Result<Option<SubscriptionPayment>> {
-        let holder = self.address_holder(address).await?;
         let mut payments = Vec::new();
         for method in DEPOSIT_METHODS {
             payments.extend(self.db.list_subscription_payments_by_method(method).await?);
@@ -712,7 +701,6 @@ impl OnChainPaymentHandler {
             .into_iter()
             .filter(|p| !lnvps_api_common::is_gateway_payment(p.external_id.as_deref()))
             .filter(|p| receive_address(p).as_deref() == Some(address))
-            .filter(|p| holder.as_ref().is_none_or(|h| *h == p.id))
             .max_by_key(|p| p.created))
     }
 

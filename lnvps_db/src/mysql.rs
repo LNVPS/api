@@ -13,7 +13,7 @@ use crate::{
     PaymentMethodConfig, PaymentType, Referral, ReferralCostUsage, ReferralPayout, Region,
     RegionStats, Router, RouterBgpRoute, RouterBgpSession, RouterTunnel, RouterTunnelKind,
     RouterTunnelTraffic, ScrupleAddress, ScrupleDeposit, ScrupleDepositStatus, ScrupleQuote,
-    ScrupleSlot, ScrupleWallet, Subscription, SubscriptionLineItem, SubscriptionPayment,
+    ScrupleWallet, Subscription, SubscriptionLineItem, SubscriptionPayment,
     SubscriptionPaymentWithCompany, SwapOrderClient, Tunnel, TunnelPool, TunnelRoute, User,
     UserPaymentMethod, UserSshKey, Vm, VmAddon, VmAddonKind, VmAddonPrice, VmCostPlan,
     VmCustomPricing, VmCustomPricingDisk, VmCustomTemplate, VmExtraAllowedIp, VmFirewallPolicy,
@@ -179,16 +179,6 @@ async fn record_onchain_address_owners(
         let Some(address) = p.onchain_receive_address() else {
             continue;
         };
-        if p.payment_method == PaymentMethod::Scruple {
-            let holder: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT reference FROM scruple_address WHERE address = ?")
-                    .bind(&address)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-            if holder.is_some_and(|h| h != p.id) {
-                continue;
-            }
-        }
         let covered: Option<u64> = sqlx::query_scalar(
             "SELECT payment_amount FROM account_credit_debit WHERE subscription_payment_id = ?",
         )
@@ -7067,42 +7057,27 @@ impl LNVpsDbBase for LNVpsDbMysql {
         Ok(())
     }
 
-    async fn list_scruple_slots(&self, company_id: u64) -> DbResult<Vec<ScrupleSlot>> {
-        Ok(sqlx::query_as(
-            "SELECT a.id, a.derivation_index, a.address, a.reference, a.created, a.quote_expires, \
-             EXISTS(SELECT 1 FROM scruple_deposit d WHERE d.scruple_address_id = a.id \
-                    AND d.status <> ?) AS paid, \
-             EXISTS(SELECT 1 FROM scruple_deposit d WHERE d.scruple_address_id = a.id) AS deposited \
-             FROM scruple_address a WHERE a.company_id = ?",
+    async fn last_paid_scruple_index(&self, company_id: u64) -> DbResult<Option<u32>> {
+        Ok(sqlx::query_scalar(
+            "SELECT MAX(a.derivation_index) FROM scruple_deposit d \
+             JOIN scruple_address a ON a.id = d.scruple_address_id \
+             WHERE a.company_id = ? AND d.status <> ?",
         )
-        .bind(ScrupleDepositStatus::Reverted)
         .bind(company_id)
-        .fetch_all(&self.db)
+        .bind(ScrupleDepositStatus::Reverted)
+        .fetch_one(&self.db)
         .await?)
     }
 
-    async fn reuse_scruple_address(&self, slot: &ScrupleSlot, reference: &[u8]) -> DbResult<bool> {
-        let mut tx = self.db.begin().await?;
-        let r = sqlx::query(
-            "UPDATE scruple_address SET reference = ?, user_id = NULL, price_msat = NULL, \
-             quoted_grains = NULL, quote_expires = NULL, created = NOW() \
-             WHERE id = ? AND reference = ? AND NOT EXISTS \
-             (SELECT 1 FROM scruple_deposit d WHERE d.scruple_address_id = scruple_address.id)",
+    async fn list_scruple_indexes(&self, company_id: u64, from: u32) -> DbResult<Vec<u32>> {
+        Ok(sqlx::query_scalar(
+            "SELECT derivation_index FROM scruple_address \
+             WHERE company_id = ? AND derivation_index >= ?",
         )
-        .bind(reference)
-        .bind(slot.id)
-        .bind(&slot.reference)
-        .execute(&mut *tx)
-        .await?;
-        if r.rows_affected() == 0 {
-            return Ok(false);
-        }
-        sqlx::query("DELETE FROM onchain_address_owner WHERE address_hash = ?")
-            .bind(crate::onchain_address_hash(&slot.address))
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(true)
+        .bind(company_id)
+        .bind(from)
+        .fetch_all(&self.db)
+        .await?)
     }
 
     async fn insert_scruple_address(
