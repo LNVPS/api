@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `POST /api/admin/v1/vm_os_images` now saves `sha2` and `sha2_url`. No request or response change, no migration.
+
 ### Added
 
 - **Scruple (XSL) payments** (#4612): new `scruple` payment method, off until an admin sets a price and enables it, which generates a 24 word wallet seed (stored encrypted; one address per payment). Customer API: `method=scruple` on VM and subscription renewals, upgrades and `POST /api/v1/account/credit/topup`; payment `data` is `{ scruple: { address, amount, grains, price_msat, outpoint? } }`; `GET /api/v1/payment/methods` lists `scruple` with currency `XSL` and `metadata` `price_msat`, `network`, `min_confirmations` only while it can be used. Admin API: provider type `scruple` on `/api/admin/v1/payment_methods`, and `GET .../{id}/scruple/status`, `GET .../{id}/scruple/addresses`, `POST .../{id}/scruple/seed/backup` and `.../seed/restore` (super admin, audited), `GET .../{id}/scruple/deposits`. Refunds are manual. Migration `20270101131917_scruple_payments.sql`.
