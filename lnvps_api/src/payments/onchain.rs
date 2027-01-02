@@ -174,7 +174,7 @@ fn has_fixed_price(payment: &SubscriptionPayment) -> bool {
     )
 }
 
-fn invoiced_msat(payment: &SubscriptionPayment, credit_msat: u64) -> u64 {
+pub(crate) fn invoiced_msat(payment: &SubscriptionPayment, credit_msat: u64) -> u64 {
     let fee = match payment.payment_method {
         PaymentMethod::OnChain => 0,
         _ => payment.processing_fee,

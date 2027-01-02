@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Deposits waiting for confirmations are visible** (#4803): `GET /api/v1/account/payments/pending` lists the customer's unpaid top-ups and on-chain orders that are open or have a deposit seen, with payment data, amount, and per deposit the outpoint, amount received, confirmations (Scruple) and required confirmations. No migration.
+- `GET /api/v1/account/credit/topup/{payment_hash}` now returns the Scruple quote's own expiry as `expires`.
 - **Scruple (XSL) payments** (#4612): new `scruple` payment method, off until an admin sets a price and enables it, which generates a 24 word wallet seed (stored encrypted; one address per payment). Customer API: `method=scruple` on VM and subscription renewals, upgrades and `POST /api/v1/account/credit/topup`; payment `data` is `{ scruple: { address, amount, grains, price_msat, outpoint? } }`; `GET /api/v1/payment/methods` lists `scruple` with currency `XSL` and `metadata` `price_msat`, `network`, `min_confirmations` only while it can be used. Admin API: provider type `scruple` on `/api/admin/v1/payment_methods`, and `GET .../{id}/scruple/status`, `GET .../{id}/scruple/addresses`, `POST .../{id}/scruple/seed/backup` and `.../seed/restore` (super admin, audited), `GET .../{id}/scruple/deposits`. Refunds are manual. Migration `20270101131917_scruple_payments.sql`.
 
 - **Customers are told when an abuse case opens**: `POST /api/admin/v1/abuse/cases` on a VM now notifies its owner with the case number and `summary`, before any action is recorded. No request or response change, no migration.

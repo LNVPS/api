@@ -3388,7 +3388,7 @@ fn is_vm_expired(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3483,7 +3483,7 @@ mod tests {
 
     use lnvps_db::LNVpsDbBase;
 
-    async fn mock_router_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
+    pub(crate) async fn mock_router_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
         use crate::mocks::{MockNode, MockOnChainProvider};
         use lnvps_api_common::{ChannelWorkCommander, ExchangeRateService, MockExchangeRate};
         let rates = Arc::new(MockExchangeRate::new());

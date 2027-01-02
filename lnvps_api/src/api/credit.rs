@@ -17,7 +17,8 @@ use lnvps_api_common::{
     ApiData, ApiError, ApiPaginatedData, ApiPaginatedResult, ApiResult, GatewayInvoiceRequest,
     Nip98Auth, PageQuery, round_msat_to_sat,
 };
-use lnvps_db::{AccountCredit, AccountCreditEvent, AccountCreditTopup, PaymentMethod};
+use lnvps_db::{AccountCredit, AccountCreditEvent, AccountCreditTopup, LNVpsDb, PaymentMethod};
+use std::sync::Arc;
 
 use crate::api::model::ApiPaymentData;
 use crate::api::{RouterState, parse_fixedfloat_coin};
@@ -137,6 +138,27 @@ pub struct ApiCreditTopup {
 }
 
 impl ApiCreditTopup {
+    pub(crate) async fn recorded(
+        db: &Arc<dyn LNVpsDb>,
+        t: &AccountCreditTopup,
+    ) -> anyhow::Result<Self> {
+        let window = match t.payment_method {
+            PaymentMethod::Lightning => LIGHTNING_TOPUP_EXPIRE,
+            _ => ONCHAIN_TOPUP_EXPIRE,
+        };
+        let quoted = match t.payment_method {
+            PaymentMethod::Scruple => {
+                let data = lnvps_api_common::ScrupleData::parse(&t.external_data)?;
+                db.get_scruple_address(&data.address)
+                    .await?
+                    .and_then(|a| a.quote_expires)
+            }
+            _ => None,
+        };
+        let expires = quoted.unwrap_or(t.created + chrono::Duration::seconds(window));
+        Ok(Self::from_topup(t, expires))
+    }
+
     fn from_topup(t: &AccountCreditTopup, expires: chrono::DateTime<chrono::Utc>) -> Self {
         let (method, data, pr) = match t.payment_method {
             PaymentMethod::OnChain => (
@@ -391,14 +413,7 @@ async fn v1_get_topup(
     else {
         return ApiData::err("Top-up not found");
     };
-    let window = match topup.payment_method {
-        PaymentMethod::Lightning => LIGHTNING_TOPUP_EXPIRE,
-        _ => ONCHAIN_TOPUP_EXPIRE,
-    };
-    ApiData::ok(ApiCreditTopup::from_topup(
-        &topup,
-        topup.created + chrono::Duration::seconds(window),
-    ))
+    ApiData::ok(ApiCreditTopup::recorded(&this.db, &topup).await?)
 }
 
 /// The customer's current balance and opt-in flag.
