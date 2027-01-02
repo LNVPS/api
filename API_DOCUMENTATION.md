@@ -877,10 +877,15 @@ the payment currency of whatever you buy at the current rate.
 #### Top Up
 - **POST** `/api/v1/account/credit/topup`
 - **Auth**: Required
-- **Body**: `{ "amount": 10000000, "method": "lightning", "coin": "XMR" }`
-  (`amount` in msat, rounded up to a whole sat, minimum 1000). `method` is
-  `lightning` (default), `onchain`, `fixedfloat` or `scruple`; `coin` is required for
-  `fixedfloat` and is one of that method's `currencies`.
+- **Body**: `{ "credit_amount": 1000, "method": "lightning", "coin": "XMR" }`
+  or `{ "amount": 10000000, "method": "lightning", "coin": "XMR" }`. Send
+  exactly one of `credit_amount` and `amount`. `credit_amount` is in minor units
+  of your credit currency, the `currency` of `GET /api/v1/account/credit` (cents
+  for EUR, so `1000` is 10.00 EUR), converted to msat at the current rate.
+  `amount` is in msat. Either way the msat figure is rounded up to a whole sat
+  and must be at least 1000. `method` is `lightning` (default), `onchain`,
+  `fixedfloat` or `scruple`; `coin` is required for `fixedfloat` and is one of
+  that method's `currencies`.
 - **Notes**: `lightning` issues an invoice. `onchain` issues a Bitcoin receive
   address and `fixedfloat` a swap deposit address, both in `data` in the same
   shape as a payment's `data`. On-chain and swap top-ups credit whatever
@@ -898,10 +903,18 @@ the payment currency of whatever you buy at the current rate.
     "amount": 10000000,
     "currency": "BTC",
     "is_paid": false,
-    "expires": "2026-10-15T12:10:00Z"
+    "expires": "2026-10-15T12:10:00Z",
+    "requested": { "amount": 1000, "currency": "EUR", "estimate": true }
   }
 }
 ```
+`amount` and `currency` are what to send, in msat (`data` carries the coin
+amount for `fixedfloat` and `scruple`). `requested` is present only when
+`credit_amount` was sent, and is not returned by the status endpoint. When
+`requested.estimate` is true the balance is credited with the value of what is
+received at the rate when the payment confirms, which can differ from
+`requested.amount`.
+
 `pr` is present only for `lightning`. `data` is `{ "onchain": { "address",
 "outpoint" } }`, `{ "fixedfloat": { "coin", "address", "amount", "outpoint" } }`
 or `{ "scruple": { "address", "amount", "grains", "price_msat", "outpoint" } }`

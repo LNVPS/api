@@ -18,6 +18,7 @@ use lnvps_api_common::{
     Nip98Auth, PageQuery, round_msat_to_sat,
 };
 use lnvps_db::{AccountCredit, AccountCreditEvent, AccountCreditTopup, PaymentMethod};
+use payments_rs::currency::Currency;
 
 use crate::api::model::ApiPaymentData;
 use crate::api::{RouterState, parse_fixedfloat_coin};
@@ -134,6 +135,15 @@ pub struct ApiCreditTopup {
     pub is_paid: bool,
     /// ISO-8601 time the quote expires.
     pub expires: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested: Option<ApiRequestedTopup>,
+}
+
+#[derive(Serialize)]
+pub struct ApiRequestedTopup {
+    pub amount: u64,
+    pub currency: String,
+    pub estimate: bool,
 }
 
 impl ApiCreditTopup {
@@ -180,6 +190,7 @@ impl ApiCreditTopup {
             currency: t.currency.clone(),
             is_paid: t.is_paid,
             expires,
+            requested: None,
         }
     }
 }
@@ -187,7 +198,8 @@ impl ApiCreditTopup {
 #[derive(Deserialize)]
 struct TopupRequest {
     /// Msat to top up, rounded up to a whole sat.
-    amount: u64,
+    amount: Option<u64>,
+    credit_amount: Option<u64>,
     /// `lightning` (default), `onchain`, `fixedfloat` or `scruple`.
     method: Option<String>,
     /// For `fixedfloat`: the coin to pay with, e.g. `XMR`.
@@ -210,15 +222,40 @@ async fn v1_topup_credit(
     Json(req): Json<TopupRequest>,
 ) -> ApiResult<ApiCreditTopup> {
     const MIN_TOPUP_MSAT: u64 = 1_000;
-    if req.amount < MIN_TOPUP_MSAT {
+    const MSAT_PER_SAT: u64 = 1_000;
+    let pubkey = auth.pubkey();
+    let uid = this.db.upsert_user(&pubkey).await?;
+
+    let (msat, requested) = match (req.amount, req.credit_amount) {
+        (Some(msat), None) => (msat, None),
+        (None, Some(credit_amount)) => {
+            let (currency, msat) = this
+                .sub_handler
+                .credit_to_msat(uid, credit_amount)
+                .await
+                .map_err(|e| ApiError::new(e.to_string()))?;
+            let requested = ApiRequestedTopup {
+                amount: credit_amount,
+                currency: currency.to_string(),
+                estimate: currency != Currency::BTC,
+            };
+            (msat, Some(requested))
+        }
+        _ => return ApiData::err("Send exactly one of amount or credit_amount"),
+    };
+    if msat < MIN_TOPUP_MSAT {
         return ApiData::err(&format!(
             "Top-up amount must be at least {MIN_TOPUP_MSAT} msat"
         ));
     }
-    let amount = round_msat_to_sat(req.amount);
-
-    let pubkey = auth.pubkey();
-    let uid = this.db.upsert_user(&pubkey).await?;
+    if msat
+        .div_ceil(MSAT_PER_SAT)
+        .checked_mul(MSAT_PER_SAT)
+        .is_none()
+    {
+        return ApiData::err("Top-up amount is too large");
+    }
+    let amount = round_msat_to_sat(msat);
 
     let currency = "BTC".to_string();
 
@@ -317,10 +354,13 @@ async fn v1_topup_credit(
     )
     .await;
 
-    ApiData::ok(ApiCreditTopup::from_topup(
-        &topup,
-        chrono::Utc::now() + chrono::Duration::seconds(expire),
-    ))
+    ApiData::ok(ApiCreditTopup {
+        requested,
+        ..ApiCreditTopup::from_topup(
+            &topup,
+            chrono::Utc::now() + chrono::Duration::seconds(expire),
+        )
+    })
 }
 
 /// Status of one of the customer's top-ups, for polling.
@@ -454,6 +494,185 @@ mod tests {
     use lnvps_api_common::MockDb;
     use lnvps_db::LNVpsDbBase;
     use std::sync::Arc;
+
+    const METHODS: [&str; 4] = ["lightning", "onchain", "fixedfloat", "scruple"];
+
+    async fn topup_state(db: Arc<MockDb>) -> RouterState {
+        use lnvps_db::{
+            CommaSeparated, FixedFloatProviderConfig, PaymentMethodConfig, ProviderConfig,
+            ScrupleProviderConfig,
+        };
+        let mut state = crate::api::routes::tests::mock_router_state(db.clone()).await;
+        state.sub_handler = state
+            .sub_handler
+            .with_swap(Some(Arc::new(crate::mocks::MockSwapProvider::default())));
+        let mut fixedfloat = PaymentMethodConfig::new_with_config(
+            1,
+            PaymentMethod::FixedFloat,
+            "FixedFloat".to_string(),
+            true,
+            ProviderConfig::FixedFloat(FixedFloatProviderConfig {
+                api_key: "k".to_string(),
+                api_secret: "s".to_string(),
+                url: None,
+                refcode: None,
+                afftax: None,
+            }),
+        );
+        fixedfloat.supported_currencies = CommaSeparated::new(vec!["XMR".to_string()]);
+        for config in [
+            PaymentMethodConfig::new_with_config(
+                1,
+                PaymentMethod::OnChain,
+                "On-chain".to_string(),
+                true,
+                ProviderConfig::OnChain(
+                    serde_json::from_value(serde_json::json!({
+                        "url": "",
+                        "cert_path": "",
+                        "macaroon_path": "",
+                    }))
+                    .unwrap(),
+                ),
+            ),
+            fixedfloat,
+            PaymentMethodConfig::new_with_config(
+                1,
+                PaymentMethod::Scruple,
+                "XSL".to_string(),
+                true,
+                ProviderConfig::Scruple(ScrupleProviderConfig {
+                    url: "http://127.0.0.1:1".into(),
+                    network: "testnet".into(),
+                    min_confirmations: 1,
+                    price_msat: Some(2_000_000),
+                    quote_secs: 3600,
+                    poll_secs: 60,
+                    timeout_secs: 5,
+                    low_addresses: 1,
+                }),
+            ),
+        ] {
+            db.insert_payment_method_config(&config).await.unwrap();
+        }
+        let phrase = format!("{}art", "abandon ".repeat(23));
+        db.create_scruple_wallet(1, &phrase.as_str().into(), 0, 0)
+            .await
+            .unwrap();
+        state
+    }
+
+    async fn post_topup(
+        state: &RouterState,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let req = serde_json::from_value(body).map_err(|e| e.to_string())?;
+        v1_topup_credit(
+            crate::api::routes::tests::nostr_auth(5),
+            lnvps_api_common::ClientInfo::default(),
+            State(state.clone()),
+            Json(req),
+        )
+        .await
+        .map(|Json(r)| serde_json::to_value(r.data).unwrap())
+        .map_err(|e| e.error)
+    }
+
+    #[tokio::test]
+    async fn an_amount_in_the_credit_currency_is_quoted_in_msat_and_credited_on_every_method() {
+        for method in METHODS {
+            let db = Arc::new(MockDb::default());
+            let state = topup_state(db.clone()).await;
+            let res = post_topup(
+                &state,
+                serde_json::json!({"credit_amount": 1_000, "method": method, "coin": "XMR"}),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+            assert_eq!(res["method"], method);
+            assert_eq!(res["amount"], 10_000_000, "{method}");
+            assert_eq!(res["currency"], "BTC", "{method}");
+            assert_eq!(
+                res["requested"],
+                serde_json::json!({"amount": 1_000, "currency": "EUR", "estimate": true}),
+                "{method}"
+            );
+
+            let hash = hex::decode(res["payment_hash"].as_str().unwrap()).unwrap();
+            let topup = db
+                .get_account_credit_topup_by_hash(&hash)
+                .await
+                .unwrap()
+                .unwrap();
+            state
+                .sub_handler
+                .settle_credit_topup(topup.id)
+                .await
+                .unwrap();
+            let balance = db.list_account_credits(topup.user_id).await.unwrap();
+            assert_eq!(balance[0].currency, "EUR", "{method}");
+            assert_eq!(balance[0].balance, 1_000, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_msat_form_is_unchanged_and_has_no_requested_amount() {
+        for method in METHODS {
+            let state = topup_state(Arc::new(MockDb::default())).await;
+            let res = post_topup(
+                &state,
+                serde_json::json!({"amount": 1_500, "method": method, "coin": "XMR"}),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+            assert_eq!(res["amount"], 2_000, "{method}");
+            assert!(res.get("requested").is_none(), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_minimum_applies_after_conversion() {
+        let state = topup_state(Arc::new(MockDb::default())).await;
+        for (body, error) in [
+            (
+                serde_json::json!({"credit_amount": 0}),
+                "at least 1000 msat",
+            ),
+            (serde_json::json!({"amount": 999}), "at least 1000 msat"),
+            (serde_json::json!({"amount": u64::MAX}), "too large"),
+            (serde_json::json!({"credit_amount": u64::MAX}), "too large"),
+            (serde_json::json!({}), "exactly one of"),
+            (
+                serde_json::json!({"amount": 5_000, "credit_amount": 5}),
+                "exactly one of",
+            ),
+        ] {
+            let err = post_topup(&state, body.clone()).await.unwrap_err();
+            assert!(err.contains(error), "{body}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_credit_amount_without_a_rate_is_refused() {
+        let db = Arc::new(MockDb::default());
+        let mut state = topup_state(db.clone()).await;
+        state.sub_handler = crate::subscription::SubscriptionHandler::new(
+            crate::settings::mock_settings(),
+            db,
+            Arc::new(crate::mocks::MockNode::default()),
+            Arc::new(crate::mocks::MockOnChainProvider::default()),
+            None,
+            Arc::new(lnvps_api_common::MockExchangeRate::default()),
+            lnvps_api_common::VatClient::new(),
+            Arc::new(lnvps_api_common::ChannelWorkCommander::new()),
+            lnvps_api_common::VmStateCache::new(),
+        )
+        .unwrap();
+        let err = post_topup(&state, serde_json::json!({"credit_amount": 1_000}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("No conversion path"), "{err}");
+    }
 
     /// The API view of a fresh user's credit is the zero-balance row.
     #[tokio::test]

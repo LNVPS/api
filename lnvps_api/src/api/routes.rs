@@ -3388,7 +3388,7 @@ fn is_vm_expired(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3483,7 +3483,7 @@ mod tests {
 
     use lnvps_db::LNVpsDbBase;
 
-    async fn mock_router_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
+    pub(crate) async fn mock_router_state(db: Arc<lnvps_api_common::MockDb>) -> RouterState {
         use crate::mocks::{MockNode, MockOnChainProvider};
         use lnvps_api_common::{ChannelWorkCommander, ExchangeRateService, MockExchangeRate};
         let rates = Arc::new(MockExchangeRate::new());
@@ -4371,7 +4371,7 @@ mod tests {
         assert_eq!(first_vps_vm_id(&db, &[item]).await, None);
     }
 
-    fn nostr_auth(seed: u8) -> Nip98Auth {
+    pub(crate) fn nostr_auth(seed: u8) -> Nip98Auth {
         use base64::Engine;
         let keys = nostr::Keys::new(nostr::SecretKey::from_slice(&[seed; 32]).unwrap());
         let event = nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
