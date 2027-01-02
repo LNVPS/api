@@ -44,7 +44,7 @@ impl StripePaymentHandler {
         })
     }
 
-    async fn try_complete_payment(&self, ext_id: &str) -> Result<()> {
+    pub(super) async fn try_complete_payment(&self, ext_id: &str) -> Result<()> {
         let payment = self.db.get_subscription_payment_by_ext_id(ext_id).await?;
 
         let result = self.subscription_handler.complete_payment(&payment).await?;

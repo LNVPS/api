@@ -108,6 +108,25 @@ fn images_are_pushed_to_the_lnvps_project() {
 }
 
 #[test]
+fn database_tests_are_not_skipped() {
+    let files = build_files();
+    let (_, build) = files
+        .iter()
+        .find(|(p, _)| p.ends_with("build.yml"))
+        .unwrap();
+    let job = build.split("\n  test:\n").nth(1).unwrap();
+    let job = job.split("\n  build:\n").next().unwrap();
+    for needed in [
+        "image: mariadb:",
+        "LNVPS_TEST_DATABASE_URL: mysql://",
+        "--package lnvps_api ",
+        "-p lnvps_db --features admin",
+    ] {
+        assert!(job.contains(needed), "{needed}");
+    }
+}
+
+#[test]
 fn workflows_never_splice_secrets_into_commands() {
     for (path, text) in build_files() {
         for line in text.lines().filter(|l| l.contains("${{ secrets.")) {

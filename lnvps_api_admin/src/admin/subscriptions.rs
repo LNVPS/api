@@ -590,6 +590,18 @@ async fn admin_get_subscription_payment(
     )
 }
 
+pub(crate) async fn ensure_payment_applied(
+    db: &std::sync::Arc<dyn lnvps_db::LNVpsDb>,
+    payment_id: &Vec<u8>,
+) -> Result<(), ApiError> {
+    if db.get_subscription_payment(payment_id).await?.is_paid {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "The credit held for this order is no longer available, so it was not applied. The amount collected was added to the customer's account credit",
+    ))
+}
+
 /// Manually mark a subscription payment as paid (admin override).
 ///
 /// This calls `subscription_payment_paid` which sets `is_paid=true`,
@@ -603,7 +615,7 @@ async fn admin_get_subscription_payment(
 /// its handlers never run and no way to ask for them again. Re-running them is
 /// safe — the subscription is not extended a second time, and the handlers
 /// carry absolute target state.
-async fn admin_complete_subscription_payment(
+pub(crate) async fn admin_complete_subscription_payment(
     auth: AdminAuth,
     State(this): State<RouterState>,
     Path(id): Path<String>,
@@ -616,6 +628,7 @@ async fn admin_complete_subscription_payment(
 
     if !payment.is_paid {
         this.db.subscription_payment_paid(&payment).await?;
+        ensure_payment_applied(&this.db, &payment_id).await?;
         log::info!(
             "Admin {} manually completed subscription payment {} for subscription {}",
             auth.user_id,
