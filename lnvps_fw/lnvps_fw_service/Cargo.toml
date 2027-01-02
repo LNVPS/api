@@ -55,7 +55,7 @@ getrandom = "0.2"
 # GeoIP enrichment (ASN + org + country) for IPs listed on the API. Reads
 # MaxMind GeoLite2 .mmdb files supplied by the operator; enrichment is skipped
 # when no DB is configured (the EULA forbids bundling the DB in the .deb).
-maxminddb = "0.28"
+maxminddb = "0.32"
 # Auto-download of GeoLite2 databases (MaxMind ships .tar.gz over HTTPS keyed
 # by the operator's license key); pure-Rust gzip + tar extraction.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

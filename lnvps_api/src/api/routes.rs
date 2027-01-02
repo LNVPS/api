@@ -1528,12 +1528,12 @@ async fn v1_add_ssh_key(
         .parse()
         .map_err(|_| ApiError::bad_request("Invalid SSH public key format"))?;
     let key_name = if !req.name.is_empty() {
-        &req.name
+        req.name.clone()
     } else {
-        pk.comment()
+        pk.comment().to_string()
     };
     let mut new_key = lnvps_db::UserSshKey {
-        name: key_name.to_string(),
+        name: key_name,
         user_id: uid,
         key_data: pk
             .to_openssh()
@@ -3390,6 +3390,24 @@ fn is_vm_expired(expires: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn customer_ssh_keys_of_every_type_keep_their_text_and_comment() {
+        for key in [
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCplfbByqC7MtcVr/DoMvASBQA2O1mvq2H/fqCvra0x+IvA76SAMQgl2jKtq/elYwG5ZqZtGwlZIbbhqdxfS4nooxQCZ0z/xw9epFvf1pGhYgFXIRA4oDuLPqvvkLiCoA4qj9G0J3JZy8jVnbGCQRziqUUT2cOVoUtuQWUQDEkQ6P2rBcal4Neaq/wZkJHgYPdlBjDz1LwIotVxLlhDyCXbYfKQRr/14mkyFM+SN6U/651GRZ5XMvxoMydkvQ6YRcgZd3t6+L2Rqi6DeoDx8sFP35n/kpjixWxe73lR066c3Lszt9HLFUkJn/wsSQmyBtO2QyDFBGM6bzsUGwo6GhD1 me@host 1",
+            "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJ4TzF6k99O+xF/1y62NcSX7wuNWhFHcEjJKhYG0RtEWZdpycqHvKZKpaCUjOxz4GpTwBBtVtoc4/aRyXhhbdiQ= me@host 2",
+            "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBL7XOydlTka7MpTsLCceMj9ADqBJYbbuFt/ot7AY1Tsi76QAq7TsicpKmPE3/i5Dc1xp0oAcZOHi6VUdMiqlPDFdYnAIokaK+iiaxiCT4/daw1xBm3b3ScUvQ45Y/9dpKA== me@host 3",
+            "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBABZ/ufjzcTg97en+9hWmIExY946vTtr0GlhkGqKns3Ei+1XdgrxU6G/Op9pccLmZ039onMi4AQ3FLJm4lu8RAIwxgDTXKzCk3OOwIAfiYPhDlWQr1OKmvXbbNTn+vFq3MPL8JnWB41v6FsxcbjHk7bEQJWZZW32fstPGaG+gi8IZTefTA== me@host 4",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICBAYaW7Gv3jJ66/NkdtcdWnvxlYo7RvntHcx+3Lvgqd me@host 5",
+        ] {
+            let parsed: PublicKey = key.parse().unwrap();
+            assert_eq!(parsed.to_openssh().unwrap(), key);
+            assert_eq!(
+                parsed.comment().to_string(),
+                key.splitn(3, ' ').nth(2).unwrap()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn both_order_handlers_reject_invalid_scripts_before_writing() {

@@ -47,7 +47,7 @@ impl client::Handler for Handler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::ssh_key::PublicKey,
+        _server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -117,10 +117,7 @@ impl SshClient {
         username: &str,
         key: russh::keys::PrivateKey,
     ) -> Result<()> {
-        let config = Arc::new(client::Config {
-            inactivity_timeout: None,
-            ..Default::default()
-        });
+        let config = Arc::new(client::Config::default());
         // A host can finish key exchange and then stall in auth, so the timeout
         // has to cover the whole handshake and not just the connect.
         let session = tokio::time::timeout(CONNECT_TIMEOUT, async move {

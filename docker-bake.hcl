@@ -4,7 +4,7 @@
 // them in a single graph so the expensive Rust build runs exactly once.
 
 variable "REGISTRY" {
-  default = "registry.v0l.io"
+  default = "harbor.v0l.io"
 }
 
 variable "TAG" {
@@ -12,14 +12,10 @@ variable "TAG" {
 }
 
 variable "HOST_INFO_IMAGE" {
-  default = "registry.v0l.io/lnvps-host-info:latest"
+  default = "harbor.v0l.io/lnvps/lnvps-host-info:latest"
 }
 
 variable "REGISTRY_USER" {
-  default = ""
-}
-
-variable "REGISTRY_PASS" {
   default = ""
 }
 
@@ -33,36 +29,36 @@ target "_common" {
   args = {
     HOST_INFO_IMAGE = HOST_INFO_IMAGE
     REGISTRY_USER   = REGISTRY_USER
-    REGISTRY_PASS   = REGISTRY_PASS
   }
+  secret = ["type=env,id=registry_pass,env=REGISTRY_PASS"]
 }
 
 target "lnvps-api" {
   inherits = ["_common"]
   target   = "lnvps-api"
-  tags     = ["${REGISTRY}/lnvps-api:${TAG}"]
+  tags     = ["${REGISTRY}/lnvps/lnvps-api:${TAG}"]
 }
 
 target "lnvps-api-admin" {
   inherits = ["_common"]
   target   = "lnvps-api-admin"
-  tags     = ["${REGISTRY}/lnvps-api-admin:${TAG}"]
+  tags     = ["${REGISTRY}/lnvps/lnvps-api-admin:${TAG}"]
 }
 
 target "lnvps-operator" {
   inherits = ["_common"]
   target   = "lnvps-operator"
-  tags     = ["${REGISTRY}/lnvps-operator:${TAG}"]
+  tags     = ["${REGISTRY}/lnvps/lnvps-operator:${TAG}"]
 }
 
 target "lnvps-nostr" {
   inherits = ["_common"]
   target   = "lnvps-nostr"
-  tags     = ["${REGISTRY}/lnvps-nostr:${TAG}"]
+  tags     = ["${REGISTRY}/lnvps/lnvps-nostr:${TAG}"]
 }
 
 target "lnvps-agent" {
   inherits = ["_common"]
   target   = "lnvps-agent"
-  tags     = ["${REGISTRY}/lnvps-agent:${TAG}"]
+  tags     = ["${REGISTRY}/lnvps/lnvps-agent:${TAG}"]
 }

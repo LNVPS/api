@@ -861,7 +861,7 @@ where the image allows it.
 
 ## Ditto Relay
 
-- **Image:** `registry.v0l.io/ditto-relay`, built from
+- **Image:** `harbor.v0l.io/catalog/ditto-relay`, built from
   [`catalog/images/ditto-relay/Dockerfile`](../catalog/images/ditto-relay/Dockerfile)
   against the relay's source tree (`docker build -f catalog/images/ditto-relay/Dockerfile <source>`).
   Runs as uid 1000 with `HOME` and the data dir at `/data`.

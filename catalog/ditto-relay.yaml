@@ -1,6 +1,6 @@
 services:
   relay:
-    image: registry.v0l.io/ditto-relay:2.5.1-policy1@sha256:6e06f2c0ca80caea97055f121e1e59890aeba1dc3f297aabd998feb0ef6b0514
+    image: harbor.v0l.io/catalog/ditto-relay:2.5.1-policy1@sha256:6e06f2c0ca80caea97055f121e1e59890aeba1dc3f297aabd998feb0ef6b0514
     user: "1000"
     resources: { cpu: 500m, memory: 1Gi }
     ports:
